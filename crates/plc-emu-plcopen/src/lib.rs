@@ -12,10 +12,19 @@
 //!   an `OR`; a coil an assignment (`S` and `R` coils an `IF`); a function an expression; a
 //!   function block a call; edges a hidden `R_TRIG` or `F_TRIG`. Elements are evaluated in
 //!   their execution order where the file gives one, and otherwise top to bottom, left to
-//!   right, each after what it reads. A loop reads the value of the previous scan.
+//!   right, each after what it reads. A loop reads the value of the previous scan;
+//! - programs and function blocks drawn as a sequential function chart (SFC): every step
+//!   becomes a variable of its name with `X`, whether it is active, and `T`, for how long it
+//!   has been. In a scan the transitions are decided first, all on the steps that were active,
+//!   then the steps change, then the actions run. Among alternatives the transition with the
+//!   lowest `priority` wins, then the leftmost. Conditions are inline ST, named transitions or
+//!   LD and FBD elements on the chart; actions take every qualifier of the standard (`N`, `R`,
+//!   `S`, `L`, `D`, `P`, `SD`, `DS`, `SL`, `P1`, `P0`) and are a boolean variable or a body in
+//!   ST, LD or FBD. A body runs while its action is on, with no extra scan after it goes off.
 //!
-//! Instruction list (IL) and sequential function chart (SFC) bodies are not converted: such a
-//! POU is kept with its interface and an empty body, and a warning says so.
+//! Instruction list (IL) bodies are not converted, nor is a chart that has macro steps or is
+//! not drawn right: such a POU is kept with its interface and an empty body, and a warning
+//! says so.
 //!
 //! ```
 //! let xml = r#"<project xmlns="http://www.plcopen.org/xml/tc6_0201"><types><dataTypes/><pous>
@@ -31,6 +40,8 @@
 use std::collections::{HashMap, HashSet};
 
 use roxmltree::{Document, Node};
+
+mod sfc;
 
 /// The Structured Text a PLCopen file comes to, and what could not be converted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -372,14 +383,30 @@ fn convert_pou(out: &mut Output, pou: Node<'_, '_>) -> Result<()> {
     let (body, hidden) = match (language, body_node) {
         ("ST", Some(st)) => (text_of(st), Vec::new()),
         ("LD" | "FBD", Some(graphic)) => {
-            let converted = graphical(graphic, &name, kind == "function")?;
+            let converted = graphical(graphic, &name, "", kind == "function")?;
             out.warnings.extend(converted.warnings);
             (converted.statements.join("\n"), converted.hidden)
         }
+        ("SFC", Some(chart)) => match sfc::convert(pou, chart, &name, kind) {
+            Ok(converted) => {
+                out.warnings.extend(converted.warnings);
+                out.line("TYPE");
+                out.line(&format!("    {} : STRUCT", sfc::step_type(&name)));
+                out.line("        X : BOOL;");
+                out.line("        T : TIME;");
+                out.line("    END_STRUCT;");
+                out.line("END_TYPE");
+                (converted.statements.join("\n"), converted.hidden)
+            }
+            Err(why) => {
+                out.warnings
+                    .push(format!("{why}; the chart of {name} was left empty"));
+                (String::new(), Vec::new())
+            }
+        },
         (other, _) => {
             let what = match other {
                 "IL" => "instruction list (IL)",
-                "SFC" => "sequential function chart (SFC)",
                 "none" => "no body",
                 other => other,
             };
@@ -389,7 +416,7 @@ fn convert_pou(out: &mut Output, pou: Node<'_, '_>) -> Result<()> {
             (String::new(), Vec::new())
         }
     };
-    if child(pou, "actions").is_some_and(|a| first_element(a).is_some()) {
+    if language != "SFC" && child(pou, "actions").is_some_and(|a| first_element(a).is_some()) {
         out.warnings.push(format!(
             "{name}: actions are not supported and were left out"
         ));
@@ -469,7 +496,10 @@ fn convert_configuration(out: &mut Output, configuration: Node<'_, '_>) -> Resul
 /// `T#100ms` stays as it is; an ISO 8601 duration such as `PT0.1S` becomes `T#100ms`.
 fn time_literal(text: &str) -> String {
     let upper = text.trim().to_uppercase();
-    if let Some(iso) = upper.strip_prefix("PT") {
+    if let Some(iso) = upper
+        .strip_prefix("PT")
+        .filter(|iso| iso.starts_with(|c: char| c.is_ascii_digit()))
+    {
         let mut ms = 0.0;
         let mut number = String::new();
         for c in iso.chars() {
@@ -693,12 +723,14 @@ enum State {
 #[derive(Debug, Default)]
 struct Converted {
     statements: Vec<String>,
-    hidden: Vec<(String, &'static str)>,
+    hidden: Vec<(String, String)>,
     warnings: Vec<String>,
 }
 
 struct Network<'a> {
     pou: &'a str,
+    /// Keeps the hidden names of the bodies of one POU apart.
+    scope: &'a str,
     in_function: bool,
     elements: HashMap<u32, Element>,
     connectors: HashMap<String, u32>,
@@ -706,21 +738,37 @@ struct Network<'a> {
     /// What a coil passes on: the power that came to it.
     passed: HashMap<u32, Expr>,
     edges: HashSet<String>,
+    /// What is read from outside of the network: the conditions of a chart.
+    wanted: HashSet<u32>,
     out: Converted,
 }
 
-fn graphical(body: Node<'_, '_>, pou: &str, in_function: bool) -> Result<Converted> {
+fn graphical(body: Node<'_, '_>, pou: &str, scope: &str, in_function: bool) -> Result<Converted> {
+    let nodes = body.children().filter(|n| n.is_element());
+    let mut network = network(nodes, pou, scope, in_function)?;
+    network.run()?;
+    Ok(network.finish())
+}
+
+fn network<'a, 'x, 'i: 'x>(
+    nodes: impl Iterator<Item = Node<'x, 'i>>,
+    pou: &'a str,
+    scope: &'a str,
+    in_function: bool,
+) -> Result<Network<'a>> {
     let mut network = Network {
         pou,
+        scope,
         in_function,
         elements: HashMap::new(),
         connectors: HashMap::new(),
         state: HashMap::new(),
         passed: HashMap::new(),
         edges: HashSet::new(),
+        wanted: HashSet::new(),
         out: Converted::default(),
     };
-    for node in body.children().filter(|n| n.is_element()) {
+    for node in nodes {
         if let Some((id, element)) = element(node) {
             if element.kind == Kind::Connector {
                 network.connectors.insert(element.label.clone(), id);
@@ -736,51 +784,60 @@ fn graphical(body: Node<'_, '_>, pou: &str, in_function: bool) -> Result<Convert
             }
         }
     }
-    let ordered = network.elements.values().any(|e| e.order > 0);
-    let mut sinks: Vec<(u32, &Element)> = network
-        .elements
-        .iter()
-        .filter(|(_, e)| match e.kind {
-            Kind::Coil | Kind::OutVariable | Kind::Return => true,
-            Kind::InOutVariable => !e.inputs.is_empty(),
-            Kind::Block => e.instance.is_some(),
-            _ => false,
-        })
-        .map(|(id, e)| (*id, e))
-        .collect();
-    sinks.sort_by(|(a_id, a), (b_id, b)| {
-        let key = |e: &Element| {
-            if ordered {
-                (e.order == 0, e.order)
-            } else {
-                (false, 0)
-            }
-        };
-        key(a)
-            .cmp(&key(b))
-            .then(a.y.total_cmp(&b.y))
-            .then(a.x.total_cmp(&b.x))
-            .then(a_id.cmp(b_id))
-    });
-    let sinks: Vec<u32> = sinks.into_iter().map(|(id, _)| id).collect();
-    for id in sinks {
-        network.ensure(id)?;
-    }
-    for (id, element) in &network.elements {
-        if element.kind == Kind::Block && element.instance.is_none() && !network.used(*id) {
-            network.out.warnings.push(format!(
-                "{pou}, line {}: the result of {} is not used, so it is not computed",
-                element.line, element.type_name
-            ));
-        }
-    }
-    Ok(network.out)
+    Ok(network)
 }
 
 /// The arguments of a call, name and value each, and the condition its `EN` puts on it.
 type Arguments = (Vec<(String, String)>, Option<String>);
 
 impl Network<'_> {
+    /// Emits everything the network does: coils, written variables, function blocks, returns.
+    fn run(&mut self) -> Result<()> {
+        let ordered = self.elements.values().any(|e| e.order > 0);
+        let mut sinks: Vec<(u32, &Element)> = self
+            .elements
+            .iter()
+            .filter(|(_, e)| match e.kind {
+                Kind::Coil | Kind::OutVariable | Kind::Return => true,
+                Kind::InOutVariable => !e.inputs.is_empty(),
+                Kind::Block => e.instance.is_some(),
+                _ => false,
+            })
+            .map(|(id, e)| (*id, e))
+            .collect();
+        sinks.sort_by(|(a_id, a), (b_id, b)| {
+            let key = |e: &Element| {
+                if ordered {
+                    (e.order == 0, e.order)
+                } else {
+                    (false, 0)
+                }
+            };
+            key(a)
+                .cmp(&key(b))
+                .then(a.y.total_cmp(&b.y))
+                .then(a.x.total_cmp(&b.x))
+                .then(a_id.cmp(b_id))
+        });
+        let sinks: Vec<u32> = sinks.into_iter().map(|(id, _)| id).collect();
+        for id in sinks {
+            self.ensure(id)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Converted {
+        for (id, element) in &self.elements {
+            if element.kind == Kind::Block && element.instance.is_none() && !self.used(*id) {
+                self.out.warnings.push(format!(
+                    "{}, line {}: the result of {} is not used, so it is not computed",
+                    self.pou, element.line, element.type_name
+                ));
+            }
+        }
+        self.out
+    }
+
     fn element(&self, id: u32) -> Result<&Element> {
         self.elements
             .get(&id)
@@ -788,17 +845,18 @@ impl Network<'_> {
     }
 
     fn used(&self, id: u32) -> bool {
-        self.elements.values().any(|e| {
-            e.inputs
-                .iter()
-                .chain(
-                    e.pins_in
-                        .iter()
-                        .chain(&e.pins_in_out)
-                        .flat_map(|p| &p.links),
-                )
-                .any(|l| l.from == id)
-        })
+        self.wanted.contains(&id)
+            || self.elements.values().any(|e| {
+                e.inputs
+                    .iter()
+                    .chain(
+                        e.pins_in
+                            .iter()
+                            .chain(&e.pins_in_out)
+                            .flat_map(|p| &p.links),
+                    )
+                    .any(|l| l.from == id)
+            })
     }
 
     fn emit(&mut self, guard: Option<String>, statements: Vec<String>) {
@@ -816,7 +874,7 @@ impl Network<'_> {
 
     /// A hidden `R_TRIG` or `F_TRIG`, fed `clock` once a scan; its output.
     fn edge(&mut self, key: String, edge: Edge, clock: &Expr) -> String {
-        let instance = format!("_edge_{key}");
+        let instance = format!("_edge_{}{key}", self.scope);
         if self.edges.insert(instance.clone()) {
             if self.in_function {
                 self.out.warnings.push(format!(
@@ -830,7 +888,7 @@ impl Network<'_> {
             } else {
                 "F_TRIG"
             };
-            self.out.hidden.push((instance.clone(), kind));
+            self.out.hidden.push((instance.clone(), kind.to_owned()));
             self.emit(
                 clock.guard.clone(),
                 vec![format!("{instance}(CLK := {});", clock.text)],

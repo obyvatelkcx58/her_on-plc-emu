@@ -22,7 +22,7 @@
 //! unit_id = 1
 //! personality = "schneider-modicon" # a built-in one, or a file
 //! maps = ["maps/plc.toml"]
-//! programs = ["lib:control", "st/plc.st"]  # Structured Text, PLCopen XML (ladder, FBD), or a
+//! programs = ["lib:control", "st/plc.st"]  # Structured Text, PLCopen XML (ladder, FBD, SFC), or a
 //!                                        # library built into the emulator
 //! scan = "50ms"                     # left out, the tasks' interval or the personality's scan;
 //!                                   # 0: cyclic, the next scan as soon as the last one ends

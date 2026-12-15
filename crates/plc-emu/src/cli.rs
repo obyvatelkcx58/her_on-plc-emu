@@ -108,7 +108,7 @@ enum Command {
         /// The one to print.
         name: Option<String>,
     },
-    /// Print the Structured Text a PLCopen XML file (ladder, FBD, ST) converts to.
+    /// Print the Structured Text a PLCopen XML file (ladder, FBD, SFC, ST) converts to.
     Convert {
         /// The PLCopen XML file.
         file: PathBuf,

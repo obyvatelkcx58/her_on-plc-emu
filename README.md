@@ -6,12 +6,12 @@ that answer the way real controllers do.
 A plain Modbus simulator answers whatever it is asked. A controller does not: it refuses an address
 its memory does not have, has a word order of its own, serves requests between two scans of its
 program, takes so many connections and no more, and its values move because a program moves them.
-`plc-emu` runs the device's program, in IEC 61131-3 Structured Text or in ladder and function block
-diagram from PLCopen XML, behind a register map, with the "personality" of a family of controllers
-on the wire.
+`plc-emu` runs the device's program, in IEC 61131-3 Structured Text or drawn in ladder, function
+blocks or a sequential function chart and exported as PLCopen XML, behind a register map, with the
+"personality" of a family of controllers on the wire.
 
-- **Programs**: Structured Text, run once a scan; ladder (LD) and function block diagram (FBD)
-  from PLCopen XML, converted to Structured Text.
+- **Programs**: Structured Text, run once a scan; ladder (LD), function block diagram (FBD) and
+  sequential function chart (SFC) from PLCopen XML, converted to Structured Text.
 - **Register maps** in TOML: Modicon addresses, data types, scale and offset, access, ranges, bit
   fields, alarms, and arrays of values a line: the cells of a battery, the modules of a rack.
 - **Personalities**: generic, Schneider Electric Modicon, Rockwell Logix, GE Fanuc / PACSystems,
@@ -235,9 +235,19 @@ address (`AT %MW10`) is the device's memory: the point of the map that lies ther
 Editor keep projects in and that CODESYS, TwinCAT and others export, is converted to Structured
 Text: every rung or network becomes statements, contacts `AND`, parallel branches `OR`, coils
 assignments, `S` and `R` coils an `IF`, functions expressions, function blocks calls, edges a
-hidden `R_TRIG` or `F_TRIG`. Instruction list (IL) and sequential function chart (SFC) bodies are
-not converted: such a POU keeps its interface and an empty body, with a warning. `plc-emu convert`
-shows the result.
+hidden `R_TRIG` or `F_TRIG`. Instruction list (IL) bodies are not converted: such a POU keeps its
+interface and an empty body, with a warning. `plc-emu convert` shows the result.
+
+**Sequential function chart.** The charts (SFC) of the same files are converted too, in programs and
+function blocks: alternatives, branches that run at once, jumps, named transitions and actions in
+Structured Text, ladder or function blocks, and every qualifier of the standard (`N`, `R`, `S`, `L`,
+`D`, `P`, `SD`, `DS`, `SL`, `P1`, `P0`). A step is a variable of its name: `Fill.X` says whether it
+is active and `Fill.T` for how long it has been, to the program, to a scenario and to the REST API.
+In a scan the transitions are decided first, then the steps change, then the actions run, so a step
+is active for at least a scan. Among alternatives the transition with the lowest `priority` wins,
+then the leftmost. An action's body runs while the action is on, without the one more scan that some
+controllers give it after it goes off. A chart with macro steps, or one that is not drawn right, is
+left empty, with a warning that says why.
 
 **The emulator's functions.**
 
@@ -597,7 +607,7 @@ clone, `make pre-commit-install` installs the hooks of `.pre-commit-config.yaml`
 | --- | --- |
 | `plc-emu-core` | Memory, register maps, the codec, personalities, the device |
 | `plc-emu-st` | Structured Text: the parser and the interpreter |
-| `plc-emu-plcopen` | PLCopen XML (ladder, FBD, ST) to Structured Text |
+| `plc-emu-plcopen` | PLCopen XML (ladder, FBD, SFC, ST) to Structured Text |
 | `plc-emu-modbus` | The Modbus TCP server and the probe |
 | `plc-emu-rt` | The real-time settings of the thread that scans; the only crate with unsafe code |
 | `plc-emu` | Sites, the runtime, scenario tests, the REST API and the command line |
