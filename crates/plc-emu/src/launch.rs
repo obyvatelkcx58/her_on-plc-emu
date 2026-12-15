@@ -15,8 +15,9 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use plc_emu_core::Device;
+use plc_emu_core::{Comm, Device, Seconds};
 use plc_emu_modbus::Endpoint;
+use serde::Deserialize;
 use tokio::net::TcpListener;
 
 use crate::{api, runtime::Runtime, site::Site};
@@ -42,6 +43,48 @@ pub struct Reachable {
     pub unit_id: u8,
     /// The device.
     pub device: Arc<Device>,
+}
+
+/// How a test disturbs a device's communication: the body of `POST /api/devices/{name}/comm`,
+/// and the `comm` of a scenario's step.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommChange {
+    /// `silent`: no answer; `exception`: every request gets an exception; `slow`: every answer
+    /// takes longer; `normal`: as the personality says.
+    pub mode: String,
+    /// The exception code of `exception`; 4 when left out.
+    pub code: Option<u8>,
+    /// How much longer an answer of `slow` takes; a second when left out.
+    pub delay: Option<Seconds>,
+    /// How long it lasts; left out, until it is changed.
+    pub seconds: Option<Seconds>,
+}
+
+impl Reachable {
+    /// Disturbs the device's communication as `change` says, and notes it among the events.
+    pub fn disturb(&self, change: &CommChange) -> Result<Comm, String> {
+        let comm = match change.mode.as_str() {
+            "normal" => Comm::Normal,
+            "silent" => Comm::Silent,
+            "exception" => Comm::Exception(change.code.unwrap_or(4)),
+            "slow" => Comm::Slow(change.delay.map_or(1.0, |delay| delay.0)),
+            other => {
+                return Err(format!(
+                    "mode {other} is not normal, silent, exception or slow"
+                ));
+            }
+        };
+        let seconds = change.seconds.map(|seconds| seconds.0);
+        self.device.set_comm(comm, seconds);
+        let until = seconds.map(|s| format!(" for {s} s")).unwrap_or_default();
+        self.device.events().push(
+            self.device.name(),
+            "fault",
+            format!("communication: {comm}{until}"),
+        );
+        Ok(comm)
+    }
 }
 
 /// A running site. Dropping it stops it.

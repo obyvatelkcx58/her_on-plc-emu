@@ -154,6 +154,17 @@ pub enum Comm {
     Slow(f64),
 }
 
+impl std::fmt::Display for Comm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Comm::Normal => f.write_str("normal"),
+            Comm::Silent => f.write_str("silent"),
+            Comm::Exception(code) => write!(f, "exception {code:02X}"),
+            Comm::Slow(seconds) => write!(f, "slow, {seconds} s more"),
+        }
+    }
+}
+
 /// A tag and its value, for people.
 #[derive(Debug, Clone, Serialize)]
 pub struct TagValue {

@@ -9,7 +9,7 @@
 //! | `PUT /api/devices/{name}/points/{point}` | `{"value": 12.5}` (`{"value": "text"}` for a string) sets a value as its program would; `{"force": 12.5}` forces it, `{"force": null}` releases it |
 //! | `GET /api/devices/{name}/variables?filter=x` | Its programs' variables |
 //! | `PUT /api/devices/{name}/variables` | `{"path": "Main.mode", "value": 2}` |
-//! | `POST /api/devices/{name}/comm` | `{"mode": "silent" \| "exception" \| "slow" \| "normal", "code": 6, "delay": 0.5, "seconds": 10}` |
+//! | `POST /api/devices/{name}/comm` | `{"mode": "silent" \| "exception" \| "slow" \| "normal", "code": 6, "delay": 0.5, "seconds": 10}`; `delay` and `seconds` in seconds, or as `"500ms"` |
 //! | `POST /api/devices/{name}/stop`, `/run`, `/reset`, `/reload` | Stop its programs, run them, run them from their initial values, read their files again |
 //! | `GET /api/world/variables?filter=x`, `PUT /api/world/variables` | The world's variables |
 //! | `GET /api/events?since=0&limit=100` | What happened: writes, faults, program logs, connections |
@@ -22,12 +22,16 @@ use axum::{
     http::StatusCode,
     routing::{get, post, put},
 };
-use plc_emu_core::{Comm, DataType, Scalar};
+use plc_emu_core::{DataType, Scalar};
 use plc_emu_st::Value;
 use serde::Deserialize;
 use serde_json::{Value as Json_, json};
 
-use crate::{launch::Reachable, runtime::Runtime, site};
+use crate::{
+    launch::{CommChange, Reachable},
+    runtime::Runtime,
+    site,
+};
 
 /// What the handlers share.
 #[derive(Debug)]
@@ -112,15 +116,6 @@ pub fn from_json(value: &Json_) -> Result<Value, String> {
     })
 }
 
-fn comm_text(comm: Comm) -> String {
-    match comm {
-        Comm::Normal => "normal".into(),
-        Comm::Silent => "silent".into(),
-        Comm::Exception(code) => format!("exception {code:02X}"),
-        Comm::Slow(seconds) => format!("slow, {seconds} s more"),
-    }
-}
-
 fn summary(api: &Api, at: usize, runtime: &Runtime) -> Json_ {
     let station = &runtime.stations[at];
     let reach = &api.devices[at];
@@ -141,7 +136,7 @@ fn summary(api: &Api, at: usize, runtime: &Runtime) -> Json_ {
         "last_scan_us": station.last_scan_us,
         "max_scan_us": station.max_scan_us,
         "hardware_scan_us": station.hardware_scan_us,
-        "comm": comm_text(device.comm()),
+        "comm": device.comm().to_string(),
         "stats": {
             "requests": load(&stats.requests),
             "exceptions": load(&stats.exceptions),
@@ -320,44 +315,14 @@ async fn world_poke(State(api): State<Arc<Api>>, Json(body): Json<Poke>) -> Repl
     do_poke(&api, None, &body)
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CommChange {
-    mode: String,
-    code: Option<u8>,
-    delay: Option<f64>,
-    seconds: Option<f64>,
-}
-
 async fn comm(
     State(api): State<Arc<Api>>,
     Path(name): Path<String>,
     Json(body): Json<CommChange>,
 ) -> Reply {
     let at = api.find(&name)?;
-    let comm = match body.mode.as_str() {
-        "normal" => Comm::Normal,
-        "silent" => Comm::Silent,
-        "exception" => Comm::Exception(body.code.unwrap_or(4)),
-        "slow" => Comm::Slow(body.delay.unwrap_or(1.0).max(0.0)),
-        other => {
-            return Err(bad(format!(
-                "mode {other} is not normal, silent, exception or slow"
-            )));
-        }
-    };
-    let device = &api.devices[at].device;
-    device.set_comm(comm, body.seconds);
-    let until = body
-        .seconds
-        .map(|s| format!(" for {s} s"))
-        .unwrap_or_default();
-    device.events().push(
-        device.name(),
-        "fault",
-        format!("communication: {}{until}", comm_text(comm)),
-    );
-    Ok(Json(json!({ "comm": comm_text(device.comm()) })))
+    let comm = api.devices[at].disturb(&body).map_err(bad)?;
+    Ok(Json(json!({ "comm": comm.to_string() })))
 }
 
 async fn action(
