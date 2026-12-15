@@ -219,6 +219,9 @@ struct State {
     comm_until: Option<f64>,
 }
 
+/// How many overlapping values a device notes one by one.
+const OVERLAP_NOTES: usize = 10;
+
 /// One emulated controller.
 #[derive(Debug)]
 pub struct Device {
@@ -263,7 +266,11 @@ impl Device {
             notes.extend(map.notes.iter().cloned());
             let twice = |name: &str| format!("{}: the name {name} is used in two maps", map.name);
             // Puts a value among the tags: under `name`, or as the next element of `array`.
-            let mut add = |tags: &mut Vec<Tag>, name: &str, array: Option<&TagArray>, tag: Tag| {
+            let add = |tags: &mut Vec<Tag>,
+                       by_name: &mut HashMap<String, TagId>,
+                       name: &str,
+                       array: Option<&TagArray>,
+                       tag: Tag| {
                 let name = match array {
                     Some(array) => array.element(name, tags.len() - array.first),
                     None => name.to_owned(),
@@ -287,7 +294,7 @@ impl Device {
                     dims: point.dims.iter().map(|dim| dim.count as usize).collect(),
                     low: point.first,
                 });
-                if arrays.contains_key(&point.name) {
+                if by_name.contains_key(&point.name) || arrays.contains_key(&point.name) {
                     return Err(twice(&point.name));
                 }
                 for register in point.starts() {
@@ -311,14 +318,14 @@ impl Device {
                         max: point.max,
                         alarm: point.alarm,
                     };
-                    add(&mut tags, &point.name, array.as_ref(), tag)?;
+                    add(&mut tags, &mut by_name, &point.name, array.as_ref(), tag)?;
                 }
                 if let Some(array) = array {
                     arrays.insert(point.name.clone(), array);
                 }
             }
             for field in &map.bits {
-                if arrays.contains_key(&field.name) {
+                if by_name.contains_key(&field.name) || arrays.contains_key(&field.name) {
                     return Err(twice(&field.name));
                 }
                 // The bits of an array are an array: a field of each of its elements.
@@ -331,10 +338,7 @@ impl Device {
                         }),
                     ),
                     None => {
-                        let source = tags
-                            .iter()
-                            .position(|tag| tag.name == field.source)
-                            .ok_or_else(|| format!("{}: no point {}", map.name, field.source))?;
+                        let source = by_name[&field.source];
                         (source..source + 1, None)
                     }
                 };
@@ -351,7 +355,7 @@ impl Device {
                         alarm: field.alarm,
                         ..tags[source].clone()
                     };
-                    add(&mut tags, &field.name, array.as_ref(), tag)?;
+                    add(&mut tags, &mut by_name, &field.name, array.as_ref(), tag)?;
                 }
                 if let Some(array) = array {
                     arrays.insert(field.name.clone(), array);
@@ -385,24 +389,44 @@ impl Device {
             cover[storage(tag.area).index()].push((tag.register, last, id));
             extents.push((tag.area, tag.register, tag.registers()));
         }
+        let mut overlaps = 0;
         for list in &mut cover {
             list.sort();
             for pair in list.windows(2) {
                 if pair[1].0 <= pair[0].1 {
-                    notes.push(format!(
-                        "{} and {} overlap at {}",
-                        tags[pair[0].2].name,
-                        tags[pair[1].2].name,
-                        tags[pair[1].2].address()
-                    ));
+                    overlaps += 1;
+                    // Two arrays laid over each other overlap at every element.
+                    if overlaps <= OVERLAP_NOTES {
+                        notes.push(format!(
+                            "{} and {} overlap at {}",
+                            tags[pair[0].2].name,
+                            tags[pair[1].2].name,
+                            tags[pair[1].2].address()
+                        ));
+                    }
                 }
             }
+        }
+        if overlaps > OVERLAP_NOTES {
+            notes.push(format!(
+                "and {} more values overlap",
+                overlaps - OVERLAP_NOTES
+            ));
         }
         let span = extents.iter().map(|(_, _, n)| *n).max().unwrap_or(1);
         let mut memory = Memory::new(&extents, shared.shared_registers, shared.shared_bits);
         for point in maps.iter().flat_map(|map| &map.points) {
             if let Some(initial) = &point.initial {
-                store(&tags[by_name[&point.name]], &mut memory, initial);
+                let these = match arrays.get(&point.name) {
+                    Some(array) => array.tags(),
+                    None => {
+                        let tag = by_name[&point.name];
+                        tag..tag + 1
+                    }
+                };
+                for tag in these {
+                    store(&tags[tag], &mut memory, initial);
+                }
             }
         }
         Ok(Device {
@@ -411,6 +435,7 @@ impl Device {
             tags,
             by_name,
             by_folded_name,
+            arrays,
             cover,
             span,
             state: Mutex::new(State {
@@ -474,6 +499,25 @@ impl Device {
     /// tell `flow` from `FLOW`, finds it.
     pub fn tag_folded(&self, folded: &str) -> Option<TagId> {
         self.by_folded_name.get(folded).copied()
+    }
+
+    /// The array named `name`, exactly: a point with a `count`, whose elements are tags named
+    /// `name[1]`, `name[2]`, ...
+    pub fn array(&self, name: &str) -> Option<&TagArray> {
+        self.arrays.get(name)
+    }
+
+    /// Its arrays, by name.
+    pub fn arrays(&self) -> impl Iterator<Item = (&str, &TagArray)> {
+        self.arrays.iter().map(|(name, array)| (name.as_str(), array))
+    }
+
+    /// The tags named `name`: the one, or every element of the array.
+    pub fn tags_named(&self, name: &str) -> Option<std::ops::Range<TagId>> {
+        match self.arrays.get(name) {
+            Some(array) => Some(array.tags()),
+            None => self.tag(name).map(|tag| tag..tag + 1),
+        }
     }
 
     /// What is odd about its maps: unknown keys, overlapping values.

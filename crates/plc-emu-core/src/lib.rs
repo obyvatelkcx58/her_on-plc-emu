@@ -25,7 +25,7 @@ pub mod random;
 pub mod time;
 
 pub use codec::{ByteOrder, DataType, Scalar};
-pub use device::{Comm, Device, Image, Refusal, Tag, TagId};
+pub use device::{Comm, Device, Image, Refusal, Tag, TagArray, TagId};
 pub use duration::Seconds;
 pub use events::{Event, EventLog};
 pub use map::{Access, Area, RegisterMap};
