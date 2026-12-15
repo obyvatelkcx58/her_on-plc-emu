@@ -498,6 +498,11 @@ not start has an `error` in place of its steps and counts as one that failed.
 
 ## REST API
 
+`GET /api/openapi.json` describes the API as OpenAPI 3.1, and `/api/docs` shows that description
+in a browser with ReDoc, which the page loads from a CDN. The description is generated from the
+handlers, with the same list of routes the server uses, so the two cannot differ. Paths,
+parameters and request bodies are exact; responses are described, with examples.
+
 | Method and path | What it does |
 | --- | --- |
 | `GET /api/health` | The site's name, uptime and devices |
@@ -549,7 +554,7 @@ clone, `make pre-commit-install` installs the hooks of `.pre-commit-config.yaml`
 | `plc-emu` | Sites, the runtime, scenario tests, the REST API and the command line |
 
 The dependencies: tokio, tokio-modbus, axum, clap, serde, serde_json, toml, thiserror, anyhow,
-tracing, tracing-subscriber, roxmltree and libc.
+tracing, tracing-subscriber, roxmltree, libc, utoipa and utoipa-axum.
 
 A project that keeps its own sites in a repository of its own can ship the emulator under its own
 name. It needs a binary crate with `plc-emu` as a dependency (by path, or git) whose `main` runs

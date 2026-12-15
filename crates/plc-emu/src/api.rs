@@ -1,4 +1,6 @@
-//! The REST API: what the devices hold and do, and the levers of a test.
+//! The REST API: what the devices hold and do, and the levers of a test. `GET /api/openapi.json`
+//! describes it, generated from the handlers' `#[utoipa::path]` with the routes themselves;
+//! `/api/docs` shows the description with ReDoc.
 //!
 //! | Method and path | What it does |
 //! | --- | --- |

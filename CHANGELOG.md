@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - How late scans start: `GET /api/devices` shows `late_us`, `max_late_us`, `mean_late_us` and `overruns` (scans so late that a cycle was left out) for each device, and `GET /api/health` for the world.
 - `plc-emu run --cpu N --priority N --spin DURATION --lock-memory` (Linux): the thread that scans runs on a CPU of its own, under the real-time policy `SCHED_FIFO`, spins the last moment before each scan, with the process's memory kept in RAM. A setting that cannot be made stops the emulator with what it needs. The README's "Real time" section shows what each setting gives, and how to set them in Docker.
 - The crate `plc-emu-rt`: these settings, the only unsafe code of the emulator, on the `libc` crate.
+- The REST API describes itself: `GET /api/openapi.json` gives OpenAPI 3.1, generated from the handlers with the routes themselves (crates `utoipa` and `utoipa-axum`), and `/api/docs` shows it with ReDoc.
 - RETAIN: the variables of a `VAR RETAIN` or `VAR PERSISTENT` block keep their values through a warm restart, `POST /api/devices/{name}/restart`, and through `/reload` while the new programs still declare them retained. A cold restart, `/reset`, still gives every variable its initial value.
 - Structured Text: `INSERT`, `DELETE` and `REPLACE` on strings; `BCD_TO_INT`, `INT_TO_BCD`, `WORD_BCD_TO_INT`, `INT_TO_BCD_WORD` and the like; and a value of an enumeration named with its type, `Mode#RUN`, which a variable of the same name does not hide.
 
