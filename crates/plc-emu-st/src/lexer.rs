@@ -562,7 +562,55 @@ mod tests {
             ]
         );
         assert!(tokens("T#5parsecs", "t").is_err());
-        assert!(tokens("DT#2024-01-01", "t").is_err());
+    }
+
+    #[test]
+    fn dates_and_times_of_day() {
+        let shown: Vec<String> = lex(
+            "D#2026-12-16 date#2026-12-16 TOD#14:30:00.5 TIME_OF_DAY#07:05:00 \
+             DT#2026-12-16-14:30:00 DATE_AND_TIME#2026-12-16-14:30:00 LDT#1970-01-01-00:00:00",
+        )
+        .iter()
+        .map(Tok::describe)
+        .collect();
+        assert_eq!(
+            shown,
+            [
+                "D#2026-12-16",
+                "D#2026-12-16",
+                "TOD#14:30:00.500",
+                "TOD#07:05:00",
+                "DT#2026-12-16-14:30:00",
+                "DT#2026-12-16-14:30:00",
+                "DT#1970-01-01-00:00:00"
+            ]
+        );
+        // A - after the last digit is a subtraction, a . or a ) what follows.
+        let shown: Vec<String> = lex("(D#2026-12-16-D#2026-12-01).x TOD#12:00:00-T#1h")
+            .iter()
+            .map(Tok::describe)
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "(",
+                "D#2026-12-16",
+                "-",
+                "D#2026-12-01",
+                ")",
+                ".",
+                "X",
+                "TOD#12:00:00",
+                "-",
+                "T#3600000ms"
+            ]
+        );
+        let error = tokens("x := DT#2026-12-16;", "t").unwrap_err().to_string();
+        assert!(
+            error.contains("DT#2026-12-16 is not a literal such as DT#2026-12-16-14:30:00"),
+            "{error}"
+        );
+        assert!(tokens("D#2026-13-01", "t").is_err());
     }
 
     #[test]

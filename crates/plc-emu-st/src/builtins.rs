@@ -412,8 +412,8 @@ impl Builtin {
             "FLOOR" => Floor,
             "CEIL" => Ceil,
             "ADD" | "ADD_TIME" | "ADD_TOD_TIME" | "ADD_DT_TIME" => Add,
-            "SUB" | "SUB_TIME" | "SUB_DATE_DATE" | "SUB_TOD_TIME" | "SUB_TOD_TOD" | "SUB_DT_TIME"
-            | "SUB_DT_DT" => Sub,
+            "SUB" | "SUB_TIME" | "SUB_DATE_DATE" | "SUB_TOD_TIME" | "SUB_TOD_TOD"
+            | "SUB_DT_TIME" | "SUB_DT_DT" => Sub,
             "MUL" | "MUL_TIME" | "MULTIME" => Mul,
             "DIV" | "DIV_TIME" | "DIVTIME" => Div,
             "MOD" => Mod,

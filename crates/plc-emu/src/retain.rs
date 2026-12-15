@@ -46,7 +46,8 @@ use crate::runtime::Runtime;
 /// How often the file is written while kept values change.
 const EVERY: Duration = Duration::from_secs(1);
 
-/// A program's value in the file. A duration is `{ "ms": 5000 }`: no text is taken for one.
+/// A program's value in the file. A duration is `{ "ms": 5000 }`, and a date or a time of day
+/// `{ "at": "DT#2026-12-16-14:30:00" }`: no text is taken for one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 enum Stored {
@@ -55,6 +56,7 @@ enum Stored {
     Number(f64),
     Text(String),
     Time { ms: i64 },
+    Moment { at: String },
 }
 
 impl Stored {
@@ -64,19 +66,25 @@ impl Stored {
             Value::Int(n) => Stored::Whole(*n),
             Value::Real(x) if x.is_finite() => Stored::Number(*x),
             Value::Time(ms) => Stored::Time { ms: *ms },
+            Value::Date(_) | Value::Tod(_) | Value::Dt(_) => Stored::Moment {
+                at: value.to_string(),
+            },
             Value::Str(text) => Stored::Text(text.clone()),
             Value::Real(_) | Value::Array(_) | Value::Record(_) => return None,
         })
     }
 
-    fn value(&self) -> Value {
-        match self {
+    fn value(&self) -> Option<Value> {
+        Some(match self {
             Stored::Flag(flag) => Value::Bool(*flag),
             Stored::Whole(n) => Value::Int(*n),
             Stored::Number(x) => Value::Real(*x),
             Stored::Text(text) => Value::Str(text.clone()),
             Stored::Time { ms } => Value::Time(*ms),
-        }
+            Stored::Moment { at } => {
+                crate::site::literal(at).filter(|v| !matches!(v, Value::Time(_)))?
+            }
+        })
     }
 }
 
@@ -123,7 +131,8 @@ fn give(runtime: &mut Runtime, at: Option<usize>, kept: &BTreeMap<String, Stored
         .collect();
     kept.iter()
         .filter(|(path, stored)| {
-            wanted.contains(*path) && runtime.poke(at, path, stored.value()).is_ok()
+            let value = stored.value().filter(|_| wanted.contains(*path));
+            value.is_some_and(|value| runtime.poke(at, path, value).is_ok())
         })
         .count()
 }
@@ -508,12 +517,18 @@ mod tests {
             (Value::Real(0.1), "0.1"),
             (Value::Time(1500), r#"{"ms":1500}"#),
             (Value::Str("T#5s".into()), r#""T#5s""#),
+            (
+                Value::Dt(1_797_431_400_250),
+                r#"{"at":"DT#2026-12-16-14:30:00.250"}"#,
+            ),
+            (Value::Tod(52_200_000), r#"{"at":"TOD#14:30:00"}"#),
+            (Value::Date(-86_400_000), r#"{"at":"D#1969-12-31"}"#),
         ];
         for (value, text) in cases {
             let stored = Stored::of(&value).unwrap();
             assert_eq!(serde_json::to_string(&stored).unwrap(), text);
             let back: Stored = serde_json::from_str(text).unwrap();
-            assert_eq!(back.value(), value);
+            assert_eq!(back.value(), Some(value));
         }
         assert_eq!(Stored::of(&Value::Real(f64::NAN)), None);
     }

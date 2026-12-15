@@ -804,10 +804,6 @@ fn what_does_not_add_up_is_refused_before_it_runs() {
     );
 
     assert_eq!(
-        build_error("PROGRAM P VAR d : DATE; END_VAR END_PROGRAM"),
-        "test.st:1:19: DATE: dates and times of day are not supported"
-    );
-    assert_eq!(
         build_error("PROGRAM P VAR x : Missing; END_VAR END_PROGRAM"),
         "test.st:1:19: MISSING is not a type"
     );
@@ -956,8 +952,121 @@ fn an_enumeration_value_is_named_with_its_type() {
     );
     let error = build_error("PROGRAM P VAR m : INT; END_VAR m := Shape#ROUND; END_PROGRAM");
     assert!(error.contains("is not an enumeration"), "{error}");
-    let error = build_error("PROGRAM P VAR d : INT; END_VAR d := D#2024-01-01; END_PROGRAM");
-    assert!(error.contains("D# literals are not supported"), "{error}");
+}
+
+#[test]
+fn dates_and_times_of_day() {
+    let m = run("PROGRAM P
+        VAR
+            day : DATE := D#2026-12-16;
+            start : TOD := TOD#22:00:00;
+            stop : TIME_OF_DAY := TOD#06:00:00;
+            now : DT := DT#2026-12-16-23:15:30.250;
+            epoch : DATE_AND_TIME;
+            later, built, midnight : DT;
+            clock, made : TOD;
+            today, first : DATE;
+            since, open : TIME;
+            night, same : BOOL;
+            seconds : UDINT;
+            text : STRING;
+            weekday : INT;
+            year, month, dayOfMonth, hour, minute, second, ms : INT;
+            h2, m2 : INT;
+        END_VAR
+        later := now + T#1h;
+        clock := DT_TO_TOD(now);
+        today := DATE_AND_TIME_TO_DATE(later);
+        since := later - DT#2026-12-16-00:00:00;
+        open := SUB_TOD_TOD(stop, start) + T#24h;
+        (* A window round midnight: after the start, or before the stop. *)
+        night := clock >= start OR clock < stop;
+        same := today = day;
+        seconds := DT_TO_UDINT(now);
+        text := DT_TO_STRING(later);
+        weekday := DAY_OF_WEEK(day);
+        midnight := CONCAT_DATE_TOD(today, TOD#00:00:00);
+        SPLIT_DT(IN := now, YEAR => year, MONTH => month, DAY => dayOfMonth, HOUR => hour,
+                 MINUTE => minute, SECOND => second, MILLISECOND => ms);
+        SPLIT_TOD(start, HOUR => h2, MINUTE => m2);
+        built := CONCAT_DT(year, month, dayOfMonth, hour, minute, second, ms);
+        first := CONCAT_DATE(YEAR := year, MONTH := month, DAY := 1);
+        made := CONCAT_TOD(h2, m2 + 5, 0, 0);
+        END_PROGRAM");
+    let shown = |name: &str| m.watch(name).unwrap().to_string();
+    assert_eq!(shown("P.epoch"), "DT#1970-01-01-00:00:00");
+    assert_eq!(shown("P.later"), "DT#2026-12-17-00:15:30.250");
+    assert_eq!(shown("P.clock"), "TOD#23:15:30.250");
+    assert_eq!(shown("P.today"), "D#2026-12-17");
+    assert_eq!(shown("P.since"), "T#87330250ms");
+    assert_eq!(shown("P.open"), "T#28800000ms");
+    assert!(flag(&m, "P.night") && !flag(&m, "P.same"));
+    assert_eq!(int(&m, "P.seconds"), 1_797_462_930);
+    assert_eq!(shown("P.text"), "DT#2026-12-17-00:15:30.250");
+    // The 16th of December 2026 is a Wednesday.
+    assert_eq!(int(&m, "P.weekday"), 3);
+    assert_eq!(shown("P.midnight"), "DT#2026-12-17-00:00:00");
+    let parts: Vec<i64> = [
+        "year",
+        "month",
+        "dayOfMonth",
+        "hour",
+        "minute",
+        "second",
+        "ms",
+    ]
+    .iter()
+    .map(|name| int(&m, &format!("P.{name}")))
+    .collect();
+    assert_eq!(parts, [2026, 12, 16, 23, 15, 30, 250]);
+    assert_eq!(shown("P.built"), shown("P.now"));
+    assert_eq!(shown("P.first"), "D#2026-12-01");
+    assert_eq!(shown("P.made"), "TOD#22:05:00");
+
+    // What does not add up is refused before it runs, or stops the scan.
+    let refused = |body: &str| {
+        build_error(&format!(
+            "PROGRAM P VAR d : DATE; t : TOD; dt : DT; n : DINT; END_VAR {body} END_PROGRAM"
+        ))
+    };
+    assert!(
+        refused("dt := n;").contains("DINT"),
+        "{}",
+        refused("dt := n;")
+    );
+    assert!(
+        refused("n := dt;").contains("DATE_AND_TIME"),
+        "{}",
+        refused("n := dt;")
+    );
+    assert!(
+        refused("d := dt;").contains("DATE_AND_TIME"),
+        "{}",
+        refused("d := dt;")
+    );
+    assert!(refused("SPLIT_DATE(d, HOUR => n);").contains("no output HOUR"));
+    let mut machine = build(
+        "PROGRAM P VAR d : DATE; n : INT := 30; END_VAR
+        d := CONCAT_DATE(2026, 2, n); END_PROGRAM",
+    );
+    let error = machine
+        .scan(&mut NoHost::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("there is no day 2026-2-30"), "{error}");
+
+    // The host's clock as a date and time.
+    let mut machine =
+        build("PROGRAM P VAR now : DT; END_VAR now := TO_DT(EMU_UNIX()); END_PROGRAM");
+    let mut host = NoHost {
+        now_ms: 1_797_431_400_000,
+        ..NoHost::default()
+    };
+    machine.scan(&mut host).unwrap();
+    assert_eq!(
+        machine.watch("P.now").unwrap().to_string(),
+        "DT#2026-12-16-14:30:00"
+    );
 }
 
 #[test]

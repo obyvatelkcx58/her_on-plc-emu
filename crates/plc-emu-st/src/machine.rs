@@ -502,16 +502,7 @@ impl<'u> Compiler<'u, '_> {
         if let Some(kind) = StdFb::lookup(name) {
             return Ok(Type::StdFb(kind));
         }
-        Err(self.error(
-            pos,
-            match name {
-                "DATE" | "TIME_OF_DAY" | "TOD" | "DATE_AND_TIME" | "DT" | "LDATE" | "LTOD"
-                | "LDT" => {
-                    format!("{name}: dates and times of day are not supported")
-                }
-                _ => format!("{name} is not a type"),
-            },
-        ))
+        Err(self.error(pos, format!("{name} is not a type")))
     }
 
     fn resolve_type(&mut self, ty: &TypeRef) -> Result<Type, Error> {

@@ -399,16 +399,14 @@ fn tuned(personality: Personality, overrides: &toml::Table) -> Result<Personalit
     Personality::parse(&toml::to_string(&value)?).map_err(|e| anyhow!(e))
 }
 
-/// A value of the site as a program's value: a `T#` string is a duration.
+/// A value of the site as a program's value: a `T#` string is a duration, a `D#`, `TOD#` or
+/// `DT#` one a date, a time of day or both.
 pub fn value(value: &toml::Value) -> Result<Value> {
     Ok(match value {
         toml::Value::Boolean(b) => Value::Bool(*b),
         toml::Value::Integer(n) => Value::Int(*n),
         toml::Value::Float(x) => Value::Real(*x),
-        toml::Value::String(text) => match duration(text) {
-            Some(ms) => Value::Time(ms),
-            None => Value::Str(text.clone()),
-        },
+        toml::Value::String(text) => literal(text).unwrap_or_else(|| Value::Str(text.clone())),
         toml::Value::Array(items) => {
             Value::Array(items.iter().map(self::value).collect::<Result<_>>()?)
         }
@@ -427,6 +425,24 @@ pub fn duration(text: &str) -> Option<i64> {
     let tokens = plc_emu_st::lexer::tokens(&upper, "value").ok()?;
     match tokens.first().map(|t| &t.0) {
         Some(plc_emu_st::lexer::Tok::Time(ms)) => Some(*ms),
+        _ => None,
+    }
+}
+
+/// The value of a text that is a literal of a duration, of a date or of a time of day and
+/// nothing else: `T#1m30s`, `D#2026-12-16`, `TOD#14:30:00`, `DT#2026-12-16-14:30:00`.
+pub fn literal(text: &str) -> Option<Value> {
+    if let Some(ms) = duration(text) {
+        return Some(Value::Time(ms));
+    }
+    let upper = text.trim().to_uppercase();
+    upper.split_once('#')?;
+    let tokens = plc_emu_st::lexer::tokens(&upper, "value").ok()?;
+    match tokens.as_slice() {
+        [
+            (plc_emu_st::lexer::Tok::Date(value), _),
+            (plc_emu_st::lexer::Tok::Eof, _),
+        ] => Some(value.clone()),
         _ => None,
     }
 }

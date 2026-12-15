@@ -190,12 +190,29 @@ their type (`Mode#RUN`); every statement; the standard functions, with those on 
 decimal (`BCD_TO_INT`, `INT_TO_BCD`, `WORD_BCD_TO_INT` and the like), and the standard function
 blocks (`TON`, `TOF`, `TP`, `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`, `RS`); and
 `CONFIGURATION` blocks for the tasks, their intervals and their priorities. Not supported:
-pointers and references, methods and interfaces, the date and time-of-day types, and `ULINT`
-arithmetic above 2^63 (a 64-bit value is computed with a sign; `16#` literals give any pattern of
-bits). A program without a configuration runs each `PROGRAM` in the order of its files. With one,
+pointers and references, methods and interfaces, and `ULINT` arithmetic above 2^63 (a 64-bit
+value is computed with a sign; `16#` literals give any pattern of bits). A program without a
+configuration runs each `PROGRAM` in the order of its files. With one,
 of the programs due in the same scan those of the task with the lowest `PRIORITY` run first (0 is
 the highest); those of the same priority, and after them those whose task states none, run in the
 order of the configuration.
+
+**Dates and times of day.** `DATE`, `TIME_OF_DAY` (`TOD`) and `DATE_AND_TIME` (`DT`), to the
+millisecond and without a time zone, with their literals: `D#2026-12-16`, `TOD#14:30:00`,
+`DT#2026-12-16-14:30:00`. A date and time, or a time of day, plus or minus a `TIME` is one again,
+a time of day round midnight; two of a kind compare, and their difference is a `TIME`
+(`ADD_DT_TIME`, `SUB_TOD_TOD` and the like do the same). `CONCAT_DATE_TOD`, `CONCAT_DATE`,
+`CONCAT_TOD` and `CONCAT_DT` put one together, `SPLIT_DATE`, `SPLIT_TOD` and `SPLIT_DT` take it
+apart, `DAY_OF_WEEK` is 0 on a Sunday. `DT_TO_DATE` and `DT_TO_TOD` give the two halves; as a
+number a date and a date and time are the seconds since 1970 and a time of day the milliseconds
+since midnight, so `TO_DT(EMU_UNIX())` is the device's clock and `DT_TO_UDINT(now)` fits a
+register. Only a conversion turns one into a number, or into another kind.
+
+```
+now := TO_DT(EMU_UNIX());
+SPLIT_DT(now, HOUR => hour, MINUTE => minute);
+night := DT_TO_TOD(now) >= TOD#22:00:00 OR DT_TO_TOD(now) < TOD#06:00:00;
+```
 
 **RETAIN.** The variables of a `VAR RETAIN` or `VAR PERSISTENT` block, of a program or global,
 keep their values through a warm restart (`POST /api/devices/{name}/restart`), as the device's

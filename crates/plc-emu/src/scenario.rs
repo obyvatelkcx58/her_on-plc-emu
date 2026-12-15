@@ -479,10 +479,12 @@ impl Expect {
     }
 }
 
-/// A program's variable as an expectation takes it: a number, or the text of a `STRING`.
+/// A program's variable as an expectation takes it: a number, the text of a `STRING`, or the
+/// literal of a date or of a time of day.
 fn variable(path: &str, value: Value) -> Result<Scalar> {
     match value {
         Value::Str(text) => Ok(Scalar::Text(text)),
+        Value::Date(_) | Value::Tod(_) | Value::Dt(_) => Ok(Scalar::Text(value.to_string())),
         other => other
             .as_f64()
             .map(Scalar::Number)
