@@ -26,6 +26,10 @@ jitter = "2ms"
 answer = "end-of-scan"       # the Modbus server device runs in the bus cycle task
 scan_jitter = "2ms"
 
+[hardware]
+description = "A controller with the CODESYS Control runtime (a WAGO PFC, a Schneider M241/M251, an IPC, a Raspberry Pi): its tasks run at the cycles the project sets, and the Modbus TCP server device runs in the bus cycle task. The processor is the device's: give its times here, or measure."
+cpu = ""
+
 [iec."%IW"]
 area = "holding-register"    # what a master writes is the program's input
 [iec."%QW"]

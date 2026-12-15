@@ -256,6 +256,8 @@ pub struct RegisterMap {
     /// What the file says that the emulator does not use: unknown keys, most likely typing
     /// mistakes.
     pub notes: Vec<String>,
+    /// The unknown keys, each with where it is.
+    unknown: BTreeMap<String, Vec<String>>,
 }
 
 impl RegisterMap {
@@ -325,30 +327,41 @@ impl RegisterMap {
             }
         }
         points.sort_by_key(|p| (p.area, p.register));
-        let notes = unknown
-            .into_iter()
-            .filter_map(|(key, places)| {
-                let first = places.first()?;
-                Some(match places.len() {
-                    1 => format!("{first}: unknown key {key:?}, not used"),
-                    n => format!("{first} and {} more: unknown key {key:?}, not used", n - 1),
-                })
-            })
-            .collect();
         Ok(RegisterMap {
             name: header.name.unwrap_or_else(|| default_name.to_owned()),
             description: header.description.unwrap_or_default(),
             byte_order: header.byte_order,
             points,
             bits,
-            notes,
+            notes: notes(&unknown),
+            unknown,
         })
+    }
+
+    /// Takes `keys` in silence: keys the file carries for another program that reads it too.
+    pub fn allow(&mut self, keys: &[String]) {
+        self.unknown.retain(|key, _| !keys.contains(key));
+        self.notes = notes(&self.unknown);
     }
 
     /// The point named `name`.
     pub fn point(&self, name: &str) -> Option<&Point> {
         self.points.iter().find(|p| p.name == name)
     }
+}
+
+/// One note an unknown key, with the first place it is at.
+fn notes(unknown: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+    unknown
+        .iter()
+        .filter_map(|(key, places)| {
+            let first = places.first()?;
+            Some(match places.len() {
+                1 => format!("{first}: unknown key {key:?}, not used"),
+                n => format!("{first} and {} more: unknown key {key:?}, not used", n - 1),
+            })
+        })
+        .collect()
 }
 
 /// Keys a client of the device reads in the same file, which mean nothing to an emulator.
@@ -645,6 +658,11 @@ mod tests {
         assert_eq!(map.notes.len(), 2, "{:?}", map.notes);
         assert!(map.notes[0].contains("speedLimit") && map.notes[0].contains("\"colour\""));
         assert!(map.notes[1].contains("and 1 more") && map.notes[1].contains("\"tag\""));
+        // A key another program reads in the same file, taken in silence.
+        let mut map = map;
+        map.allow(&["tag".to_owned()]);
+        assert_eq!(map.notes.len(), 1, "{:?}", map.notes);
+        assert!(map.notes[0].contains("\"colour\""));
     }
 
     #[test]

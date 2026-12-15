@@ -7,6 +7,7 @@
 //! http = "127.0.0.1:8080"          # the REST API; left out, there is none
 //! seed = 1                          # jitter and EMU_RANDOM() draw the same numbers every run
 //! time_scale = 1.0                  # 10: ten seconds of the process pass in one
+//! map_keys = ["tag"]                # keys the maps carry for another program: taken in silence
 //!
 //! [world]                           # programs that simulate the process, not a device
 //! programs = ["world/process.st"]
@@ -20,7 +21,8 @@
 //! maps = ["maps/plc.toml"]
 //! programs = ["lib:control", "st/plc.st"]  # Structured Text, PLCopen XML (ladder, FBD), or a
 //!                                        # library built into the emulator
-//! scan = "50ms"                     # left out, the tasks' interval or the personality's scan
+//! scan = "50ms"                     # left out, the tasks' interval or the personality's scan;
+//!                                   # 0: cyclic, the next scan as soon as the last one ends
 //! params = { FLOW_MAX = 400.0 }     # global variables of the programs, set from here
 //! initial = { level = 55.0 }        # values of the map at start
 //! access = { flow = "read-write" }  # what a master may do, against the map
@@ -73,6 +75,7 @@ struct RawHeader {
     seed: Option<u64>,
     time_scale: Option<f64>,
     events: Option<usize>,
+    map_keys: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -236,6 +239,7 @@ impl Site {
             }),
         };
 
+        let raw_map_keys = raw.site.map_keys.clone();
         let mut devices = Vec::new();
         for raw in raw.devices {
             let place = format!("device {}", raw.name);
@@ -246,7 +250,8 @@ impl Site {
                 .with_context(|| format!("{place}: overrides"))?;
             let mut maps = Vec::new();
             for map in &raw.maps {
-                let map = RegisterMap::load(&file(map)).map_err(|e| anyhow!("{place}: {e}"))?;
+                let mut map = RegisterMap::load(&file(map)).map_err(|e| anyhow!("{place}: {e}"))?;
+                map.allow(&raw_map_keys);
                 notes.extend(map.notes.iter().map(|n| format!("{place}: {n}")));
                 maps.push(map);
             }
@@ -299,7 +304,7 @@ impl Site {
                     personality: personality.clone(),
                     maps: maps.clone(),
                     programs: raw.programs.iter().map(|p| program_path(base, p)).collect(),
-                    scan: raw.scan.map(|s| s.0.max(0.001)),
+                    scan: raw.scan.map(|s| s.0),
                     params: params.clone(),
                     initial: initial.clone(),
                     access: raw.access.clone(),

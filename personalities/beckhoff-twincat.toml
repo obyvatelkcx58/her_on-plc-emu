@@ -33,6 +33,10 @@ jitter = "5ms"               # assumed
 answer = "immediate"         # assumed: the server is a service beside the runtime
 scan_jitter = "1ms"          # assumed
 
+[hardware]
+description = "An Embedded PC (CX series) or an industrial PC with the TwinCAT 3 runtime beside Windows: the PLC tasks run at the cycles the project sets, on a PC-class processor, and the Modbus TCP server (TF6250) is a Windows service that answers on its own."
+cpu = ""
+
 [iec."%QW"]
 area = "holding-register"
 [iec."%MW"]

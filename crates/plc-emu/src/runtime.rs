@@ -26,7 +26,7 @@ use plc_emu_core::{
     Area, ByteOrder, DataType, Device, EventLog, Image, Rng, Tag, TagId, codec,
     personality::DirectAddress,
 };
-use plc_emu_st::{Direct, Host, Machine, ProgramInfo, Resolver, Type, Unit, Value};
+use plc_emu_st::{Direct, Host, Instructions, Machine, ProgramInfo, Resolver, Type, Unit, Value};
 use tokio::sync::watch;
 
 use crate::{
@@ -516,15 +516,22 @@ pub struct Station {
     tasks: Tasks,
     period_ms: f64,
     next_ms: f64,
+    /// When the scan that runs ends on the hardware: its end is signalled then.
+    end_ms: Option<f64>,
     ticks: watch::Sender<u64>,
     /// The error that stopped it, or the last one, if one did.
     pub fault: Option<String>,
     /// How many scans it has run.
     pub scans: u64,
-    /// How long its last scan took, in microseconds of real time.
+    /// How long its last scan took the emulator, in microseconds of real time.
     pub last_scan_us: u64,
     /// The longest one.
     pub max_scan_us: u64,
+    /// How long its last scan takes on the hardware of its personality, in microseconds; 0
+    /// when the personality gives no processor times.
+    pub hardware_scan_us: u64,
+    /// The instructions of its last scan.
+    pub instructions: Instructions,
 }
 
 impl Station {
@@ -664,7 +671,7 @@ impl Runtime {
                 .map_err(|e| anyhow!("device {}: {e}", config.name))?;
             let (machine, bindings) = built.map_or((None, Vec::new()), |(m, b)| (Some(m), b));
             let programs = machine.as_ref().map(Machine::programs).unwrap_or_default();
-            let period_ms = period(config.scan, &programs, config.personality.scan.0.max(0.001));
+            let period_ms = period(config.scan, &programs, config.personality.scan.0);
             // Devices do not start in step: each at its own moment of its first period.
             let next_ms = rng.unit() * period_ms;
             stations.push(Station {
@@ -675,11 +682,14 @@ impl Runtime {
                 tasks: Tasks::new(&programs),
                 period_ms,
                 next_ms,
+                end_ms: None,
                 ticks: watch::channel(0).0,
                 fault: None,
                 scans: 0,
                 last_scan_us: 0,
                 max_scan_us: 0,
+                hardware_scan_us: 0,
+                instructions: Instructions::default(),
             });
         }
 
@@ -759,6 +769,13 @@ impl Runtime {
     /// Runs what is due, and says how long the thread may sleep before something else is.
     pub fn step(&mut self) -> Duration {
         let now = self.clock.sim_ms();
+        // The scans that end now on their hardware.
+        for station in &mut self.stations {
+            if station.end_ms.is_some_and(|end| end <= now) {
+                station.end_ms = None;
+                station.ticks.send_modify(|count| *count += 1);
+            }
+        }
         if self.world.as_ref().is_some_and(|w| w.next_ms <= now) {
             self.scan_world(now);
         }
@@ -771,6 +788,7 @@ impl Runtime {
             .stations
             .iter()
             .map(|s| s.next_ms)
+            .chain(self.stations.iter().filter_map(|s| s.end_ms))
             .chain(self.world.iter().map(|w| w.next_ms))
             .fold(f64::MAX, f64::min);
         if next == f64::MAX {
@@ -828,8 +846,11 @@ impl Runtime {
         } = self;
         let station = &mut stations[at];
         let jitter = station.config.personality.timing.scan_jitter.0 * 1000.0 * rng.unit();
-        station.next_ms = later(station.next_ms, station.period_ms + jitter, now);
+        let planned = later(station.next_ms, station.period_ms + jitter, now);
+        station.next_ms = planned;
         let device = &directory.devices[at];
+        // How long the scan takes on the hardware, in milliseconds.
+        let mut busy_ms = 0.0;
         if device.running()
             && let Some(machine) = station.machine.as_mut()
         {
@@ -874,9 +895,28 @@ impl Runtime {
             let took = begun.elapsed().as_micros() as u64;
             station.last_scan_us = took;
             station.max_scan_us = station.max_scan_us.max(took);
+            let count = machine.take_instructions();
+            let hardware = &station.config.personality.hardware;
+            if hardware.timed() {
+                busy_ms = hardware.scan_time(count.bit, count.word, count.float) * 1000.0;
+            }
+            station.instructions = count;
+            station.hardware_scan_us = (busy_ms * 1000.0).round() as u64;
         }
+        // The scan ends when it would on the hardware: what waits for its end waits until then,
+        // and the next one starts no sooner; a cyclic task starts the next one at once.
+        let end = now + busy_ms;
+        station.next_ms = if station.period_ms > 0.0 {
+            planned.max(end)
+        } else {
+            end.max(now + CYCLIC_FLOOR_MS) + jitter
+        };
         station.scans += 1;
-        station.ticks.send_modify(|count| *count += 1);
+        if busy_ms > 0.0 {
+            station.end_ms = Some(end);
+        } else {
+            station.ticks.send_modify(|count| *count += 1);
+        }
     }
 
     /// Runs a device's programs again; `cold` gives every variable its initial value first.
@@ -925,7 +965,7 @@ impl Runtime {
         let (machine, bindings) = built.map_or((None, Vec::new()), |(m, b)| (Some(m), b));
         let programs = machine.as_ref().map(Machine::programs).unwrap_or_default();
         station.tasks = Tasks::new(&programs);
-        station.period_ms = period(config.scan, &programs, config.personality.scan.0.max(0.001));
+        station.period_ms = period(config.scan, &programs, config.personality.scan.0);
         station.machine = machine;
         station.bindings = bindings;
         station.fault = None;
@@ -971,6 +1011,10 @@ impl Runtime {
             .unwrap_or_default()
     }
 }
+
+/// The shortest scan of a cyclic task on the emulator, in milliseconds: shorter cycles would
+/// cost the host more than they show.
+const CYCLIC_FLOOR_MS: f64 = 1.0;
 
 /// The next moment of a cycle: one period after the last, or now, if the thread fell behind.
 fn later(next: f64, period: f64, now: f64) -> f64 {
@@ -1033,5 +1077,44 @@ mod tests {
     fn a_late_thread_does_not_catch_up_in_a_burst() {
         assert_eq!(later(100.0, 50.0, 120.0), 150.0);
         assert_eq!(later(100.0, 50.0, 400.0), 400.0);
+    }
+
+    #[test]
+    fn a_scan_takes_as_long_as_on_its_hardware() {
+        let dir = std::env::temp_dir().join(format!("plc-emu-hardware-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("count.st"),
+            "PROGRAM Count VAR n : DINT; END_VAR n := n + 1; END_PROGRAM",
+        )
+        .unwrap();
+        let text = r#"
+            [[devices]]
+            name = "slow"
+            programs = ["count.st"]
+            scan = 0
+            overrides = { hardware = { overhead = "50ms", word = "1ms" } }
+        "#;
+        let site = Site::parse(text, &dir.join("site.toml"), &dir).unwrap();
+        let mut runtime = Runtime::build(&site).unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(600) {
+            let wait = runtime.step();
+            std::thread::sleep(wait.min(Duration::from_millis(2)));
+        }
+        let station = &runtime.stations[0];
+        // The program's call, the load of n, the addition and the store: 4 instructions on words,
+        // 1 ms each, and 50 ms of the system's.
+        assert_eq!(
+            station.instructions,
+            Instructions {
+                bit: 0,
+                word: 4,
+                float: 0
+            }
+        );
+        assert_eq!(station.hardware_scan_us, 54_000);
+        // A cyclic task: a scan as soon as the last one ends, 54 ms each, not thousands of them.
+        assert!((9..=12).contains(&station.scans), "{} scans", station.scans);
     }
 }

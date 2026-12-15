@@ -16,7 +16,8 @@ on the wire.
   fields, alarms.
 - **Personalities**: generic, Schneider Electric Modicon, Rockwell Logix, GE Fanuc / PACSystems,
   Siemens S7, Beckhoff TwinCAT, CODESYS, OpenPLC: word order, memory, what a gap or a write out of
-  range gets, connections, when a request is served, timing.
+  range gets, connections, when a request is served, timing, and the processor: a scan takes as
+  long as it would on the real one.
 - **A world**: programs that simulate the process the devices control, and that tests move.
 - **Scenario tests** in TOML, run through Modbus as a master would.
 - **A REST API** to read the devices, set and force values, poke variables and inject faults.
@@ -73,6 +74,7 @@ name = "demo"
 http = "127.0.0.1:8080"          # the REST API; left out, there is none
 seed = 1                          # jitter and EMU_RANDOM() draw the same numbers every run
 time_scale = 1.0                  # 10: ten seconds of the process pass in one
+map_keys = ["tag"]                # keys the maps carry for another program: taken in silence
 
 [world]                           # programs that simulate the process, not a device
 programs = ["world/process.st"]
@@ -85,7 +87,8 @@ unit_id = 1
 personality = "schneider-modicon" # a built-in one, or a file
 maps = ["maps/plc.toml"]
 programs = ["lib:control", "st/plc.st"]  # Structured Text, PLCopen XML, or a built-in library
-scan = "50ms"                     # left out, the tasks' interval or the personality's scan
+scan = "50ms"                     # left out, the tasks' interval or the personality's scan;
+                                  # 0: cyclic, the next scan as soon as the last one ends
 params = { FLOW_MAX = 400.0 }     # global variables of the programs, set from here
 initial = { level = 55.0 }        # values of the map at start
 access = { flow = "read-write" }  # what a master may do, against the map
@@ -130,7 +133,8 @@ levelBand = { source = "alarms", bits = "6-7", labels = ["Normal", "Low", "Very 
   write, and the personality says what a value out of range gets.
 - Bit fields are values of their own, written by programs and read by masters.
 - Keys only a client has a use for (`deadband`, `refresh`) pass in silence; any other unknown key
-  is a note of `plc-emu check`.
+  is a note of `plc-emu check`, unless the site lists it in `map_keys`: a map file shared with
+  another program may carry keys of its own.
 
 ## Programs
 
@@ -194,6 +198,19 @@ built-in ones answer to their maker's name too (`schneider`, `rockwell`, `ge`, `
 | `codesys` | CDAB | inputs (%IW) and outputs (%QW) of the server device | at the end of the bus cycle | 8 |
 | `openplc` | ABCD | %QW from 0, %MW from 1024, %MD from 2048, %ML from 4096 | at once | no limit |
 
+The processors, whose times make a scan as long as on the real thing (see [Timing](#timing-and-the-probe)).
+\* is assumed, the rest is from the maker's data sheet:
+
+| Personality | Processor | Bit | Word | Float | Overhead | Task |
+| --- | --- | --- | --- | --- | --- | --- |
+| `schneider-modicon` | BMX P34 2020 | 0.123 µs | 0.217 µs | 1 µs\* | 0.7 ms | MAST, periodic, 50 ms |
+| `siemens-s7` | CPU 1214C | 0.08 µs | 1.7 µs | 2.3 µs | 0.5 ms\* | OB1, cyclic |
+| `ge-fanuc` | IC695CPE305 | 0.072 µs | 0.15 µs\* | 0.3 µs\* | 1 ms\* | normal sweep, cyclic |
+
+The others give no times: Rockwell gives one for each instruction on each controller, not one a
+kind; Beckhoff, CODESYS and OpenPLC run on processors of every size. Their scans take what they take
+the emulator until `[hardware]` gives times, from a data sheet or measured.
+
 **What is documented and what is assumed.** Each personality file lists in `references` the
 documents its values come from, and marks with `# assumed` the values no document gives:
 
@@ -205,7 +222,11 @@ documents its values come from, and marks with `# assumed` the values no documen
 - Siemens: MB_SERVER called by the cyclic program, one instance a connection, from the Siemens
   Industry Online Support entry 102020340;
 - Beckhoff: the memory areas of the TF6250 default configuration;
-- OpenPLC: its documented Modbus addressing.
+- OpenPLC: its documented Modbus addressing;
+- the processors: the data sheets of the BMX P34 2020 (8.1 Kinst/ms of Boolean instructions, 6.4
+  Kinst/ms of 65 % Boolean and 35 % fixed arithmetic, a system overhead of 0.7 ms a MAST cycle), of
+  the CPU 1214C (bit 0.08 µs, word 1.7 µs, floating point 2.3 µs) and of the IC695CPE305 (0.072
+  ms per 1000 Boolean instructions).
 
 How long an answer takes, its jitter and how much longer a scan may run are not in any manual:
 they are assumptions until measured with `plc-emu probe`. `plc-emu personalities NAME` prints a
@@ -226,7 +247,31 @@ scan_jitter = "2ms"      # a scan takes up to this much longer than its interval
 [clock]                  # the controller's own clock, which stamps what it measures
 offset = 0.0             # seconds ahead of the host's clock
 drift_ppm = 0.0          # how fast it runs away
+
+[hardware]               # what the device is, and how fast its processor is
+description = "BMX P34 2020: a processor module of the Modicon M340 range"
+cpu = "BMX P34 2020"
+bit = "0.123us"          # one instruction on bits: a contact, a coil, a logic operation
+word = "0.217us"         # on words: a move, a comparison, integer arithmetic, a call
+float = "1us"            # in floating point
+overhead = "0.7ms"       # what the system takes of each scan besides the program
 ```
+
+**How long a scan takes.** A program that takes a controller 3 ms takes the emulator a few
+microseconds. With `[hardware]`, the emulator counts the instructions of each scan as a data sheet
+counts them, on bits, on words and in floating point (each load, store, operation, call, jump and
+step of a loop), and the scan ends when it would on the hardware, after
+`overhead + bits × bit + words × word + floats × float`: the emulator sleeps what the hardware takes
+beyond its own time. The requests that wait for the end of the scan (`answer = "end-of-scan"`) are
+served then, the next scan starts no sooner, and a scan longer than its period pushes the next one,
+as an overrun does. A cyclic task (`scan = 0`: Siemens OB1, a GE normal sweep, a Logix continuous
+task) starts the next scan as soon as the last one ends: on the emulator, no sooner than a
+millisecond after it started. `GET /api/devices/{name}` shows the last scan's instructions and its
+time on the hardware (`hardware_scan_us`) beside the emulator's (`last_scan_us`).
+
+A standard function counts as one instruction and a standard function block as a few: a `SQRT` or
+a `TON` takes a real processor longer than an addition. Without processor times, measure: a
+counter the program increments each scan, watched with `plc-emu probe --watch`, gives the scan.
 
 What a manual does not say can be seen from outside. `plc-emu probe` asks a real controller with
 reads only, functions 1, 2, 3, 4, 17 and 43, and never a function that writes: what it answers,
@@ -281,8 +326,8 @@ the order of their names.
 | Method and path | What it does |
 | --- | --- |
 | `GET /api/health` | The site's name, uptime and devices |
-| `GET /api/devices` | Every device: address, personality, scan, state, counters |
-| `GET /api/devices/{name}` | One device, with its programs and the notes on its maps |
+| `GET /api/devices` | Every device: address, personality, scan, state, counters, the time of its last scan on the emulator and on the hardware |
+| `GET /api/devices/{name}` | One device, with its programs, the notes on its maps, its timing, clock and hardware, and the instructions of its last scan |
 | `GET /api/devices/{name}/points` | The values of its maps, in engineering units |
 | `PUT /api/devices/{name}/points/{point}` | `{"value": 12.5}` sets a value as its program would; `{"force": 12.5}` forces it, `{"force": null}` releases it |
 | `GET /api/devices/{name}/variables?filter=x` | Its programs' variables |

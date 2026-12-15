@@ -3,16 +3,21 @@
 # Documented (see `references`): the program calls MB_SERVER cyclically, and each connection
 # needs an instance and a connection ID of its own, so a request is served when the program
 # comes round to the call; the holding registers are a data block the program names.
-# Assumed: everything else, the list of functions among it (newer versions of the instruction
-# take more: add what yours has). `plc-emu probe` times a real controller.
+# The processor (CPU 1214C, data sheet): 0.08 us a bit operation, 1.7 us a word operation, 2.3 us
+# a floating point one. OB1 is cyclic: a cycle takes what the program and the system take.
+# Assumed: everything else, the system's share of a cycle and the list of functions among it
+# (newer versions of the instruction take more: add what yours has). `plc-emu probe` times a
+# real controller.
 
 name = "siemens-s7"
 description = "Siemens S7-1200/1500 style with MB_SERVER: the holding registers are a data block of the size the program gives it, big-endian, each MB_SERVER instance serves one connection, and a request is served when the program calls the instruction. Direct addresses follow the generic rules, not STEP 7's byte offsets."
 references = [
     "Siemens Industry Online Support, entry 102020340: Modbus/TCP with instructions MB_CLIENT and MB_SERVER",
+    "Siemens, data sheet 6ES7214-1AG40-0XB0 (CPU 1214C): CPU processing times, bit operations 0.08 us, word operations 1.7 us, floating point arithmetic 2.3 us",
+    "Siemens, data sheet 6ES7511-1AK02-0AB0 (CPU 1511-1 PN): bit operations 60 ns, fixed point arithmetic 96 ns, floating point arithmetic 384 ns",
 ]
 byte_order = "ABCD"
-scan = "10ms"                # assumed
+scan = 0                     # OB1 is cyclic: the next cycle as soon as the last one ends
 functions = [1, 2, 3, 4, 5, 6, 15, 16]
 
 [addressing]
@@ -30,3 +35,11 @@ delay = "1ms"                # assumed
 jitter = "2ms"               # assumed
 answer = "end-of-scan"       # when the cyclic program calls MB_SERVER
 scan_jitter = "2ms"          # assumed
+
+[hardware]
+description = "CPU 1214C: a compact S7-1200 controller. Its cyclic program (OB1) calls MB_SERVER, which serves one Modbus TCP connection an instance. For an S7-1500 CPU 1511-1 PN, set bit 60ns, word 96ns and float 384ns."
+cpu = "CPU 1214C (6ES7214-1AG40-0XB0)"
+bit = "0.08us"
+word = "1.7us"
+float = "2.3us"
+overhead = "0.5ms"           # assumed: the process images and the operating system's share

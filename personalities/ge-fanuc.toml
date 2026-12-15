@@ -6,17 +6,21 @@
 # input registers %AI, holding registers %R; with the default configuration %R is 1024 words
 # long; the Ethernet interface is served in the communications window of the sweep, which by
 # default runs until every pending request is done.
-# Assumed: delay, jitter, scan and scan_jitter. Not emulated: file records (functions 20, 21,
-# the %W memory). `plc-emu probe` times a real controller.
+# The processor (IC695CPE305, data sheet): 0.072 ms per 1000 Boolean instructions. The sweep is
+# normal by default: the next one as soon as the last one ends.
+# Assumed: delay, jitter, scan_jitter, the times of word and floating point instructions and the
+# sweep's overhead. Not emulated: file records (functions 20, 21, the %W memory).
+# `plc-emu probe` times a real controller.
 
 name = "ge-fanuc"
 description = "GE Fanuc Series 90 and PACSystems style (now Emerson): %R as holding registers, %AI as input registers, %Q as coils, %I as discrete inputs, 32-bit values low word first, requests served in the communications window of each sweep. Programs write %R100 as %MW99, %AI as %IW, %Q as %QX and %I as %IX."
 references = [
     "GFK-2224, PACSystems RX7i and RX3i TCP/IP Ethernet Communications User Manual: chapter Modbus/TCP Server",
     "GFK-2222, PACSystems CPU Reference Manual: parts of the CPU sweep, communications windows",
+    "Emerson, PACSystems RX3i CPE305 data sheet: Boolean execution speed 0.072 ms per 1000 Boolean instructions",
 ]
 byte_order = "CDAB"
-scan = "20ms"                # assumed
+scan = 0                     # a normal sweep: the next one as soon as the last one ends
 functions = [1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 22, 23]
 
 [addressing]
@@ -37,6 +41,14 @@ jitter = "2ms"               # assumed
 answer = "end-of-scan"       # the communications window of the sweep
 per_scan = 0                 # run to completion: every pending request
 scan_jitter = "2ms"          # assumed
+
+[hardware]
+description = "IC695CPE305: a PACSystems RX3i controller. Its sweep reads the inputs, solves the logic, writes the outputs, opens the communications windows and does its housekeeping, one sweep after the other; Modbus TCP is answered in the communications window."
+cpu = "IC695CPE305"
+bit = "0.072us"              # 0.072 ms per 1000 Boolean instructions
+word = "0.15us"              # assumed
+float = "0.3us"              # assumed
+overhead = "1ms"             # assumed: the I/O scan, the windows and the housekeeping of a sweep
 
 [iec."%MW"]
 area = "holding-register"

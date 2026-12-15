@@ -794,4 +794,20 @@ mod tests {
             5
         );
     }
+
+    #[test]
+    fn hardware_times_a_scan() {
+        let modicon = Personality::builtin("schneider-modicon").unwrap().hardware;
+        assert!(modicon.timed());
+        assert!(!Personality::default().hardware.timed());
+        // 1000 instructions on bits, 500 on words and 10 in floating point, and the overhead.
+        let seconds = modicon.scan_time(1000, 500, 10);
+        let expected = modicon.overhead.0
+            + 1000.0 * modicon.bit.0
+            + 500.0 * modicon.word.0
+            + 10.0 * modicon.float.0;
+        assert!((seconds - expected).abs() < 1e-12);
+        assert!(seconds > modicon.overhead.0);
+        assert!(Personality::parse("[hardware]\nbit = \"0.1us\"\nwatts = 3").is_err());
+    }
 }

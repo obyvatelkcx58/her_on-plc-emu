@@ -21,9 +21,9 @@ pub fn parse_duration(text: &str) -> Result<f64, String> {
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
         .ok_or_else(|| format!("duration {text:?} has no unit (ns, us, ms, s, m, h or d)"))?;
     let (number, unit) = text.split_at(split);
-    let number: f64 = number
-        .parse()
-        .map_err(|_| format!("duration {text:?} is not a number followed by ns, us, ms, s, m, h or d"))?;
+    let number: f64 = number.parse().map_err(|_| {
+        format!("duration {text:?} is not a number followed by ns, us, ms, s, m, h or d")
+    })?;
     let seconds = match unit.trim() {
         "ns" => number / 1e9,
         "us" | "\u{b5}s" => number / 1e6,

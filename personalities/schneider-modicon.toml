@@ -3,14 +3,17 @@
 # Documented (see `references`): the controller serves a fixed number of requests each MAST
 # cycle and queues the rest (8 on a BMX P34 20, 32 in server mode on an M580 BMEP584040); a
 # typical cycle is 50 to 100 ms; an M340 takes 32 server connections.
-# Assumed: delay, jitter, scan_jitter, and the memory sizes, which are whatever the application
-# configures. `plc-emu probe` times a real controller.
+# The processor (BMX P34 2020, data sheet): 8.1 Kinst/ms of Boolean instructions, 6.4 Kinst/ms
+# of 65 % Boolean and 35 % fixed arithmetic, a system overhead of 0.7 ms a MAST cycle.
+# Assumed: delay, jitter, scan_jitter, the time of a floating point instruction, and the memory
+# sizes, which are whatever the application configures. `plc-emu probe` times a real controller.
 
 name = "schneider-modicon"
 description = "Schneider Electric Modicon M340/M580 style: %MW words that functions 3 and 4 read alike, %M bits that functions 1 and 2 read alike, 32-bit values low word first, requests served a few each MAST cycle."
 references = [
     "Schneider Electric FAQ000271408, M580 Modbus requests handled in one scan cycle: https://www.se.com/ae/en/faqs/FAQ000271408/",
     "Schneider Electric, Modicon automation platform catalogue (May 2012): processing capacities of Modicon platforms; number of simultaneous TCP/IP connections",
+    "Schneider Electric, BMXP342020 product data sheet: 8.1 Kinst/ms (100 % Boolean), 6.4 Kinst/ms (65 % Boolean + 35 % fixed arithmetic), system overhead 0.7 ms (MAST task) and 0.13 ms (FAST task)",
 ]
 byte_order = "CDAB"          # a REAL or DINT in two %MW has its low word first
 scan = "50ms"                # the MAST task
@@ -35,6 +38,14 @@ jitter = "2ms"               # assumed
 answer = "end-of-scan"       # requests are counted and served a MAST cycle
 per_scan = 8                 # BMX P34 20: 8 a cycle; an M580 BMEP584040: 32
 scan_jitter = "5ms"          # assumed
+
+[hardware]
+description = "BMX P34 2020: a processor module of the Modicon M340 range. It runs the MAST task of a Control Expert application, periodic or cyclic, and answers Modbus TCP on its Ethernet port at the end of each MAST cycle."
+cpu = "BMX P34 2020"
+bit = "0.123us"              # 8.1 Kinst/ms of Boolean instructions
+word = "0.217us"             # what 6.4 Kinst/ms of 65 % Boolean and 35 % fixed arithmetic leaves
+float = "1us"                # assumed: the data sheet gives none
+overhead = "0.7ms"           # the system overhead of a MAST cycle; of a FAST one, 0.13 ms
 
 [identity]                   # example values: put what your controller reports
 vendor_name = "Schneider Electric"

@@ -26,3 +26,7 @@ delay = "2ms"
 jitter = "3ms"
 answer = "end-of-scan"       # the add-on instruction runs in a task of the program
 scan_jitter = "2ms"
+
+[hardware]
+description = "A CompactLogix 5380 or ControlLogix 5580 controller: continuous and periodic tasks run the program, the Modbus TCP server add-on instruction among it. Rockwell gives the time of each instruction on each controller (1756-RM087), not one a kind: set bit, word and float from it, or measure."
+cpu = ""

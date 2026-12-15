@@ -140,6 +140,7 @@ fn summary(api: &Api, at: usize, runtime: &Runtime) -> Json_ {
         "scans": station.scans,
         "last_scan_us": station.last_scan_us,
         "max_scan_us": station.max_scan_us,
+        "hardware_scan_us": station.hardware_scan_us,
         "comm": comm_text(device.comm()),
         "stats": {
             "requests": load(&stats.requests),
@@ -200,6 +201,9 @@ async fn device(State(api): State<Arc<Api>>, Path(name): Path<String>) -> Reply 
     answer["notes"] = json!(station.device.notes());
     answer["timing"] = json!(station.device.personality().timing);
     answer["clock"] = json!(station.device.personality().clock);
+    answer["hardware"] = json!(station.device.personality().hardware);
+    let count = station.instructions;
+    answer["instructions"] = json!({ "bit": count.bit, "word": count.word, "float": count.float });
     Ok(Json(answer))
 }
 

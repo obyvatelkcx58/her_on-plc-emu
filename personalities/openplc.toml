@@ -23,6 +23,10 @@ jitter = "2ms"               # assumed
 answer = "immediate"         # the server has threads of its own and locks the image for a moment
 scan_jitter = "2ms"          # assumed
 
+[hardware]
+description = "The OpenPLC runtime on Linux, a Raspberry Pi or a PC: one task at the cycle the program sets, and a Modbus server of threads of its own."
+cpu = ""
+
 [iec."%QX"]
 area = "coil"
 bits_per_index = 8

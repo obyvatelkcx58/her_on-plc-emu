@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-15
+
+### Added
+
+- `[hardware]` in personalities: what the device is and does, its processor, the time of an instruction on bits, on words and in floating point, and the system's share of a scan. The emulator counts the instructions of each scan and ends the scan when the hardware would: the requests that wait for the end of a scan are served then, and the next scan starts no sooner.
+- The processors of the Modicon (BMX P34 2020), Siemens (CPU 1214C) and GE (IC695CPE305) personalities, from their data sheets, and a description of the hardware of every personality.
+- `scan = 0`: a cyclic task, whose next scan starts as soon as the last one ends.
+- `map_keys` in a site: the keys its maps carry for another program, taken in silence.
+- Durations in microseconds and nanoseconds (`0.08us`, `60ns`).
+- The REST API shows the instructions of a device's last scan and how long it takes on the hardware.
+
+### Changed
+
+- The Siemens and GE personalities scan cyclically, as OB1 and a normal sweep do, instead of every 10 and 20 ms.
+
 ## [0.1.0] - 2026-12-15
 
 ### Added

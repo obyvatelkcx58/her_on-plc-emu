@@ -1,6 +1,6 @@
 //! Whole programs through the parser and the machine.
 
-use plc_emu_st::{Direct, Host, Machine, NoHost, Resolver, Type, Value, parse};
+use plc_emu_st::{Direct, Host, Instructions, Machine, NoHost, Resolver, Type, Value, parse};
 
 fn build(source: &str) -> Machine {
     let unit = parse(source, "test.st").unwrap();
@@ -828,4 +828,33 @@ fn variables_are_listed_as_they_are_spelled() {
     assert!(m.poke("Main.limits", Value::Int(3)).is_err());
     assert!(m.poke("Main.nothing", Value::Int(3)).is_err());
     assert!(m.poke("Main.rampRate", Value::Str("x".into())).is_err());
+}
+
+#[test]
+fn a_scan_counts_its_instructions_as_a_data_sheet_does() {
+    let mut m = run("PROGRAM P
+        VAR x : BOOL; y : BOOL; n : INT; r : REAL; i : INT; END_VAR
+        x := NOT y;
+        n := n + 1;
+        r := r * 2.0;
+    END_PROGRAM");
+    // On bits: load y, NOT, store x. On words: the program's call, load n, the addition, store n,
+    // load r and store r. In floating point: the multiplication.
+    assert_eq!(
+        m.take_instructions(),
+        Instructions {
+            bit: 3,
+            word: 6,
+            float: 1
+        }
+    );
+    // Asked again, the count starts over.
+    assert_eq!(m.take_instructions().total(), 0);
+    // A loop counts its turns: each a comparison, a jump and a step, and its body.
+    let mut m = run("PROGRAM P
+        VAR i : INT; n : INT; END_VAR
+        FOR i := 1 TO 10 DO n := n + i; END_FOR;
+    END_PROGRAM");
+    let count = m.take_instructions();
+    assert!(count.word > 50 && count.bit >= 10, "{count:?}");
 }

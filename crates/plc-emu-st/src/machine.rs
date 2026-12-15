@@ -1728,7 +1728,9 @@ impl Exec<'_> {
                     _ => {}
                 }
                 let right = self.eval(right, frame)?;
-                if matches!(right, Value::Real(_)) && !matches!(left, Value::Real(_) | Value::Bool(_)) {
+                if matches!(right, Value::Real(_))
+                    && !matches!(left, Value::Real(_) | Value::Bool(_))
+                {
                     // Integer and floating point meet in floating point.
                     self.count.word = self.count.word.saturating_sub(1);
                     self.count.float += 1;
