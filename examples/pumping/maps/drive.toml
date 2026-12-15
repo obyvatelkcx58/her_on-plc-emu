@@ -16,3 +16,5 @@ ratedSpeed  = { address = 40009, type = "float32", unit = "rpm" }
 temperature = { address = 40011, type = "int16", scale = 0.1, unit = "°C", description = "Motor winding temperature" }
 runHours    = { address = 40012, type = "float32", unit = "h" }
 run         = { address = 1, type = "bool", access = "read-write", description = "Coil 1: run" }
+model       = { address = 40021, type = "string", length = 16, initial = "VSD-55", description = "Its model" }
+statusText  = { address = 40029, type = "string", length = 8, description = "status in words" }

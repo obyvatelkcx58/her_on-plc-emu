@@ -21,7 +21,7 @@ expect = ["pumpFault == TRUE", "pumpsRunning == 1", "leadPump == 2", "flowCmd ==
 [[step]]
 name = "the drive says why"
 device = "pump-1"
-expect = ["status == 3", "faultCode == 7", "speed == 0", "current == 0"]
+expect = ["status == 3", "faultCode == 7", "statusText == 'fault'", "speed == 0", "current == 0", "model == 'VSD-55'"]
 
 [[step]]
 name = "repaired, both share the flow again"

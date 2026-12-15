@@ -33,6 +33,13 @@ ELSE
     status := 0;
     faultCode := 0;
 END_IF;
+CASE status OF
+    0: statusText := 'stopped';
+    1: statusText := 'ready';
+    2: statusText := 'running';
+ELSE
+    statusText := 'fault';
+END_CASE;
 
 (* Running, the motor follows the ramp; a fault stops it at once. *)
 IF status = 2 THEN
