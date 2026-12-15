@@ -990,11 +990,21 @@ mod tests {
         .unwrap();
         let starts = |name: &str| map.point(name).unwrap().starts();
         assert_eq!(starts("cells"), [2001, 2002, 2003, 2004]);
-        assert_eq!(starts("power"), [3001, 3003, 3005], "packed: two registers each");
+        assert_eq!(
+            starts("power"),
+            [3001, 3003, 3005],
+            "packed: two registers each"
+        );
         assert_eq!(starts("temps"), [4001, 4003, 4005, 4101, 4103, 4105]);
         assert_eq!(starts("grid"), [5001, 5002, 5003, 5004, 5005, 5006]);
         assert_eq!(starts("flags").last(), Some(&65535));
-        assert_eq!((map.point("cells").unwrap().first, map.point("temps").unwrap().first), (1, 0));
+        assert_eq!(
+            (
+                map.point("cells").unwrap().first,
+                map.point("temps").unwrap().first
+            ),
+            (1, 0)
+        );
         assert!(map.point("cells").unwrap().registers() == 1 && map.notes.is_empty());
 
         let bad = |point: &str| {

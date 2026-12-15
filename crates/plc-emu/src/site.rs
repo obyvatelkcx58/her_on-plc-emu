@@ -24,7 +24,8 @@
 //! scan = "50ms"                     # left out, the tasks' interval or the personality's scan;
 //!                                   # 0: cyclic, the next scan as soon as the last one ends
 //! params = { FLOW_MAX = 400.0 }     # global variables of the programs, set from here
-//! initial = { level = 55.0 }        # values of the map at start
+//! initial = { level = 55.0 }        # values of the map at start; an array's name sets every
+//!                                   # element, "cellVolts[3]" one
 //! access = { flow = "read-write" }  # what a master may do, against the map
 //! overrides = { timing = { delay = "5ms" }, clock = { offset = -2.5 } }   # of the personality
 //! replicate = 3                     # plc-1, plc-2, plc-3, at unit ids 1, 2 and 3

@@ -30,7 +30,7 @@ name = "150 m3/h, as much as the town draws: the lead pump alone, at 75 %"
 world = { DEMAND = 150.0 }
 write = { flowSet = 150.0 }
 within = "8s"
-expect = ["flowCmd == 150 ± 0.1", "flow == 150 ± 1", "speedCmd == 75 ± 0.1", "pumpsRunning == 1", "level == 50 ± 3"]
+expect = ["flowCmd == 150 ± 0.1", "flow == 150 ± 1", "speedCmd == 75 ± 0.1", "pumpsRunning == 1", "level == 50 ± 3", "pumpSpeed[1] == 1110 ± 2", "pumpSpeed[2] == 0"]
 
 [[step]]
 name = "its drive runs at 75 % of its rated speed"

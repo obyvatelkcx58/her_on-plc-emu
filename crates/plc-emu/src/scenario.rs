@@ -30,8 +30,10 @@
 //!
 //! An expectation is `NAME OP VALUE`, with `OP` one of `==`, `!=`, `<`, `<=`, `>`, `>=`, and
 //! `± TOLERANCE` (or `+- TOLERANCE`) after the value where `==` should allow some. `NAME` is a
-//! value of the device's maps, read through Modbus; a Modicon address such as `40120` (the raw
-//! word); `var:PATH`, a variable of the device's programs; or `world:PATH`, one of the world's.
+//! value of the device's maps, read through Modbus, an element of an array with its indices
+//! (`cellVolts[3]`; as a key of `write` or `set` it goes in quotes: `"cellVolts[3]" = 3.3`); a
+//! Modicon address such as `40120` (the raw word); `var:PATH`, a variable of the device's
+//! programs; or `world:PATH`, one of the world's.
 //! Text, of a string or a `STRING`, compares with `==` or `!=` to text in quotes:
 //! `serial == 'PS-0001'`; `write` and `set` give a string text as well.
 //! Within a step, the values of `write` go out in the order of their names: to write in another

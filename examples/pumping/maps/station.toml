@@ -18,6 +18,7 @@ level            = { address = 40011, type = "float32", unit = "%", description 
 flow             = { address = 40013, type = "float32", unit = "m3/h", description = "Flow into the tank, from the flow meter" }
 flowCmd          = { address = 40015, type = "float32", unit = "m3/h", description = "The flow asked of the pumps, ramped" }
 speedCmd         = { address = 40017, type = "float32", unit = "%", description = "The speed asked of each running pump" }
+pumpSpeed        = { address = 40021, type = "float32", unit = "rpm", count = 2, description = "The speed of each pump, from its drive: pumpSpeed[1] and pumpSpeed[2]" }
 # Controls
 runCmd           = { address = 40101, type = "uint16", access = "read-write", min = 0, max = 1, description = "1: run" }
 resetCmd         = { address = 40102, type = "uint16", access = "read-write", description = "Not 0: reset the alarms whose cause is gone; reads back 0" }

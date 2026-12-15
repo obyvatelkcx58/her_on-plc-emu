@@ -509,7 +509,9 @@ impl Device {
 
     /// Its arrays, by name.
     pub fn arrays(&self) -> impl Iterator<Item = (&str, &TagArray)> {
-        self.arrays.iter().map(|(name, array)| (name.as_str(), array))
+        self.arrays
+            .iter()
+            .map(|(name, array)| (name.as_str(), array))
     }
 
     /// The tags named `name`: the one, or every element of the array.
@@ -1293,7 +1295,10 @@ mod tests {
         let device = Device::new("dev", personality, &[map], &BTreeMap::new(), events).unwrap();
         let names: Vec<&str> = device.tags().iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names[..3], ["cells[1]", "cells[2]", "cells[3]"]);
-        assert_eq!(names[3..7], ["temps[0,0]", "temps[0,1]", "temps[1,0]", "temps[1,1]"]);
+        assert_eq!(
+            names[3..7],
+            ["temps[0,0]", "temps[0,1]", "temps[1,0]", "temps[1,1]"]
+        );
         assert_eq!(names[29..], ["fault[1]", "fault[2]"]);
         let cells = device.array("cells").unwrap();
         assert_eq!((cells.tags(), cells.low, cells.len()), (0..3, 1, 3));
@@ -1305,7 +1310,10 @@ mod tests {
         let holding = Area::HoldingRegister;
         assert_eq!(device.read(holding, 101, 3), Ok(vec![3200, 3200, 3200]));
         assert_eq!(device.write(holding, 103, &[4100]), Ok(()));
-        assert_eq!(device.write(holding, 102, &[4600]), Err(Refusal::IllegalValue));
+        assert_eq!(
+            device.write(holding, 102, &[4600]),
+            Err(Refusal::IllegalValue)
+        );
         assert_eq!(device.events().since(0, 10)[0].text, "cells[3] = 4.1");
         let fault = device.tag("fault[2]").unwrap();
         device.image().set(fault, 1.0);
@@ -1328,8 +1336,14 @@ mod tests {
         )
         .unwrap();
         let events = Arc::new(EventLog::new(4));
-        let device =
-            Device::new("dev", Personality::default(), &[map], &BTreeMap::new(), events).unwrap();
+        let device = Device::new(
+            "dev",
+            Personality::default(),
+            &[map],
+            &BTreeMap::new(),
+            events,
+        )
+        .unwrap();
         assert_eq!(device.notes().len(), OVERLAP_NOTES + 1);
         assert_eq!(device.notes()[OVERLAP_NOTES], "and 40 more values overlap");
     }
@@ -1339,8 +1353,14 @@ mod tests {
         let build = |text: &str| {
             let map = RegisterMap::parse(text, "test", "test").unwrap();
             let events = Arc::new(EventLog::new(4));
-            Device::new("dev", Personality::default(), &[map], &BTreeMap::new(), events)
-                .map(|_| ())
+            Device::new(
+                "dev",
+                Personality::default(),
+                &[map],
+                &BTreeMap::new(),
+                events,
+            )
+            .map(|_| ())
         };
         let element = build(
             "[points]\na = { address = 40001, type = \"uint16\", count = 2 }\n\"a[2]\" = { address = 40010, type = \"uint16\" }",

@@ -13,7 +13,7 @@ on the wire.
 - **Programs**: Structured Text, run once a scan; ladder (LD) and function block diagram (FBD)
   from PLCopen XML, converted to Structured Text.
 - **Register maps** in TOML: Modicon addresses, data types, scale and offset, access, ranges, bit
-  fields, alarms.
+  fields, alarms, and arrays of values a line: the cells of a battery, the modules of a rack.
 - **Personalities**: generic, Schneider Electric Modicon, Rockwell Logix, GE Fanuc / PACSystems,
   Siemens S7, Beckhoff TwinCAT, CODESYS, OpenPLC: word order, memory, what a gap or a write out of
   range gets, connections, when a request is served, timing, and the processor: a scan takes as
@@ -91,7 +91,8 @@ programs = ["lib:control", "st/plc.st"]  # Structured Text, PLCopen XML, or a bu
 scan = "50ms"                     # left out, the tasks' interval or the personality's scan;
                                   # 0: cyclic, the next scan as soon as the last one ends
 params = { FLOW_MAX = 400.0 }     # global variables of the programs, set from here
-initial = { level = 55.0 }        # values of the map at start
+initial = { level = 55.0 }        # values of the map at start; an array's name sets every
+                                  # element, "cellVolts[3]" one
 access = { flow = "read-write" }  # what a master may do, against the map
 overrides = { timing = { delay = "5ms" }, clock = { offset = -2.5 } }   # of the personality
 replicate = 3                     # plc-1, plc-2, plc-3, at unit ids 1, 2 and 3
@@ -121,6 +122,8 @@ runCmd     = { address = 17, type = "bool", access = "read-write" }        # coi
 doorOpen   = { area = "discrete-input", register = 3, type = "bool" }     # the area by name
 version    = { address = 41200, type = "uint16", initial = 3 }             # held from the start
 serial     = { address = 41201, type = "string", length = 16, initial = "PS-0001" }
+cellVolts  = { address = 42001, type = "uint16", scale = 0.001, unit = "V", count = 16 }   # an array
+moduleTemp = { address = 43001, type = "int16", count = [4, 8], stride = [100, 2] }  # of two dimensions
 
 [bits]
 pumpFault = { source = "alarms", bits = 0, alarm = true }
@@ -138,7 +141,15 @@ levelBand = { source = "alarms", bits = "6-7", labels = ["Normal", "Low", "Very 
   `true` or `false`, or the text of a string; a site's `initial` overrides it.
 - `access`: `read` (the default), `read-write` or `write`; `min` and `max` bound what a master may
   write, and the personality says what a value out of range gets.
-- Bit fields are values of their own, written by programs and read by masters.
+- `count` makes a point an array: so many values of its type, one after another from its address.
+  Each is a value of its own for a master, a test and the REST API, `cellVolts[1]` to
+  `cellVolts[16]`, and together they are an `ARRAY[1..16]` for a program. `stride` says how many
+  registers lie from one value to the next where others lie in between; left out, the values are
+  packed. More dimensions take a list each, the outermost first: `moduleTemp[2,5]` is the fifth
+  module of the second rack, the racks 100 registers apart and the modules 2. `first` is the
+  index of the first value, 1 when left out. What else the point says holds for each value.
+- Bit fields are values of their own, written by programs and read by masters. A bit field of an
+  array is an array: `cellFault[3]` is the bit of `cellStatus[3]`.
 - Keys only a client has a use for (`deadband`, `refresh`) pass in silence; any other unknown key
   is a note of `plc-emu check`, unless the site lists it in `map_keys`: a map file shared with
   another program may carry keys of its own.
@@ -149,9 +160,11 @@ A device runs its programs once a scan, holding its memory for the length of the
 master never reads half of one. A program reaches outside itself by name:
 
 - the values of its device's maps, by their names (in any case; anything but letters and digits
-  written `_`), in engineering units;
+  written `_`), in engineering units; an array of the map is an array, `cellVolts[i]`;
 - its device's memory, by direct address (`%MW100`, `x AT %MD10 : REAL`), where the personality
-  says;
+  says; an array there takes one value of the address's size after another
+  (`log AT %MW200 : ARRAY[0..9] OF INT`), and an array of `BOOL` at a bit one bit after another
+  (`flags AT %MX300.0 : ARRAY[0..31] OF BOOL`);
 - the world's global variables;
 - another device's values, as `DEVICE.NAME`: `pump_2.speed`;
 - `EMU_INDEX`, which copy of a replicated device it runs in, and `EMU_UNIT_ID`.
@@ -324,9 +337,10 @@ expect = ["var:Main.state == 4", "world:Tank.inflow == 12.5"]
 ```
 
 An expectation is `NAME OP VALUE`, `OP` one of `==`, `!=`, `<`, `<=`, `>`, `>=`, with `± TOLERANCE`
-(or `+- TOLERANCE`) after the value. `NAME` is a value of the device's maps, read through Modbus; a
-raw address such as `40120`, the register as it goes on the wire; `var:PATH`, a variable of the
-device's programs; or `world:PATH`, one of the world's. Text compares with `==` or `!=` to text in
+(or `+- TOLERANCE`) after the value. `NAME` is a value of the device's maps, read through Modbus,
+an element of an array with its indices (`cellVolts[3]`; as a key of `write` or `set` in quotes,
+`"cellVolts[3]" = 3.3`); a raw address such as `40120`, the register as it goes on the wire;
+`var:PATH`, a variable of the device's programs; or `world:PATH`, one of the world's. Text compares with `==` or `!=` to text in
 quotes, `serial == 'PS-0001'`, and `write` and `set` give a string text. The values of a step's
 `write` go out in the order of their names.
 
@@ -348,7 +362,7 @@ scenario so, whatever it says.
 | `GET /api/health` | The site's name, uptime and devices |
 | `GET /api/devices` | Every device: address, personality, scan, state, counters, the time of its last scan on the emulator and on the hardware |
 | `GET /api/devices/{name}` | One device, with its programs, the notes on its maps, its timing, clock and hardware, and the instructions of its last scan |
-| `GET /api/devices/{name}/points` | The values of its maps, in engineering units; a string's, its text |
+| `GET /api/devices/{name}/points` | The values of its maps, in engineering units; a string's, its text; an array's, each element as `name[3]` |
 | `PUT /api/devices/{name}/points/{point}` | `{"value": 12.5}`, or a string's `{"value": "text"}`, sets a value as its program would; `{"force": 12.5}` forces it, `{"force": null}` releases it |
 | `GET /api/devices/{name}/variables?filter=x` | Its programs' variables |
 | `PUT /api/devices/{name}/variables` | `{"path": "Main.mode", "value": 2}` |

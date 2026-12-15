@@ -42,9 +42,11 @@ END_VAR
 beat();
 heartbeat := beat.COUNT;
 
-(* What the instruments show. *)
+(* What the instruments show. pumpSpeed is an array of the map: a value a pump. *)
 level := TANK_LEVEL;
 flow := FLOWMETER.flow;
+pumpSpeed[1] := PUMP_1.speed;
+pumpSpeed[2] := PUMP_2.speed;
 
 (* A value out of its range is not taken: it reads back the last valid one, and the flag stays
    until a reset. *)

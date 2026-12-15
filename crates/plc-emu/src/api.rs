@@ -5,7 +5,7 @@
 //! | `GET /api/health` | The site's name, uptime and devices |
 //! | `GET /api/devices` | Every device: address, personality, scan, state, counters |
 //! | `GET /api/devices/{name}` | One device, with its programs and the notes on its maps |
-//! | `GET /api/devices/{name}/points` | The values of its maps, in engineering units; a string's, its text |
+//! | `GET /api/devices/{name}/points` | The values of its maps, in engineering units; a string's, its text; an array's, each element as `name[3]` |
 //! | `PUT /api/devices/{name}/points/{point}` | `{"value": 12.5}` (`{"value": "text"}` for a string) sets a value as its program would; `{"force": 12.5}` forces it, `{"force": null}` releases it |
 //! | `GET /api/devices/{name}/variables?filter=x` | Its programs' variables |
 //! | `PUT /api/devices/{name}/variables` | `{"path": "Main.mode", "value": 2}` |

@@ -26,8 +26,8 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use plc_emu_core::{
-    Area, ByteOrder, DataType, Device, EventLog, Image, Rng, Scalar, SiteTime, Tag, TagArray, TagId,
-    codec, personality::DirectAddress,
+    Area, ByteOrder, DataType, Device, EventLog, Image, Rng, Scalar, SiteTime, Tag, TagArray,
+    TagId, codec, personality::DirectAddress,
 };
 use plc_emu_st::{Direct, Host, Instructions, Machine, ProgramInfo, Resolver, Type, Unit, Value};
 use tokio::sync::watch;
@@ -450,7 +450,9 @@ impl Resolver for Names<'_> {
             _ => count * usize::from(located.words),
         };
         if usize::from(located.register) + cells > 0x1_0000 {
-            return Err(format!("{address}: the array runs past the end of the area"));
+            return Err(format!(
+                "{address}: the array runs past the end of the area"
+            ));
         }
         let whole = declared.cloned().unwrap_or_else(|| ty.clone());
         let binding = Binding::Raw {
@@ -1479,7 +1481,11 @@ mod tests {
             programs = ["reader.st"]
             scan = "100ms"
         "#;
-        let files = [("map.toml", ARRAYS), ("main.st", program), ("reader.st", reader)];
+        let files = [
+            ("map.toml", ARRAYS),
+            ("main.st", program),
+            ("reader.st", reader),
+        ];
         let mut runtime = Runtime::simulated(&site("arrays", &files, text)).unwrap();
         runtime.advance(100.0);
         let device = runtime.stations[0].device.clone();
@@ -1489,7 +1495,8 @@ mod tests {
             Scalar::Number(x) => (x - value).abs() < 1e-9,
             Scalar::Text(_) => false,
         };
-        let holding = |register, count| device.image().words(Area::HoldingRegister, register, count);
+        let holding =
+            |register, count| device.image().words(Area::HoldingRegister, register, count);
         assert_eq!(holding(101, 4), [3100, 3200, 3300, 3400]);
         assert!(near("cells[3]", 3.3) && near("total", 13.0));
         // The second row of temps is 10 registers after the first, its values 2 apart.
@@ -1512,7 +1519,11 @@ mod tests {
 
         let refused = |declaration: &str| {
             let program = format!("PROGRAM Main VAR {declaration} END_VAR END_PROGRAM");
-            let files = [("map.toml", ARRAYS), ("main.st", program.as_str()), ("reader.st", reader)];
+            let files = [
+                ("map.toml", ARRAYS),
+                ("main.st", program.as_str()),
+                ("reader.st", reader),
+            ];
             let error = Runtime::simulated(&site("arrays-refused", &files, text)).unwrap_err();
             format!("{error:#}")
         };
