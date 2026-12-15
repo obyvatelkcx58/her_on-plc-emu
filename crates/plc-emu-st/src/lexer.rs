@@ -273,8 +273,10 @@ impl Lexer<'_> {
                 .map(Tok::Real)
                 .map_err(|_| self.error(pos, format!("{text} is not a number")))
         } else {
+            // Above the range of LINT, the bits of a ULINT, as 16# gives them.
             text.parse()
                 .map(Tok::Int)
+                .or_else(|_| text.parse::<u64>().map(|n| Tok::Int(n as i64)))
                 .map_err(|_| self.error(pos, format!("{text} is too large")))
         }
     }

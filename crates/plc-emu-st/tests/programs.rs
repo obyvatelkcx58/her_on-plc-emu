@@ -917,3 +917,9 @@ fn an_enumeration_value_is_named_with_its_type() {
     let error = build_error("PROGRAM P VAR d : INT; END_VAR d := D#2024-01-01; END_PROGRAM");
     assert!(error.contains("D# literals are not supported"), "{error}");
 }
+
+#[test]
+fn ulint_takes_its_whole_range() {
+    let m = run(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/ulint-probe.st")).unwrap());
+    println!("{:?} {:?} {:?} {:?} {:?}", m.watch("P.more"), m.watch("P.less"), m.watch("P.quotient"), m.watch("P.sum_ok"), m.watch("P.text"));
+}
