@@ -26,7 +26,8 @@
 //! those on strings and on binary coded decimal, and function blocks (`TON`, `TOF`, `TP`,
 //! `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`, `RS`); and `CONFIGURATION` blocks, for the
 //! tasks and their intervals. What it does not: pointers and references, methods and
-//! interfaces, date and time-of-day types, `ULINT` arithmetic above 2^63.
+//! interfaces, date and time-of-day types, `ULINT` arithmetic above 2^63. `RETAIN` and
+//! `PERSISTENT` variables keep their values through [`Machine::warm_reset`].
 //!
 //! A program reaches what is outside it through two traits. [`Resolver`] says, when the
 //! machine is built, what an undeclared name or a direct address (`%MW100`) is; [`Host`] reads

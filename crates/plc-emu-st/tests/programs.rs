@@ -939,8 +939,15 @@ fn a_warm_restart_keeps_what_is_retained() {
     let retained: Vec<String> = m.retained().into_iter().map(|(path, _)| path).collect();
     assert!(retained.contains(&"total".to_owned()), "{retained:?}");
     assert!(retained.contains(&"P.kept".to_owned()), "{retained:?}");
-    assert!(retained.iter().any(|path| path.starts_with("P.timer.")), "{retained:?}");
-    assert!(!retained.iter().any(|path| path.contains("gone") || path.contains("lost")));
+    assert!(
+        retained.iter().any(|path| path.starts_with("P.timer.")),
+        "{retained:?}"
+    );
+    assert!(
+        !retained
+            .iter()
+            .any(|path| path.contains("gone") || path.contains("lost"))
+    );
     m.warm_reset();
     let values = |m: &Machine| {
         ["total", "scans", "P.kept", "P.also", "P.gone", "P.lost"].map(|name| int(m, name))

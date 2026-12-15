@@ -185,6 +185,13 @@ methods and interfaces, the date and time-of-day types, and `ULINT` arithmetic a
 64-bit value is computed with a sign; `16#` literals give any pattern of bits). A program without
 a configuration runs each `PROGRAM` in the order of its files.
 
+**RETAIN.** The variables of a `VAR RETAIN` or `VAR PERSISTENT` block, of a program or global,
+keep their values through a warm restart (`POST /api/devices/{name}/restart`), as the device's
+memory does: the other variables take their initial values again. A cold restart (`/reset`) gives
+every variable its initial value. `/reload` reads the program files again and keeps the value of
+each retained variable that the new programs still declare retained. Nothing is kept when the
+emulator itself stops: each run starts cold.
+
 **Ladder and function block diagram.** PLCopen XML (TC6 0201), the format Beremiz and OpenPLC
 Editor keep projects in and that CODESYS, TwinCAT and others export, is converted to Structured
 Text: every rung or network becomes statements, contacts `AND`, parallel branches `OR`, coils
