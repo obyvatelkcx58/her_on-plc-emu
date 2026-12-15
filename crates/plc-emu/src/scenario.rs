@@ -59,6 +59,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use plc_emu_core::{Area, DataType, Scalar, Seconds, Tag, codec, map::parse_address};
 use plc_emu_st::Value;
 use serde::Deserialize;
+use serde_json::json;
 use tokio_modbus::{
     Slave,
     client::{Context, Reader as _, Writer as _, tcp},
@@ -142,6 +143,8 @@ pub struct Outcome {
     pub name: String,
     /// Every step, in order.
     pub steps: Vec<StepOutcome>,
+    /// What else there is to know, such as a program that faulted.
+    pub notes: Vec<String>,
 }
 
 /// How a step went.
@@ -153,6 +156,63 @@ pub struct StepOutcome {
     pub failures: Vec<String>,
     /// How long it took, of the host's time.
     pub took: Duration,
+}
+
+/// A scenario file that was run.
+#[derive(Debug, Clone)]
+pub struct Ran {
+    /// The scenario's file.
+    pub path: PathBuf,
+    /// How it went, or why it did not start.
+    pub outcome: std::result::Result<Outcome, String>,
+    /// How long it took, of the host's time.
+    pub took: Duration,
+}
+
+/// How `runs` went, as `plc-emu test --report FILE` writes it.
+pub fn report(runs: &[Ran]) -> serde_json::Value {
+    let seconds = |took: Duration| (took.as_secs_f64() * 1000.0).round() / 1000.0;
+    let (mut passed, mut failed) = (0, 0);
+    let scenarios: Vec<serde_json::Value> = runs
+        .iter()
+        .map(|ran| {
+            let file = ran.path.display().to_string();
+            let outcome = match &ran.outcome {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    failed += 1;
+                    return json!({ "error": error, "file": file, "seconds": seconds(ran.took) });
+                }
+            };
+            passed += outcome.passed;
+            failed += outcome.failed.len();
+            let steps: Vec<serde_json::Value> = outcome
+                .steps
+                .iter()
+                .map(|step| {
+                    json!({
+                        "failures": step.failures,
+                        "name": step.name,
+                        "passed": step.failures.is_empty(),
+                        "seconds": seconds(step.took),
+                    })
+                })
+                .collect();
+            json!({
+                "file": file,
+                "name": outcome.name,
+                "notes": outcome.notes,
+                "seconds": seconds(ran.took),
+                "steps": steps,
+            })
+        })
+        .collect();
+    json!({
+        "failed": failed,
+        "passed": passed,
+        "scenarios": scenarios,
+        "seconds": seconds(runs.iter().map(|ran| ran.took).sum()),
+    })
 }
 
 /// How a device turns a request down.
@@ -876,13 +936,14 @@ pub async fn run_in(path: &Path, time: Option<Time>) -> Result<Outcome> {
     }
     drop(run);
     let runtime = running.runtime.lock().unwrap_or_else(|e| e.into_inner());
-    for station in runtime.stations.iter().filter(|s| s.fault.is_some()) {
-        println!(
-            "  note: {} has a program fault: {}",
-            station.config.name,
-            station.fault.as_deref().unwrap_or("")
-        );
+    for station in &runtime.stations {
+        if let Some(fault) = &station.fault {
+            let note = format!("{} has a program fault: {fault}", station.config.name);
+            println!("  note: {note}");
+            outcome.notes.push(note);
+        }
     }
+    drop(runtime);
     Ok(outcome)
 }
 
@@ -950,5 +1011,65 @@ mod tests {
             let named = refused.to_string();
             assert!(named.starts_with("exception ") || refusal(&named) == Some(refused));
         }
+    }
+
+    #[test]
+    fn a_report_says_every_step() {
+        let step = |name: &str, failures: &[&str]| StepOutcome {
+            name: name.to_owned(),
+            failures: failures.iter().map(|f| (*f).to_owned()).collect(),
+            took: Duration::from_micros(250_400),
+        };
+        let runs = [
+            Ran {
+                path: "tests/limit.toml".into(),
+                outcome: Ok(Outcome {
+                    passed: 1,
+                    failed: vec!["speed limit: refused: speed <= 80: it is 91".to_owned()],
+                    name: "speed limit".to_owned(),
+                    steps: vec![
+                        step("held", &[]),
+                        step("refused", &["speed <= 80: it is 91"]),
+                    ],
+                    notes: vec!["plc has a program fault: 1 / 0".to_owned()],
+                }),
+                took: Duration::from_millis(500),
+            },
+            Ran {
+                path: "tests/broken.toml".into(),
+                outcome: Err("tests/broken.toml: missing field `site`".to_owned()),
+                took: Duration::from_millis(1),
+            },
+        ];
+        assert_eq!(
+            report(&runs),
+            json!({
+                "failed": 2,
+                "passed": 1,
+                "seconds": 0.501,
+                "scenarios": [
+                    {
+                        "file": "tests/limit.toml",
+                        "name": "speed limit",
+                        "notes": ["plc has a program fault: 1 / 0"],
+                        "seconds": 0.5,
+                        "steps": [
+                            { "failures": [], "name": "held", "passed": true, "seconds": 0.25 },
+                            {
+                                "failures": ["speed <= 80: it is 91"],
+                                "name": "refused",
+                                "passed": false,
+                                "seconds": 0.25,
+                            },
+                        ],
+                    },
+                    {
+                        "error": "tests/broken.toml: missing field `site`",
+                        "file": "tests/broken.toml",
+                        "seconds": 0.001,
+                    },
+                ],
+            })
+        );
     }
 }

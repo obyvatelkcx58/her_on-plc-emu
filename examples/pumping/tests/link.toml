@@ -1,0 +1,69 @@
+# The link to the master: a station that is busy says so to every request, and one that is off
+# the network does not answer at all. What a master writes meanwhile does not reach it: the
+# counter stands still, the watchdog stops the pumps, and they come back with the link.
+
+[scenario]
+name = "link"
+site = "../site.toml"
+device = "station"
+time = "simulated"
+timeout = "500ms"               # how long this master waits for an answer
+
+[[step]]
+name = "running at 150 m3/h"
+world = { DEMAND = 150.0 }
+write = { flowSet = 150.0, runCmd = 1 }
+within = "10s"
+expect = ["state == 2", "flow == 150 ± 2"]
+
+[[step]]
+name = "busy for 5 s: every request gets the exception"
+comm = { mode = "exception", code = 6, seconds = "5s" }
+write = { flowSet = 120.0 }
+refused = "busy"
+expect = ["flow == busy", "40106 == busy"]
+
+[[step]]
+name = "then it answers again, and what was refused was not taken"
+wait = "5s"
+expect = ["flowSet == 150", "flow == 150 ± 2"]
+
+[[step]]
+name = "a watchdog of 3 s"
+write = { heartbeatIn = 1, watchdogTime = 3 }
+wait = "2s"
+expect = ["watchdogExpired == FALSE"]
+
+[[step]]
+name = "the link is lost: no answer, and the counter does not reach the station"
+comm = { mode = "silent" }
+write = { heartbeatIn = 2 }
+refused = "no-answer"
+expect = ["flow == no-answer"]
+
+[[step]]
+name = "its watchdog stops the pumps"
+wait = "5s"
+expect = ["var:Station.watchdog.EXPIRED == TRUE", "var:Station.target == 0"]
+
+[[step]]
+name = "the link is back: the pumps stand, the counter is the last that came"
+comm = { mode = "normal" }
+within = "10s"
+expect = ["watchdogExpired == TRUE", "heartbeatIn == 1", "pumpsRunning == 0", "state == 2"]
+
+[[step]]
+name = "and they come back with the counter"
+write = { heartbeatIn = 3 }
+wait = "2s"
+expect = ["watchdogExpired == FALSE"]
+
+[[step]]
+write = { heartbeatIn = 4 }
+wait = "2s"
+expect = ["watchdogExpired == FALSE"]
+
+[[step]]
+write = { heartbeatIn = 5 }
+within = "2s"
+expect = ["watchdogExpired == FALSE", "flow == 150 ± 2"]

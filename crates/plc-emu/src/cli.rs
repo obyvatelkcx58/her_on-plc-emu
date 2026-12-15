@@ -6,7 +6,7 @@ use std::{
     net::{SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     process::ExitCode,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -109,6 +109,10 @@ enum Command {
         /// steps move, which takes as long as the scans take to compute.
         #[arg(long, value_enum)]
         time: Option<scenario::Time>,
+        /// Write how it went to this file as well, as JSON: every scenario and every step, with
+        /// what did not hold and how long it took.
+        #[arg(long, value_name = "FILE")]
+        report: Option<PathBuf>,
     },
 }
 
@@ -273,21 +277,40 @@ async fn run(command: Command) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Test { scenarios, time } => {
+        Command::Test {
+            scenarios,
+            time,
+            report,
+        } => {
             let mut passed = 0;
             let mut failed = Vec::new();
-            for path in &scenarios {
-                match scenario::run_in(path, time).await {
+            let mut runs = Vec::new();
+            for path in scenarios {
+                let started = Instant::now();
+                let outcome = scenario::run_in(&path, time)
+                    .await
+                    .map_err(|error| format!("{}: {error:#}", path.display()));
+                match &outcome {
                     Ok(outcome) => {
                         passed += outcome.passed;
-                        failed.extend(outcome.failed);
+                        failed.extend(outcome.failed.iter().cloned());
                     }
-                    Err(error) => failed.push(format!("{}: {error:#}", path.display())),
+                    Err(error) => failed.push(error.clone()),
                 }
+                runs.push(scenario::Ran {
+                    path,
+                    outcome,
+                    took: started.elapsed(),
+                });
             }
             println!("\n{passed} steps passed, {} failed", failed.len());
             for failure in &failed {
                 println!("  {failure}");
+            }
+            if let Some(file) = report {
+                let text = serde_json::to_string_pretty(&scenario::report(&runs))?;
+                std::fs::write(&file, text + "\n")
+                    .with_context(|| format!("writing {}", file.display()))?;
             }
             Ok(if failed.is_empty() {
                 ExitCode::SUCCESS
