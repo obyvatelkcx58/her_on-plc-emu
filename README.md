@@ -58,7 +58,7 @@ The commands:
 | --- | --- |
 | `plc-emu run SITE` | Runs a site: its devices on the network, their programs, the world, the REST API |
 | `plc-emu check FILE...` | Reads a site, or program files (`.st`, PLCopen `.xml`), and says what is wrong; runs nothing |
-| `plc-emu test SCENARIO...` | Runs scenario tests, each against its site on free ports; `--time simulated` or `--time real` runs them all so |
+| `plc-emu test SCENARIO...` | Runs scenario tests, each against its site on free ports; `--time simulated` or `--time real` runs them all so; `--report FILE` writes how it went as JSON |
 | `plc-emu probe ADDRESS` | Measures a real controller with reads only (functions 1, 2, 3, 4, 17 and 43) |
 | `plc-emu personalities [NAME]` | Lists the built-in personalities, or prints one |
 | `plc-emu libraries [NAME]` | Lists the built-in libraries of function blocks, or prints one |
@@ -316,6 +316,7 @@ name = "speed limit"
 site = "../site.toml"            # relative to this file
 device = "plc"                   # the device of the steps that do not name one
 time = "simulated"               # the steps move the site's time; "real", the default: the host's
+timeout = "1s"                   # how long an answer may take; 5 s when left out
 
 [[step]]
 name = "a limit is taken and held"
@@ -334,6 +335,13 @@ poke = { "Main.mode" = 2 }       # a variable of the device's programs
 set = { level = 10.0 }           # a value of the device, as its program would set it
 wait = "2s"
 expect = ["var:Main.state == 4", "world:Tank.inflow == 12.5"]
+
+[[step]]
+name = "off the network for a minute"
+comm = { mode = "silent", seconds = "1m" }  # as POST /api/devices/{name}/comm takes it
+write = { speedLimit = 50.0 }
+refused = "no-answer"            # the write gets no answer
+expect = ["speed == no-answer", "var:Main.limit == 80"]
 ```
 
 An expectation is `NAME OP VALUE`, `OP` one of `==`, `!=`, `<`, `<=`, `>`, `>=`, with `± TOLERANCE`
@@ -343,6 +351,18 @@ an element of an array with its indices (`cellVolts[3]`; as a key of `write` or 
 `var:PATH`, a variable of the device's programs; or `world:PATH`, one of the world's. Text compares with `==` or `!=` to text in
 quotes, `serial == 'PS-0001'`, and `write` and `set` give a string text. The values of a step's
 `write` go out in the order of their names.
+
+**Refusals and communication faults.** `refused` says how the device must turn the writes of its
+step down: `illegal-function`, `illegal-address`, `illegal-value`, `device-failure`, `busy`,
+`gateway-path-unavailable`, `gateway-target-failed`, the number of another exception, or
+`no-answer`, when no answer may come within the scenario's `timeout`. An expectation takes the
+same names after `==` where a read must be turned down: `40120 == illegal-address`,
+`speed == no-answer`. `comm` disturbs the device's communication before the rest of its step, as
+the REST API does: `silent` (no answer, and what is written does not reach the device),
+`exception` with a `code`, `slow` with a `delay`, or `normal`, and with `seconds` for so long of
+the site's time. The example's `link.toml` takes the station off the network until its watchdog
+stops the pumps. In simulated time `slow` changes nothing, and each request to a silent device
+takes the `timeout` of the host's time: a short one keeps the scenario quick.
 
 **Real and simulated time.** In real time, the default, a scenario runs its site as `plc-emu run`
 does: `wait = "2s"` takes two seconds, and a host too busy to scan on time can fail a step. With
@@ -355,6 +375,35 @@ site without a `seed` takes 1. So test the logic of the programs in simulated ti
 device answers in real time. `plc-emu test --time simulated` (or `--time real`) runs every
 scenario so, whatever it says.
 
+**A report.** `plc-emu test --report FILE` writes how it went to a file as well, as JSON, for
+whatever reads the tests of a build. `passed` and `failed` count the steps; a scenario that did
+not start has an `error` in place of its steps and counts as one that failed.
+
+```json
+{
+  "failed": 1,
+  "passed": 1,
+  "scenarios": [
+    {
+      "file": "tests/limit.toml",
+      "name": "speed limit",
+      "notes": [],
+      "seconds": 0.215,
+      "steps": [
+        { "failures": [], "name": "a limit is taken and held", "passed": true, "seconds": 0.211 },
+        {
+          "failures": ["write speedLimit = -5: taken, but it should be refused with illegal-value"],
+          "name": "a limit out of range is refused",
+          "passed": false,
+          "seconds": 0.004
+        }
+      ]
+    }
+  ],
+  "seconds": 0.215
+}
+```
+
 ## REST API
 
 | Method and path | What it does |
@@ -366,7 +415,7 @@ scenario so, whatever it says.
 | `PUT /api/devices/{name}/points/{point}` | `{"value": 12.5}`, or a string's `{"value": "text"}`, sets a value as its program would; `{"force": 12.5}` forces it, `{"force": null}` releases it |
 | `GET /api/devices/{name}/variables?filter=x` | Its programs' variables |
 | `PUT /api/devices/{name}/variables` | `{"path": "Main.mode", "value": 2}` |
-| `POST /api/devices/{name}/comm` | `{"mode": "silent" \| "exception" \| "slow" \| "normal", "code": 6, "delay": 0.5, "seconds": 10}` |
+| `POST /api/devices/{name}/comm` | `{"mode": "silent" \| "exception" \| "slow" \| "normal", "code": 6, "delay": 0.5, "seconds": 10}`; `delay` and `seconds` in seconds, or as `"500ms"` |
 | `POST /api/devices/{name}/stop`, `/run`, `/reset`, `/reload` | Stop its programs, run them, run them from their initial values, read their files again |
 | `GET /api/world/variables?filter=x`, `PUT /api/world/variables` | The world's variables |
 | `GET /api/events?since=0&limit=100` | What happened: writes, faults, program logs, connections |

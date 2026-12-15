@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Arrays in register maps: `count` makes a point so many values of its type one after another, `stride` says how far apart they lie, and lists of both give more dimensions (`count = [4, 8]`). A master, a test and the REST API see each element as a value (`cellVolts[3]`), a program sees an array. A bit field of an array is an array.
 - Arrays at direct addresses: `log AT %MW200 : ARRAY[0..9] OF INT`, and arrays of `BOOL` at a bit address.
 - The example's station controller shows the speed of each pump as an array.
+- Communication faults in scenarios: `comm = { mode = "silent", seconds = "1m" }` in a step disturbs the device's communication as the REST API does.
+- Scenarios check how a request is turned down: `refused = "no-answer"` for a write that must get no answer, and an expectation such as `40120 == illegal-address` or `speed == no-answer` for a read. `timeout` in `[scenario]` says how long an answer may take.
+- `plc-emu test --report FILE` writes how the scenarios went as JSON: every scenario and every step, with what did not hold and how long it took.
+- `POST /api/devices/{name}/comm` takes `delay` and `seconds` as text such as `"500ms"` too.
+- The example's `link.toml`: a station off the network, whose watchdog stops the pumps.
 
 ### Fixed
 

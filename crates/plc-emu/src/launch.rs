@@ -15,9 +15,9 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use plc_emu_core::{Comm, Device, Seconds};
+use plc_emu_core::{Comm, Device, Seconds, duration::parse_duration};
 use plc_emu_modbus::Endpoint;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
 use tokio::net::TcpListener;
 
 use crate::{api, runtime::Runtime, site::Site};
@@ -56,9 +56,29 @@ pub struct CommChange {
     /// The exception code of `exception`; 4 when left out.
     pub code: Option<u8>,
     /// How much longer an answer of `slow` takes; a second when left out.
+    #[serde(default, deserialize_with = "duration")]
     pub delay: Option<Seconds>,
     /// How long it lasts; left out, until it is changed.
+    #[serde(default, deserialize_with = "duration")]
     pub seconds: Option<Seconds>,
+}
+
+/// A duration of [`CommChange`]: a number of seconds, or text such as `"500ms"`. A number below
+/// nothing is taken as nothing, as it was when a body could give plain numbers only.
+fn duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Seconds>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Number(f64),
+        Text(String),
+    }
+    Option::<Raw>::deserialize(deserializer)?
+        .map(|raw| match raw {
+            Raw::Number(seconds) if seconds.is_finite() => Ok(Seconds(seconds.max(0.0))),
+            Raw::Number(seconds) => Err(D::Error::custom(format!("{seconds} is not a duration"))),
+            Raw::Text(text) => parse_duration(&text).map(Seconds).map_err(D::Error::custom),
+        })
+        .transpose()
 }
 
 impl Reachable {
@@ -251,5 +271,32 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_of_communication_takes_durations() {
+        let json = |text: &str| serde_json::from_str::<CommChange>(text);
+        let change = json(r#"{"mode": "slow", "delay": 0.5, "seconds": "2m"}"#).unwrap();
+        assert_eq!(
+            (change.delay, change.seconds),
+            (Some(Seconds(0.5)), Some(Seconds(120.0)))
+        );
+        let change = json(r#"{"mode": "silent", "seconds": -1}"#).unwrap();
+        assert_eq!((change.delay, change.seconds), (None, Some(Seconds(0.0))));
+        assert!(json(r#"{"mode": "silent", "seconds": "soon"}"#).is_err());
+        assert!(json(r#"{"mode": "silent", "for": 3}"#).is_err());
+
+        let change: CommChange =
+            toml::from_str("mode = \"exception\"\ncode = 6\nseconds = 10").unwrap();
+        assert_eq!(
+            (change.code, change.seconds),
+            (Some(6), Some(Seconds(10.0)))
+        );
+        assert!(toml::from_str::<CommChange>("mode = \"slow\"\ndelay = inf").is_err());
     }
 }
