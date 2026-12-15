@@ -342,6 +342,22 @@ pub enum Builtin {
     FromBcd,
     /// `INT_TO_BCD`, `INT_TO_BCD_WORD` and the like.
     ToBcd,
+    /// `CONCAT_DATE_TOD(date, tod)`: the date and time.
+    ConcatDateTod,
+    /// `CONCAT_DATE(year, month, day)`.
+    ConcatDate,
+    /// `CONCAT_TOD(hour, minute, second, millisecond)`.
+    ConcatTod,
+    /// `CONCAT_DT(year, month, day, hour, minute, second, millisecond)`.
+    ConcatDt,
+    /// `SPLIT_DATE(IN, YEAR => y, MONTH => m, DAY => d)`: its value is the parts, in an array.
+    SplitDate,
+    /// `SPLIT_TOD(IN, HOUR => h, MINUTE => m, SECOND => s, MILLISECOND => ms)`.
+    SplitTod,
+    /// `SPLIT_DT`, with the outputs of both.
+    SplitDt,
+    /// `DAY_OF_WEEK(date)`: 0 for Sunday to 6 for Saturday.
+    DayOfWeek,
     /// `EMU_DT()`: the seconds since the program's previous scan, a `REAL`.
     EmuDt,
     /// `EMU_TIME()`: the time since the emulator started, a `TIME`.
@@ -395,10 +411,11 @@ impl Builtin {
             "ROUND" => Round,
             "FLOOR" => Floor,
             "CEIL" => Ceil,
-            "ADD" => Add,
-            "SUB" => Sub,
-            "MUL" => Mul,
-            "DIV" => Div,
+            "ADD" | "ADD_TIME" | "ADD_TOD_TIME" | "ADD_DT_TIME" => Add,
+            "SUB" | "SUB_TIME" | "SUB_DATE_DATE" | "SUB_TOD_TIME" | "SUB_TOD_TOD" | "SUB_DT_TIME"
+            | "SUB_DT_DT" => Sub,
+            "MUL" | "MUL_TIME" | "MULTIME" => Mul,
+            "DIV" | "DIV_TIME" | "DIVTIME" => Div,
             "MOD" => Mod,
             "GT" => Gt,
             "GE" => Ge,
@@ -420,6 +437,14 @@ impl Builtin {
             "INSERT" => Insert,
             "DELETE" => Delete,
             "REPLACE" => Replace,
+            "CONCAT_DATE_TOD" => ConcatDateTod,
+            "CONCAT_DATE" => ConcatDate,
+            "CONCAT_TOD" => ConcatTod,
+            "CONCAT_DT" => ConcatDt,
+            "SPLIT_DATE" => SplitDate,
+            "SPLIT_TOD" => SplitTod,
+            "SPLIT_DT" => SplitDt,
+            "DAY_OF_WEEK" => DayOfWeek,
             "EMU_DT" => EmuDt,
             "EMU_TIME" => EmuTime,
             "EMU_UNIX" => EmuUnix,
@@ -436,12 +461,13 @@ impl Builtin {
         match self {
             EmuDt | EmuTime | EmuUnix | EmuRandom | EmuIdle => (0, 0),
             Abs | Sqrt | Ln | Log | Exp | Sin | Cos | Tan | Asin | Acos | Atan | Trunc | Round
-            | Floor | Ceil | Not | Move | Len | FromBcd | ToBcd => (1, 1),
-            Atan2 | Expt | Shl | Shr | Rol | Ror | Sub | Div | Mod | Ne | Left | Right | Find => {
-                (2, 2)
-            }
-            Limit | Sel | Mid | Insert | Delete => (3, 3),
-            Replace => (4, 4),
+            | Floor | Ceil | Not | Move | Len | FromBcd | ToBcd | SplitDate | SplitTod
+            | SplitDt | DayOfWeek => (1, 1),
+            Atan2 | Expt | Shl | Shr | Rol | Ror | Sub | Div | Mod | Ne | Left | Right | Find
+            | ConcatDateTod => (2, 2),
+            Limit | Sel | Mid | Insert | Delete | ConcatDate => (3, 3),
+            Replace | ConcatTod => (4, 4),
+            ConcatDt => (7, 7),
             Mux => (2, usize::MAX),
             Min | Max | Add | Mul | And | Or | Xor | Concat | Gt | Ge | Eq | Le | Lt => {
                 (2, usize::MAX)
@@ -459,6 +485,26 @@ impl Builtin {
         )
     }
 
+    /// The outputs a call may take besides `ENO`, in the order of the parts its value is made
+    /// of.
+    pub fn outputs(self) -> &'static [&'static str] {
+        const PARTS: [&str; 7] = [
+            "YEAR",
+            "MONTH",
+            "DAY",
+            "HOUR",
+            "MINUTE",
+            "SECOND",
+            "MILLISECOND",
+        ];
+        match self {
+            Builtin::SplitDate => &PARTS[..3],
+            Builtin::SplitTod => &PARTS[3..],
+            Builtin::SplitDt => &PARTS,
+            _ => &[],
+        }
+    }
+
     /// Where a named argument stands among the positional ones: `LIMIT(MN := 0, IN := x,
     /// MX := 9)` is `LIMIT(0, x, 9)`.
     pub fn rank(parameter: &str) -> Option<u32> {
@@ -469,6 +515,13 @@ impl Builtin {
             "L" => Some(600),
             "P" => Some(700),
             "MX" => Some(1000),
+            "DATE" | "YEAR" => Some(2000),
+            "MONTH" => Some(2001),
+            "DAY" => Some(2002),
+            "TOD" | "HOUR" => Some(2003),
+            "MINUTE" => Some(2004),
+            "SECOND" => Some(2005),
+            "MILLISECOND" => Some(2006),
             _ => parameter
                 .strip_prefix("IN")?
                 .parse::<u32>()
@@ -682,6 +735,58 @@ pub fn pure(function: Builtin, args: &[Value], width: Option<(u8, bool)>) -> Res
             chars.splice(from..(from + length).min(chars.len()), text(1)?.chars());
             Value::Str(chars.into_iter().collect())
         }
+        ConcatDateTod => match (&args[0], &args[1]) {
+            (Value::Date(date), Value::Tod(tod)) => Value::Dt(date + tod),
+            (date, tod) => {
+                return Err(format!(
+                    "CONCAT_DATE_TOD takes a date and a time of day, not {} and {}",
+                    date.kind(),
+                    tod.kind()
+                ));
+            }
+        },
+        ConcatDate | ConcatTod | ConcatDt => {
+            let mut parts = [0; 7];
+            for (at, part) in parts.iter_mut().enumerate().take(args.len()) {
+                *part = int(at)?;
+            }
+            let date = |parts: &[i64]| {
+                value::date_of(parts[0], parts[1], parts[2]).ok_or_else(|| {
+                    format!("there is no day {}-{}-{}", parts[0], parts[1], parts[2])
+                })
+            };
+            let tod = |parts: &[i64]| {
+                value::tod_of(parts[0], parts[1], parts[2], parts[3]).ok_or_else(|| {
+                    let [hour, minute, second, ms] = [parts[0], parts[1], parts[2], parts[3]];
+                    format!("there is no time of day {hour}:{minute}:{second}.{ms}")
+                })
+            };
+            match function {
+                ConcatDate => Value::Date(date(&parts)?),
+                ConcatTod => Value::Tod(tod(&parts)?),
+                _ => Value::Dt(date(&parts)? + tod(&parts[3..])?),
+            }
+        }
+        SplitDate | SplitTod | SplitDt => {
+            let parts: Vec<i64> = match (function, &args[0]) {
+                (SplitDate, Value::Date(ms)) => value::date_parts(*ms).to_vec(),
+                (SplitTod, Value::Tod(ms)) => value::tod_parts(*ms).to_vec(),
+                (SplitDt, Value::Dt(ms)) => {
+                    let mut parts = value::date_parts(*ms).to_vec();
+                    parts.extend(value::tod_parts(ms.rem_euclid(value::DAY_MS)));
+                    parts
+                }
+                (_, other) => return Err(format!("{} has no such parts", other.kind())),
+            };
+            Value::Array(parts.into_iter().map(Value::Int).collect())
+        }
+        DayOfWeek => match &args[0] {
+            // The first day of 1970 was a Thursday.
+            Value::Date(ms) | Value::Dt(ms) => {
+                Value::Int((ms.div_euclid(value::DAY_MS) + 4).rem_euclid(7))
+            }
+            other => return Err(format!("DAY_OF_WEEK of {} makes no sense", other.kind())),
+        },
         FromBcd => {
             let coded = int(0)? as u64;
             let mut number = 0i64;

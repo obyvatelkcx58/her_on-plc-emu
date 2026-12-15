@@ -1,6 +1,6 @@
 //! Structured Text source to tokens.
 
-use crate::{Direct, Error, Pos};
+use crate::{Direct, Error, Pos, Value, value::date_literal};
 
 /// A token.
 #[derive(Debug, Clone, PartialEq)]
@@ -15,6 +15,9 @@ pub enum Tok {
     Str(String),
     /// A duration literal, in milliseconds: `T#1h2m3s4ms`, `TIME#500ms`.
     Time(i64),
+    /// A literal of a date, a time of day or both: `D#2026-12-16`, `TOD#14:30:00`,
+    /// `DT#2026-12-16-14:30:00`.
+    Date(Value),
     /// The type of a typed literal, such as `INT#`: the literal follows.
     Typed(String),
     /// A direct address: `%MW100`, `%QX0.3`.
@@ -78,6 +81,7 @@ impl Tok {
             Tok::Real(x) => x.to_string(),
             Tok::Str(s) => format!("'{s}'"),
             Tok::Time(ms) => format!("T#{ms}ms"),
+            Tok::Date(value) => value.to_string(),
             Tok::Typed(name) => format!("{name}#"),
             Tok::Direct(direct) => direct.to_string(),
             Tok::Assign => ":=".into(),
@@ -401,14 +405,26 @@ impl Lexer<'_> {
                 .to_uppercase();
             if self.peek(0) == Some('#') {
                 self.bump();
-                return match word.as_str() {
-                    "T" | "TIME" | "LT" | "LTIME" => Ok((self.duration(pos)?, pos)),
-                    "D" | "DATE" | "LDATE" | "LD" | "TOD" | "TIME_OF_DAY" | "LTOD" | "DT"
-                    | "DATE_AND_TIME" | "LDT" => {
-                        Err(self.error(pos, format!("{word}# literals are not supported")))
+                if matches!(word.as_str(), "T" | "TIME" | "LT" | "LTIME") {
+                    return Ok((self.duration(pos)?, pos));
+                }
+                // What may be a date or a time of day, up to its last digit: a `-` after it is
+                // a subtraction.
+                let body: String = self.chars[self.at..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_digit() || matches!(c, '-' | ':' | '.' | '_'))
+                    .collect();
+                let body = body.trim_end_matches(|c: char| !c.is_ascii_digit());
+                return match date_literal(&word, body) {
+                    Some(Ok(value)) => {
+                        for _ in body.chars() {
+                            self.bump();
+                        }
+                        Ok((Tok::Date(value), pos))
                     }
+                    Some(Err(message)) => Err(self.error(pos, message)),
                     // INT#5, or a value of an enumeration named with its type: Mode#RUN.
-                    _ => Ok((Tok::Typed(word), pos)),
+                    None => Ok((Tok::Typed(word), pos)),
                 };
             }
             return Ok((Tok::Word(word), pos));

@@ -215,6 +215,8 @@ struct BuiltinCall {
     width: Option<(u8, bool)>,
     en: Option<Ir>,
     eno: Option<Place>,
+    /// Where the parts of its value go: `YEAR => y` of `SPLIT_DATE`.
+    outs: Vec<(usize, Place)>,
     pos: Pos,
 }
 
@@ -334,6 +336,10 @@ fn binary_type(op: BinOp, left: Option<Type>, right: Option<Type>) -> Option<Typ
     }
     match (left, right) {
         (Some(Type::Time), Some(Type::Time)) if op == BinOp::Div => Some(Type::LReal),
+        (Some(Type::Date), Some(Type::Date))
+        | (Some(Type::Tod), Some(Type::Tod))
+        | (Some(Type::Dt), Some(Type::Dt)) => Some(Type::Time),
+        (Some(ty @ (Type::Tod | Type::Dt)), _) => Some(ty),
         (Some(Type::Time), _) | (_, Some(Type::Time)) => Some(Type::Time),
         (Some(Type::LReal), _) | (_, Some(Type::LReal)) => Some(Type::LReal),
         (Some(Type::Real), _) | (_, Some(Type::Real)) => Some(Type::Real),
@@ -377,6 +383,7 @@ fn assignable(to: &Type, from: &Type) -> bool {
         (Type::Bool, Type::Bool | Type::Int { .. } | Type::Enum(_)) => true,
         (to, Type::Bool) if number(to) => true,
         (Type::Time, Type::Time) => true,
+        (Type::Date, Type::Date) | (Type::Tod, Type::Tod) | (Type::Dt, Type::Dt) => true,
         (Type::Time, from) | (from, Type::Time) if number(from) => true,
         (to, from) if number(to) && number(from) => true,
         (Type::Str, Type::Str) => true,
@@ -1038,6 +1045,9 @@ impl<'u> Compiler<'u, '_> {
                     Value::Bool(_) => Some(Type::Bool),
                     Value::Real(_) => Some(Type::LReal),
                     Value::Time(_) => Some(Type::Time),
+                    Value::Date(_) => Some(Type::Date),
+                    Value::Tod(_) => Some(Type::Tod),
+                    Value::Dt(_) => Some(Type::Dt),
                     Value::Str(_) => Some(Type::Str),
                     _ => None,
                 };
@@ -1164,8 +1174,19 @@ impl<'u> Compiler<'u, '_> {
         // Arguments by name fall into the order the positional ones have.
         let mut ordered: Vec<(u32, &Expr)> = Vec::new();
         let (mut en, mut eno) = (None, None);
+        let mut outs = Vec::new();
         for (at, arg) in args.iter().enumerate() {
+            let part = arg
+                .name
+                .as_ref()
+                .filter(|_| arg.output)
+                .and_then(|name| function.outputs().iter().position(|output| output == name));
             match (&arg.name, &arg.value) {
+                (_, value) if part.is_some() => {
+                    if let (Some(part), Some(value)) = (part, value) {
+                        outs.push((part, self.target(value)?));
+                    }
+                }
                 (None, Some(value)) => ordered.push((at as u32, value)),
                 (Some(parameter), Some(value)) if parameter == "EN" && !arg.output => {
                     en = Some(self.expr(value)?.0);
@@ -1216,6 +1237,11 @@ impl<'u> Compiler<'u, '_> {
             Gt | Ge | Eq | Le | Lt | Ne | EmuLog => Some(Type::Bool),
             Len | Find => Some(Type::INT),
             Concat | Left | Right | Mid | Insert | Delete | Replace => Some(Type::Str),
+            ConcatDate => Some(Type::Date),
+            ConcatTod => Some(Type::Tod),
+            ConcatDateTod | ConcatDt => Some(Type::Dt),
+            DayOfWeek => Some(Type::INT),
+            SplitDate | SplitTod | SplitDt => None,
             // BCD_TO_INT, WORD_BCD_TO_UINT: the type after _TO_.
             FromBcd => name
                 .rsplit_once("_TO_")
@@ -1250,13 +1276,14 @@ impl<'u> Compiler<'u, '_> {
             }
             Trunc | Round | Floor | Ceil | EmuUnix => None,
         };
-        let pure = en.is_none() && eno.is_none();
+        let pure = en.is_none() && eno.is_none() && outs.is_empty();
         let ir = Ir::Builtin(Box::new(BuiltinCall {
             function,
             args: irs,
             width: int_width(&first),
             en,
             eno,
+            outs,
             pos,
         }));
         Ok((
@@ -1807,6 +1834,11 @@ impl Exec<'_> {
         }
         let result = self.builtin_value(call, &args)?;
         self.count.worked(&result);
+        if let Value::Array(parts) = &result {
+            for (part, place) in &call.outs {
+                self.store(place, parts[*part].clone(), frame)?;
+            }
+        }
         Ok(result)
     }
 

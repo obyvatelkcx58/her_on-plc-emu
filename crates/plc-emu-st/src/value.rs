@@ -18,6 +18,12 @@ pub enum Value {
     Real(f64),
     /// `TIME`, in milliseconds.
     Time(i64),
+    /// `DATE`: the milliseconds from the start of 1970 to its midnight.
+    Date(i64),
+    /// `TIME_OF_DAY`: the milliseconds since midnight.
+    Tod(i64),
+    /// `DATE_AND_TIME`: the milliseconds since the start of 1970.
+    Dt(i64),
     /// `STRING`.
     Str(String),
     /// An array, its elements in order.
@@ -35,6 +41,119 @@ impl Default for Value {
 /// To the nearest integer, halves away from zero; what is not a number is 0.
 pub(crate) fn round(x: f64) -> i64 {
     if x.is_nan() { 0 } else { x.round() as i64 }
+}
+
+/// The milliseconds of a day.
+pub(crate) const DAY_MS: i64 = 86_400_000;
+
+/// The milliseconds from the start of 1970 to the midnight of a day of the calendar, if there
+/// is such a day.
+pub(crate) fn date_of(year: i64, month: i64, day: i64) -> Option<i64> {
+    Some(days_from_civil(year, month, day)? * DAY_MS)
+}
+
+/// The year, the month and the day `ms` from the start of 1970 falls on.
+pub(crate) fn date_parts(ms: i64) -> [i64; 3] {
+    let (year, month, day) = civil_from_days(ms.div_euclid(DAY_MS));
+    [year, month, day]
+}
+
+/// The milliseconds since midnight of a time of day, if there is such a time.
+pub(crate) fn tod_of(hour: i64, minute: i64, second: i64, ms: i64) -> Option<i64> {
+    let fits = (0..24).contains(&hour)
+        && (0..60).contains(&minute)
+        && (0..60).contains(&second)
+        && (0..1000).contains(&ms);
+    fits.then(|| hour * 3_600_000 + minute * 60_000 + second * 1000 + ms)
+}
+
+/// The hour, the minute, the second and the millisecond of `ms` since midnight.
+pub(crate) fn tod_parts(ms: i64) -> [i64; 4] {
+    [ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000]
+}
+
+/// The days from the start of 1970 to a day of the calendar, if there is such a day.
+fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let length = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    if !(1..=9999).contains(&year) || !(1..=length).contains(&day) {
+        return None;
+    }
+    // The year from March on: the leap day is its last one. 146097 days make 400 years.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let of_era = year.rem_euclid(400);
+    let of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
+    Some(era * 146_097 + day_of_era - 719_468)
+}
+
+/// The year, month and day that lie `days` from the start of 1970.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let of_year = day_of_era - (365 * of_era + of_era / 4 - of_era / 100);
+    let shifted = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * shifted + 2) / 5 + 1;
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
+    let year = of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// `2026-12-16` as the milliseconds to its midnight.
+fn parse_date(text: &str) -> Option<i64> {
+    let mut parts = text.splitn(3, '-').map(|part| part.parse::<i64>().ok());
+    let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
+    date_of(year, month, day)
+}
+
+/// `14:30:00` or `14:30:00.25` as the milliseconds since midnight.
+fn parse_tod(text: &str) -> Option<i64> {
+    let mut parts = text.splitn(3, ':');
+    let (hours, minutes, seconds) = (parts.next()?, parts.next()?, parts.next()?);
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit()) && !part.is_empty();
+    if !digits(hours) || !digits(minutes) || !digits(&seconds.replacen('.', "", 1)) {
+        return None;
+    }
+    let (hours, minutes) = (hours.parse::<i64>().ok()?, minutes.parse::<i64>().ok()?);
+    let seconds = seconds.parse::<f64>().ok()?;
+    if hours > 23 || minutes > 59 || seconds >= 60.0 {
+        return None;
+    }
+    Some(hours * 3_600_000 + minutes * 60_000 + (seconds * 1000.0).round() as i64)
+}
+
+/// `2026-12-16-14:30:00` as the milliseconds since the start of 1970.
+fn parse_dt(text: &str) -> Option<i64> {
+    let (date, tod) = text.split_at_checked(text.rfind('-')?)?;
+    Some(parse_date(date)? + parse_tod(&tod[1..])?)
+}
+
+/// What comes after the `#` of a literal of dates, for the word before it: `D#2026-12-16`,
+/// `TOD#14:30:00`, `DT#2026-12-16-14:30:00`, and their long and `L` names. `None` when the
+/// word is not of dates; an error when what follows is no such date or time.
+pub fn date_literal(word: &str, text: &str) -> Option<Result<Value, String>> {
+    let text = text.replace('_', "");
+    let (value, like) = match word {
+        "D" | "DATE" | "LD" | "LDATE" => (parse_date(&text).map(Value::Date), "D#2026-12-16"),
+        "TOD" | "TIME_OF_DAY" | "LTOD" | "LTIME_OF_DAY" => {
+            (parse_tod(&text).map(Value::Tod), "TOD#14:30:00")
+        }
+        "DT" | "DATE_AND_TIME" | "LDT" | "LDATE_AND_TIME" => {
+            (parse_dt(&text).map(Value::Dt), "DT#2026-12-16-14:30:00")
+        }
+        _ => return None,
+    };
+    Some(value.ok_or_else(|| format!("{word}#{text} is not a literal such as {like}")))
 }
 
 /// `n` as an integer of so many bits holds it: what does not fit wraps around.
@@ -59,6 +178,9 @@ impl Value {
             Value::Int(_) => "an integer",
             Value::Real(_) => "a real number",
             Value::Time(_) => "a duration",
+            Value::Date(_) => "a date",
+            Value::Tod(_) => "a time of day",
+            Value::Dt(_) => "a date and time",
             Value::Str(_) => "a string",
             Value::Array(_) => "an array",
             Value::Record(_) => "a structure",
@@ -95,6 +217,16 @@ impl Value {
     }
 }
 
+/// `14:30:00`, with the milliseconds when there are some.
+fn write_tod(f: &mut fmt::Formatter<'_>, ms: i64) -> fmt::Result {
+    let [hours, minutes, seconds, rest] = tod_parts(ms);
+    write!(f, "{hours:02}:{minutes:02}:{seconds:02}")?;
+    match rest {
+        0 => Ok(()),
+        rest => write!(f, ".{rest:03}"),
+    }
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let list = |f: &mut fmt::Formatter<'_>, items: &[Value], open: &str, close: &str| {
@@ -113,6 +245,19 @@ impl fmt::Display for Value {
             Value::Int(n) => write!(f, "{n}"),
             Value::Real(x) => write!(f, "{x}"),
             Value::Time(ms) => write!(f, "T#{ms}ms"),
+            Value::Date(ms) => {
+                let (year, month, day) = civil_from_days(ms.div_euclid(DAY_MS));
+                write!(f, "D#{year:04}-{month:02}-{day:02}")
+            }
+            Value::Tod(ms) => {
+                f.write_str("TOD#")?;
+                write_tod(f, *ms)
+            }
+            Value::Dt(ms) => {
+                let (year, month, day) = civil_from_days(ms.div_euclid(DAY_MS));
+                write!(f, "DT#{year:04}-{month:02}-{day:02}-")?;
+                write_tod(f, ms.rem_euclid(DAY_MS))
+            }
             Value::Str(s) => f.write_str(s),
             Value::Array(items) => list(f, items, "[", "]"),
             Value::Record(items) => list(f, items, "(", ")"),
@@ -138,6 +283,12 @@ pub enum Type {
     LReal,
     /// `TIME`.
     Time,
+    /// `DATE`.
+    Date,
+    /// `TIME_OF_DAY`, `TOD`.
+    Tod,
+    /// `DATE_AND_TIME`, `DT`.
+    Dt,
     /// `STRING`.
     Str,
     /// An array of one dimension; more dimensions are arrays of arrays.
@@ -216,6 +367,9 @@ impl Type {
             "REAL" => Type::Real,
             "LREAL" => Type::LReal,
             "TIME" | "LTIME" => Type::Time,
+            "DATE" | "LDATE" => Type::Date,
+            "TIME_OF_DAY" | "TOD" | "LTIME_OF_DAY" | "LTOD" => Type::Tod,
+            "DATE_AND_TIME" | "DT" | "LDATE_AND_TIME" | "LDT" => Type::Dt,
             "STRING" | "WSTRING" => Type::Str,
             _ => return None,
         })
@@ -241,6 +395,9 @@ impl Type {
             Type::Real => "REAL".into(),
             Type::LReal => "LREAL".into(),
             Type::Time => "TIME".into(),
+            Type::Date => "DATE".into(),
+            Type::Tod => "TIME_OF_DAY".into(),
+            Type::Dt => "DATE_AND_TIME".into(),
             Type::Str => "STRING".into(),
             Type::Array { elem, .. } => format!("ARRAY OF {}", elem.name()),
             Type::Struct(_) => "a structure".into(),
@@ -266,6 +423,9 @@ impl Type {
             Type::Int { .. } | Type::Enum(_) => Value::Int(0),
             Type::Real | Type::LReal => Value::Real(0.0),
             Type::Time => Value::Time(0),
+            Type::Date => Value::Date(0),
+            Type::Tod => Value::Tod(0),
+            Type::Dt => Value::Dt(0),
             Type::Str => Value::Str(String::new()),
             Type::Array { len, elem, .. } => Value::Array(vec![elem.zero(); *len]),
             Type::Struct(_) | Type::Fb(_) | Type::StdFb(_) => Value::Record(Vec::new()),
@@ -274,8 +434,8 @@ impl Type {
 
     /// `value` as a variable of this type holds it. An integer wraps to the type's bits, a real
     /// number going into an integer is rounded, a `REAL` keeps 32 bits of precision. Numbers,
-    /// conditions and durations go into one another; a string, an array or a structure only
-    /// into its like.
+    /// conditions and durations go into one another; a date, a time of day, a string, an array
+    /// or a structure only into its like.
     pub fn coerce(&self, value: Value) -> Result<Value, String> {
         let mismatch = |value: &Value| format!("{} does not go into {}", value.kind(), self.name());
         Ok(match self {
@@ -312,6 +472,18 @@ impl Type {
                 Value::Real(x) => round(*x),
                 _ => return Err(mismatch(&value)),
             }),
+            Type::Date => match value {
+                Value::Date(_) => value,
+                other => return Err(mismatch(&other)),
+            },
+            Type::Tod => match value {
+                Value::Tod(_) => value,
+                other => return Err(mismatch(&other)),
+            },
+            Type::Dt => match value {
+                Value::Dt(_) => value,
+                other => return Err(mismatch(&other)),
+            },
             Type::Str => match value {
                 Value::Str(_) => value,
                 other => return Err(mismatch(&other)),
@@ -335,10 +507,51 @@ impl Type {
 
 /// `value` converted to `to`, as `INT_TO_REAL` and its kin do: what [`Type::coerce`] does, and
 /// besides, anything to a string and a string to a number.
+///
+/// A date and a date and time are, as numbers, the seconds since the start of 1970, and a time
+/// of day is the milliseconds since midnight, as a duration is its milliseconds. A date and
+/// time gives its date and its time of day, a date the date and time of its midnight.
 pub fn convert(to: &Type, value: Value) -> Result<Value, String> {
+    let number = matches!(
+        to,
+        Type::Int { .. } | Type::Real | Type::LReal | Type::Enum(_)
+    );
     match (to, value) {
         (Type::Str, Value::Str(s)) => Ok(Value::Str(s)),
         (Type::Str, other) => Ok(Value::Str(other.to_string())),
+        (Type::Date, Value::Dt(ms)) => Ok(Value::Date(ms - ms.rem_euclid(DAY_MS))),
+        (Type::Tod, Value::Dt(ms) | Value::Time(ms)) => Ok(Value::Tod(ms.rem_euclid(DAY_MS))),
+        (Type::Dt, Value::Date(ms)) => Ok(Value::Dt(ms)),
+        (Type::Time, Value::Tod(ms)) => Ok(Value::Time(ms)),
+        (Type::Date | Type::Dt | Type::Tod, value @ (Value::Int(_) | Value::Real(_))) => {
+            let x = value.as_f64().unwrap_or(0.0);
+            Ok(match to {
+                Type::Tod => Value::Tod(round(x).rem_euclid(DAY_MS)),
+                Type::Dt => Value::Dt(round(x * 1000.0)),
+                _ => {
+                    let ms = round(x * 1000.0);
+                    Value::Date(ms - ms.rem_euclid(DAY_MS))
+                }
+            })
+        }
+        (to, Value::Tod(ms)) if number => to.coerce(Value::Int(ms)),
+        (Type::Int { .. } | Type::Enum(_), Value::Date(ms) | Value::Dt(ms)) => {
+            to.coerce(Value::Int(ms.div_euclid(1000)))
+        }
+        (to, Value::Date(ms) | Value::Dt(ms)) if number => {
+            to.coerce(Value::Real(ms as f64 / 1000.0))
+        }
+        (to @ (Type::Date | Type::Tod | Type::Dt), Value::Str(s)) => {
+            let text = s.trim().to_ascii_uppercase();
+            let (word, body) = match (text.split_once('#'), to) {
+                (Some((word, body)), _) => (word, body),
+                (None, Type::Date) => ("D", text.as_str()),
+                (None, Type::Tod) => ("TOD", text.as_str()),
+                (None, _) => ("DT", text.as_str()),
+            };
+            let parsed = date_literal(word, body).ok_or_else(|| format!("'{s}' is not {}", to.name()))??;
+            to.coerce(parsed)
+        }
         (to, Value::Str(s)) => {
             let text = s.trim();
             let parsed = match to {
@@ -362,7 +575,11 @@ pub fn convert(to: &Type, value: Value) -> Result<Value, String> {
 /// when the two cannot be compared at all.
 fn compare(left: &Value, right: &Value) -> Result<Option<Ordering>, ()> {
     match (left, right) {
-        (Value::Int(a), Value::Int(b)) | (Value::Time(a), Value::Time(b)) => Ok(Some(a.cmp(b))),
+        (Value::Int(a), Value::Int(b))
+        | (Value::Time(a), Value::Time(b))
+        | (Value::Date(a), Value::Date(b))
+        | (Value::Tod(a), Value::Tod(b))
+        | (Value::Dt(a), Value::Dt(b)) => Ok(Some(a.cmp(b))),
         (Value::Bool(a), Value::Bool(b)) => Ok(Some(a.cmp(b))),
         (Value::Str(a), Value::Str(b)) => Ok(Some(a.cmp(b))),
         _ => match (left.as_f64(), right.as_f64()) {
@@ -377,8 +594,11 @@ fn compare(left: &Value, right: &Value) -> Result<Option<Ordering>, ()> {
 /// Integers are 64 bits wide here and wrap to their type when they are stored. `/` between
 /// integers drops the remainder and fails by zero; `MOD` by zero is 0, as the standard has it.
 /// `AND`, `OR` and `XOR` are logical between conditions and bitwise between integers.
+///
+/// A date and time plus or minus a duration is a date and time, and a time of day one too, round
+/// midnight; the difference of two dates, two times of day or two dates and times is a duration.
 pub fn binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
-    use Value::{Bool, Int, Real, Time};
+    use Value::{Bool, Date, Dt, Int, Real, Time, Tod};
     let bad = |left: &Value, right: &Value| {
         format!(
             "{} {} {} makes no sense",
@@ -405,6 +625,19 @@ pub fn binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
                 BinOp::Div => Real(*a as f64 / *b as f64),
                 _ => return Err(bad(&left, &right)),
             },
+            (Dt(a), Time(b)) => match op {
+                BinOp::Add => Dt(a.wrapping_add(*b)),
+                BinOp::Sub => Dt(a.wrapping_sub(*b)),
+                _ => return Err(bad(&left, &right)),
+            },
+            (Tod(a), Time(b)) => match op {
+                BinOp::Add => Tod(a.wrapping_add(*b).rem_euclid(DAY_MS)),
+                BinOp::Sub => Tod(a.wrapping_sub(*b).rem_euclid(DAY_MS)),
+                _ => return Err(bad(&left, &right)),
+            },
+            (Date(a), Date(b)) | (Tod(a), Tod(b)) | (Dt(a), Dt(b)) if op == BinOp::Sub => {
+                Time(a.wrapping_sub(*b))
+            }
             (Time(a), Int(_) | Real(_)) => {
                 let factor = right.as_f64().unwrap_or(0.0);
                 match op {

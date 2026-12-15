@@ -1040,6 +1040,7 @@ impl Parser<'_> {
             Tok::Real(x) => Ok(Expr::Lit(Value::Real(x), pos)),
             Tok::Str(s) => Ok(Expr::Lit(Value::Str(s), pos)),
             Tok::Time(ms) => Ok(Expr::Lit(Value::Time(ms), pos)),
+            Tok::Date(value) => Ok(Expr::Lit(value, pos)),
             Tok::Direct(direct) => Ok(Expr::Direct(direct, pos)),
             Tok::Typed(name) if Type::elementary(&name).is_none() => match self.next() {
                 Tok::Word(value) => Ok(Expr::EnumValue(name, value, pos)),
