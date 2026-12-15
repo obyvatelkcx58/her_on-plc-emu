@@ -369,14 +369,13 @@ impl Parser<'_> {
             },
             other => return Err(self.error(format!("expected VAR, found {}", other.describe()))),
         };
-        let mut constant = false;
+        let (mut constant, mut retain) = (false, false);
         loop {
             if self.eat_word("CONSTANT") {
                 constant = true;
-            } else if !(self.eat_word("RETAIN")
-                || self.eat_word("NON_RETAIN")
-                || self.eat_word("PERSISTENT"))
-            {
+            } else if self.eat_word("RETAIN") || self.eat_word("PERSISTENT") {
+                retain = true;
+            } else if !self.eat_word("NON_RETAIN") {
                 break;
             }
         }
@@ -390,6 +389,7 @@ impl Parser<'_> {
         Ok(VarBlock {
             class,
             constant,
+            retain,
             vars,
         })
     }

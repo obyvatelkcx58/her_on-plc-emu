@@ -75,6 +75,8 @@ pub struct VarBlock {
     pub class: VarClass,
     /// `CONSTANT`.
     pub constant: bool,
+    /// `RETAIN` or `PERSISTENT`: its variables keep their values through a warm restart.
+    pub retain: bool,
     /// Its variables.
     pub vars: Vec<VarDecl>,
 }

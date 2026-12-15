@@ -6,7 +6,7 @@ use crate::{
     Direct, Error, Pos,
     ast::{
         self, Arg, ArrayInit, BinOp, CaseLabel, Expr, Init, PouKind, TypeDecl, TypeRef, UnOp, Unit,
-        VarClass, VarDecl,
+        VarBlock, VarClass, VarDecl,
     },
     builtins::{self, Builtin, StdFb},
     value::{self, Type, Value},
@@ -122,6 +122,8 @@ struct Var {
     init: Option<Value>,
     /// The host's number for it, when it is located (`AT %MW10`).
     ext: Option<u32>,
+    /// Declared `RETAIN` or `PERSISTENT`.
+    retain: bool,
 }
 
 #[derive(Debug)]
@@ -554,19 +556,21 @@ impl<'u> Compiler<'u, '_> {
             constant,
             init,
             ext,
+            retain: false,
         })
     }
 
     fn declare_global(
         &mut self,
         decl: &VarDecl,
-        constant: bool,
+        block: &VarBlock,
         overrides: &mut HashMap<String, (Value, bool)>,
     ) -> Result<(), Error> {
         if self.global_index.contains_key(&decl.name) {
             return Err(self.error(decl.pos, format!("{} is declared twice", decl.label)));
         }
-        let mut var = self.variable(decl, VarClass::Global, constant)?;
+        let mut var = self.variable(decl, VarClass::Global, block.constant)?;
+        var.retain = block.retain;
         if let Some((value, used)) = overrides.get_mut(&decl.name) {
             *used = true;
             let value = var.ty.coerce(value.clone());
@@ -616,6 +620,7 @@ impl<'u> Compiler<'u, '_> {
                 constant: false,
                 init: None,
                 ext: None,
+                retain: false,
             };
             self.push_var(index, result, ast.pos)?;
             self.code.pous[index].ret = Some(0);
@@ -637,7 +642,8 @@ impl<'u> Compiler<'u, '_> {
                     }
                     continue;
                 }
-                let var = self.variable(decl, block.class, block.constant)?;
+                let mut var = self.variable(decl, block.class, block.constant)?;
+                var.retain = block.retain;
                 self.push_var(index, var, decl.pos)?;
             }
         }
@@ -2193,7 +2199,7 @@ impl Machine {
                             && matches!(&decl.ty, TypeRef::Named(name, _) if Type::elementary(name).is_some())
                             && matches!(&decl.init, None | Some(Init::Value(_)));
                         if is_simple == simple {
-                            c.declare_global(decl, block.constant, &mut overrides)?;
+                            c.declare_global(decl, block, &mut overrides)?;
                         }
                     }
                 }
@@ -2391,6 +2397,50 @@ impl Machine {
             program.frame = self.code.pous[program.pou].frame.clone();
             program.last_ms = None;
         }
+    }
+
+    /// A warm restart: the variables of the programs and the global ones declared `RETAIN` or
+    /// `PERSISTENT` keep their values, the others take their initial values again.
+    pub fn warm_reset(&mut self) {
+        let globals = self.code.globals.iter().zip(&mut self.globals);
+        for ((var, value), initial) in globals.zip(&self.initial) {
+            if !var.retain {
+                *value = initial.clone();
+            }
+        }
+        for program in &mut self.programs {
+            let pou = &self.code.pous[program.pou];
+            for ((var, value), initial) in pou.vars.iter().zip(&mut program.frame).zip(&pou.frame) {
+                if !var.retain {
+                    *value = initial.clone();
+                }
+            }
+            program.last_ms = None;
+        }
+    }
+
+    /// The values a warm restart keeps, by their paths as [`Machine::variables`] gives them:
+    /// what [`Machine::poke`] gives back to a machine built anew.
+    pub fn retained(&self) -> Vec<(String, Value)> {
+        let mut out = Vec::new();
+        for (var, value) in self.code.globals.iter().zip(&self.globals) {
+            if var.retain && var.ext.is_none() {
+                self.flatten(&var.label, &var.ty, value, &mut out);
+            }
+        }
+        for program in &self.programs {
+            for (var, value) in self.code.pous[program.pou].vars.iter().zip(&program.frame) {
+                if var.retain && var.ext.is_none() {
+                    self.flatten(
+                        &format!("{}.{}", program.info.name, var.label),
+                        &var.ty,
+                        value,
+                        &mut out,
+                    );
+                }
+            }
+        }
+        out
     }
 
     /// The state `EMU_RANDOM()` starts from; machines with the same one draw the same numbers.
