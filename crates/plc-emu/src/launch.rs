@@ -272,14 +272,7 @@ impl Running {
         // Before the first scan: the programs start from what was kept.
         let keeper = match &site.retain {
             None => None,
-            Some(path) => {
-                let keeper = Keeper::start(path, &runtime)?;
-                let thread = std::thread::Builder::new().name("plc-emu-retain".into()).spawn({
-                    let keeper = keeper.clone();
-                    move || keeper.run()
-                })?;
-                Some((keeper, thread))
-            }
+            Some(path) => Some(Keeper::start(path, &runtime)?),
         };
         let stop = Arc::new(AtomicBool::new(false));
         let thread = if simulated {
@@ -333,6 +326,18 @@ impl Running {
                 }
             }));
         }
+        let keeper = match keeper {
+            None => None,
+            Some(keeper) => {
+                let thread = std::thread::Builder::new()
+                    .name("plc-emu-retain".into())
+                    .spawn({
+                        let keeper = keeper.clone();
+                        move || keeper.run()
+                    })?;
+                Some((keeper, thread))
+            }
+        };
         Ok(Running {
             runtime,
             devices,

@@ -410,10 +410,27 @@ async fn serve(path: &Path, http: Option<String>, realtime: &Realtime) -> Result
             println!("REST API at http://{http}/api/devices");
         }
     }
-    tokio::signal::ctrl_c().await?;
+    stopped().await?;
     println!("stopping");
     drop(running);
     Ok(ExitCode::SUCCESS)
+}
+
+/// Waits for the order to stop: Ctrl-C, or the SIGTERM of `docker stop` and of a service
+/// manager.
+async fn stopped() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            interrupted = tokio::signal::ctrl_c() => interrupted?,
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await?;
+    Ok(())
 }
 
 fn check(files: &[PathBuf]) -> Result<ExitCode> {
