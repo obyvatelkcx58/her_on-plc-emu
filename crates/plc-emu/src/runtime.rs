@@ -1330,6 +1330,16 @@ impl Runtime {
         machine.map(Machine::variables).unwrap_or_default()
     }
 
+    /// The variables a device's programs keep through a warm restart, or the world's when `at`
+    /// is `None`.
+    pub fn retained(&self, at: Option<usize>) -> Vec<(String, Value)> {
+        let machine = match at {
+            Some(at) => self.stations[at].machine.as_ref(),
+            None => self.world.as_ref().map(|w| &w.machine),
+        };
+        machine.map(Machine::retained).unwrap_or_default()
+    }
+
     /// One variable, named as [`Runtime::variables`] names it.
     pub fn watch(&self, at: Option<usize>, path: &str) -> Option<Value> {
         let machine = match at {

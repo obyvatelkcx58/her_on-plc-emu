@@ -4,12 +4,14 @@
 //! - [`site`] reads a site file: the devices, what each runs, the world they sit in.
 //! - [`runtime`] runs the scan cycles.
 //! - [`launch`] puts a site on the network, with its REST API ([`api`]).
+//! - [`retain`] keeps what outlives the emulator in a file.
 //! - [`scenario`] runs scenario tests against a site.
 //! - [`cli`] is the command line of `plc-emu`.
 
 pub mod api;
 pub mod cli;
 pub mod launch;
+pub mod retain;
 pub mod runtime;
 pub mod scenario;
 pub mod site;

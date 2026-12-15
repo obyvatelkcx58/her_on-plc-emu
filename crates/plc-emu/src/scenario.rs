@@ -914,7 +914,9 @@ pub async fn run_in(path: &Path, time: Option<Time>) -> Result<Outcome> {
     let file: File = toml::from_str(&text).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("."));
     let site_path: PathBuf = base.join(&file.scenario.site);
-    let site = Site::load(&site_path)?;
+    let mut site = Site::load(&site_path)?;
+    // A test starts from the same values every run, and leaves no file.
+    site.retain = None;
     let default_device = file
         .scenario
         .device

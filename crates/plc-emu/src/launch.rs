@@ -23,7 +23,7 @@ use plc_emu_modbus::Endpoint;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use tokio::net::TcpListener;
 
-use crate::{api, runtime::Runtime, site::Site};
+use crate::{api, retain::Keeper, runtime::Runtime, site::Site};
 
 /// Where the servers listen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +194,7 @@ pub struct Running {
     simulated: bool,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    keeper: Option<(Arc<Keeper>, std::thread::JoinHandle<()>)>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -268,6 +269,18 @@ impl Running {
         }
 
         let runtime = Arc::new(Mutex::new(runtime));
+        // Before the first scan: the programs start from what was kept.
+        let keeper = match &site.retain {
+            None => None,
+            Some(path) => {
+                let keeper = Keeper::start(path, &runtime)?;
+                let thread = std::thread::Builder::new().name("plc-emu-retain".into()).spawn({
+                    let keeper = keeper.clone();
+                    move || keeper.run()
+                })?;
+                Some((keeper, thread))
+            }
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let thread = if simulated {
             None
@@ -328,6 +341,7 @@ impl Running {
             simulated,
             stop,
             thread,
+            keeper,
             tasks,
         })
     }
@@ -362,6 +376,13 @@ impl Running {
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        // After the last scan: what the file holds is what the site stopped with.
+        if let Some((keeper, thread)) = self.keeper.take() {
+            keeper.stop();
+            thread.thread().unpark();
+            let _ = thread.join();
+            keeper.save();
         }
     }
 }

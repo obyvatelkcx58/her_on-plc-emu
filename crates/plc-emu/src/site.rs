@@ -8,6 +8,9 @@
 //! seed = 1                          # jitter and EMU_RANDOM() draw the same numbers every run
 //! time_scale = 1.0                  # 10: ten seconds of the process pass in one
 //! map_keys = ["tag"]                # keys the maps carry for another program: taken in silence
+//! retain = "state/retain.json"      # where `plc-emu run` keeps the values that outlive it: the
+//!                                   # RETAIN variables, the values of the maps marked retain;
+//!                                   # left out, every start is a cold one
 //!
 //! [world]                           # programs that simulate the process, not a device
 //! programs = ["world/process.st"]
@@ -77,6 +80,7 @@ struct RawHeader {
     time_scale: Option<f64>,
     events: Option<usize>,
     map_keys: Vec<String>,
+    retain: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -187,6 +191,8 @@ pub struct Site {
     pub time_scale: f64,
     /// How many events the log keeps.
     pub events: usize,
+    /// The file that keeps what outlives the emulator: see [`crate::retain`].
+    pub retain: Option<PathBuf>,
     /// The world, if any.
     pub world: Option<WorldConfig>,
     /// The devices, the copies of replicated ones included.
@@ -340,6 +346,7 @@ impl Site {
             seed: raw.site.seed,
             time_scale,
             events: raw.site.events.unwrap_or(1000).max(1),
+            retain: raw.site.retain.as_deref().map(file),
             world,
             devices,
             notes,
