@@ -3,8 +3,11 @@
 
    RampLimiter        a value that moves towards its target at most so fast
    FirstOrderLag      a value that follows its input with a time constant
+   Integrator         what a value a second adds up to: the energy of a power, the level of a flow
    PiecewiseCurve     y of x on a curve of up to 8 points: a valve, a pump, a sensor
+   Hysteresis         a switch that goes on at one value and off at another
    BandTrip           a trip when a value stays outside its band for a time
+   Pid                a controller that brings a measured value to its setpoint
    HeartbeatCounter   a counter that goes up once a period, 1 to a top and round again
    HeartbeatWatchdog  whether a master's counter has stopped changing
    StartStopSequencer start, stop and trip of a process: OFF, STARTING, RUNNING, STOPPING, TRIPPED
@@ -69,6 +72,32 @@ ELSE
 END_IF;
 END_FUNCTION_BLOCK
 
+FUNCTION_BLOCK Integrator
+VAR_INPUT
+    IN : LREAL;             (* units a second: in a second OUT goes up by IN * GAIN *)
+    GAIN : LREAL := 1.0;    (* 1.0 / 3600.0 for a value an hour: kW to kWh *)
+    LOW : LREAL;            (* OUT stays from LOW to HIGH, when HIGH is above LOW *)
+    HIGH : LREAL;
+    RESET : BOOL;           (* OUT takes INITIAL, as it does at the first scan *)
+    INITIAL : LREAL;
+END_VAR
+VAR_OUTPUT
+    OUT : LREAL;
+END_VAR
+VAR
+    started : BOOL;
+END_VAR
+IF RESET OR NOT started THEN
+    started := TRUE;
+    OUT := INITIAL;
+ELSE
+    OUT := OUT + IN * GAIN * EMU_DT();
+END_IF;
+IF HIGH > LOW THEN
+    OUT := LIMIT(LOW, OUT, HIGH);
+END_IF;
+END_FUNCTION_BLOCK
+
 FUNCTION PiecewiseCurve : LREAL
 VAR_INPUT
     X : LREAL;
@@ -98,6 +127,29 @@ END_FOR;
 PiecewiseCurve := YS[last];
 END_FUNCTION
 
+FUNCTION_BLOCK Hysteresis
+VAR_INPUT
+    IN : LREAL;
+    ON_AT : LREAL;          (* OUT goes on when IN reaches this, *)
+    OFF_AT : LREAL;         (* and off when it reaches this. A drain: ON_AT above OFF_AT, on while
+                               the level is high. A heater: ON_AT below OFF_AT, on while it is cold *)
+END_VAR
+VAR_OUTPUT
+    OUT : BOOL;             (* between the two it stays as it was *)
+END_VAR
+IF ON_AT >= OFF_AT THEN
+    IF IN >= ON_AT THEN
+        OUT := TRUE;
+    ELSIF IN <= OFF_AT THEN
+        OUT := FALSE;
+    END_IF;
+ELSIF IN <= ON_AT THEN
+    OUT := TRUE;
+ELSIF IN >= OFF_AT THEN
+    OUT := FALSE;
+END_IF;
+END_FUNCTION_BLOCK
+
 FUNCTION_BLOCK BandTrip
 VAR_INPUT
     IN : LREAL;
@@ -121,6 +173,65 @@ IF timer.Q THEN
 ELSIF RESET AND NOT OUTSIDE THEN
     TRIP := FALSE;
 END_IF;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK Pid
+VAR_INPUT
+    SP : LREAL;                 (* the setpoint *)
+    PV : LREAL;                 (* the measured value: behind a FirstOrderLag when it is noisy *)
+    KP : LREAL := 1.0;          (* the gain: units of OUT for a unit of SP - PV. Below 0 for a
+                                   process that falls when OUT rises: a cooler, a drain *)
+    TI : LREAL;                 (* the integral time, s; 0 or less: no integral *)
+    TD : LREAL;                 (* the derivative time, s; 0 or less: no derivative *)
+    OUT_MIN : LREAL;            (* OUT stays from OUT_MIN to OUT_MAX *)
+    OUT_MAX : LREAL := 100.0;
+    MANUAL : BOOL;              (* OUT is MANUAL_OUT; back in automatic it goes on from there *)
+    MANUAL_OUT : LREAL;
+END_VAR
+VAR_OUTPUT
+    OUT : LREAL;
+    ERR : LREAL;                (* SP - PV *)
+    AT_LIMIT : BOOL;            (* OUT is at OUT_MIN or OUT_MAX *)
+END_VAR
+VAR
+    integral : LREAL;
+    last_pv : LREAL;
+    started : BOOL;
+    dt : LREAL;
+    p : LREAL;
+    d : LREAL;
+    step : LREAL;
+END_VAR
+dt := EMU_DT();
+ERR := SP - PV;
+p := KP * ERR;
+(* The derivative is of the measured value, not of the error: a step of the setpoint gives no
+   kick. *)
+d := 0.0;
+IF started AND TD > 0.0 AND dt > 0.0 THEN
+    d := KP * TD * (last_pv - PV) / dt;
+END_IF;
+last_pv := PV;
+started := TRUE;
+IF MANUAL THEN
+    OUT := LIMIT(OUT_MIN, MANUAL_OUT, OUT_MAX);
+    (* What makes the automatic output start at this one. *)
+    integral := OUT - p;
+ELSE
+    IF TI > 0.0 THEN
+        step := p * dt / TI;
+        (* No wind-up: at a limit the integral goes no further that way, so OUT leaves the limit
+           as soon as the error turns. *)
+        IF NOT (p + integral + d >= OUT_MAX AND step > 0.0)
+           AND NOT (p + integral + d <= OUT_MIN AND step < 0.0) THEN
+            integral := integral + step;
+        END_IF;
+    ELSE
+        integral := 0.0;
+    END_IF;
+    OUT := LIMIT(OUT_MIN, p + integral + d, OUT_MAX);
+END_IF;
+AT_LIMIT := OUT <= OUT_MIN OR OUT >= OUT_MAX;
 END_FUNCTION_BLOCK
 
 FUNCTION_BLOCK HeartbeatCounter
