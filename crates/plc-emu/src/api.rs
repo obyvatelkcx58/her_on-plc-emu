@@ -10,7 +10,7 @@
 //! | `GET /api/devices/{name}/variables?filter=x` | Its programs' variables |
 //! | `PUT /api/devices/{name}/variables` | `{"path": "Main.mode", "value": 2}` |
 //! | `POST /api/devices/{name}/comm` | `{"mode": "silent" \| "exception" \| "slow" \| "normal", "code": 6, "delay": 0.5, "seconds": 10}`; `delay` and `seconds` in seconds, or as `"500ms"` |
-//! | `POST /api/devices/{name}/stop`, `/run`, `/reset`, `/reload` | Stop its programs, run them, run them from their initial values, read their files again |
+//! | `POST /api/devices/{name}/stop`, `/run`, `/restart`, `/reset`, `/reload` | Stop its programs; run them; a warm restart, in which the `RETAIN` variables and the device's memory keep their values; a cold restart, from the initial values; read their files again, keeping what is still `RETAIN` |
 //! | `GET /api/world/variables?filter=x`, `PUT /api/world/variables` | The world's variables |
 //! | `GET /api/events?since=0&limit=100` | What happened: writes, faults, program logs, connections |
 
@@ -348,10 +348,11 @@ async fn action(
         "stop" => runtime.stop(at),
         "run" => runtime.restart(at, false),
         "reset" => runtime.restart(at, true),
+        "restart" => runtime.warm_restart(at),
         "reload" => warnings = runtime.reload(at).map_err(|e| bad(format!("{e:#}")))?,
         other => {
             return Err(not_found(format!(
-                "action {other}: stop, run, reset or reload"
+                "action {other}: stop, run, restart, reset or reload"
             )));
         }
     }

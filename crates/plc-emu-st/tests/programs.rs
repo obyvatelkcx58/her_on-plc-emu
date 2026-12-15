@@ -918,3 +918,34 @@ fn an_enumeration_value_is_named_with_its_type() {
     let error = build_error("PROGRAM P VAR d : INT; END_VAR d := D#2024-01-01; END_PROGRAM");
     assert!(error.contains("D# literals are not supported"), "{error}");
 }
+
+#[test]
+fn a_warm_restart_keeps_what_is_retained() {
+    let mut m = build(
+        "VAR_GLOBAL RETAIN total : DINT; END_VAR
+        VAR_GLOBAL scans : DINT; END_VAR
+        PROGRAM P
+        VAR RETAIN kept : INT := 1; timer : TON; END_VAR
+        VAR PERSISTENT also : INT; END_VAR
+        VAR NON_RETAIN gone : INT := 1; END_VAR
+        VAR lost : INT; END_VAR
+        kept := kept + 1; also := also + 1; gone := gone + 1; lost := lost + 1;
+        total := total + 1; scans := scans + 1;
+        END_PROGRAM",
+    );
+    for _ in 0..3 {
+        m.scan(&mut NoHost::default()).unwrap();
+    }
+    let retained: Vec<String> = m.retained().into_iter().map(|(path, _)| path).collect();
+    assert!(retained.contains(&"total".to_owned()), "{retained:?}");
+    assert!(retained.contains(&"P.kept".to_owned()), "{retained:?}");
+    assert!(retained.iter().any(|path| path.starts_with("P.timer.")), "{retained:?}");
+    assert!(!retained.iter().any(|path| path.contains("gone") || path.contains("lost")));
+    m.warm_reset();
+    let values = |m: &Machine| {
+        ["total", "scans", "P.kept", "P.also", "P.gone", "P.lost"].map(|name| int(m, name))
+    };
+    assert_eq!(values(&m), [3, 0, 4, 3, 1, 0]);
+    m.reset();
+    assert_eq!(values(&m), [0, 0, 1, 0, 1, 0]);
+}

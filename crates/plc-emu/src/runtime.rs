@@ -1242,6 +1242,20 @@ impl Runtime {
             .push(&self.stations[at].config.name, "program", what);
     }
 
+    /// A warm restart of a device's programs: their `RETAIN` variables and the device's memory
+    /// keep their values, every other variable takes its initial value again.
+    pub fn warm_restart(&mut self, at: usize) {
+        let station = &mut self.stations[at];
+        station.fault = None;
+        if let Some(machine) = station.machine.as_mut() {
+            machine.warm_reset();
+            station.tasks.reset();
+        }
+        station.device.set_running(true);
+        self.events
+            .push(&self.stations[at].config.name, "program", "warm restart");
+    }
+
     /// Stops a device's programs; it still answers.
     pub fn stop(&mut self, at: usize) {
         self.stations[at].device.set_running(false);
@@ -1268,7 +1282,26 @@ impl Runtime {
         };
         let built = build(&units, &config.params, &mut names, seed)?;
         let station = &mut self.stations[at];
-        let (machine, bindings) = built.map_or((None, Vec::new()), |(m, b)| (Some(m), b));
+        let kept = station
+            .machine
+            .as_ref()
+            .map(Machine::retained)
+            .unwrap_or_default();
+        let (mut machine, bindings) = built.map_or((None, Vec::new()), |(m, b)| (Some(m), b));
+        // What the new programs still declare RETAIN, of the same type, keeps its value.
+        let mut restored = 0;
+        if let Some(machine) = machine.as_mut() {
+            let wanted: std::collections::HashSet<String> = machine
+                .retained()
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect();
+            for (path, value) in kept {
+                if wanted.contains(&path) && machine.poke(&path, value).is_ok() {
+                    restored += 1;
+                }
+            }
+        }
         let programs = machine.as_ref().map(Machine::programs).unwrap_or_default();
         station.tasks = Tasks::new(&programs);
         station.period_ms = period(config.scan, &programs, config.personality.scan.0);
@@ -1277,7 +1310,12 @@ impl Runtime {
         station.fault = None;
         station.device.set_running(true);
         self.cold_start(at);
-        self.events.push(&config.name, "program", "reloaded");
+        let what = if restored > 0 {
+            format!("reloaded, {restored} retained values kept")
+        } else {
+            "reloaded".to_owned()
+        };
+        self.events.push(&config.name, "program", what);
         Ok(sources.warnings)
     }
 
@@ -1466,6 +1504,32 @@ mod tests {
             simulated.stations[0].late.max_us, 0,
             "a time that is moved is never late"
         );
+    }
+
+    #[test]
+    fn retained_values_last_through_a_warm_restart_and_a_reload() {
+        let program = "PROGRAM Count VAR RETAIN kept : DINT; END_VAR VAR lost : DINT; END_VAR
+            kept := kept + 1; lost := lost + 1; END_PROGRAM";
+        let text = r#"
+            [[devices]]
+            name = "plc"
+            programs = ["count.st"]
+            scan = "100ms"
+        "#;
+        let site = site("retain", &[("count.st", program)], text);
+        let mut runtime = Runtime::simulated(&site).unwrap();
+        let value = |runtime: &Runtime, name: &str| runtime.watch(Some(0), name);
+        runtime.advance(1000.0);
+        assert_eq!(value(&runtime, "Count.kept"), Some(Value::Int(10)));
+        runtime.warm_restart(0);
+        assert_eq!(value(&runtime, "Count.kept"), Some(Value::Int(10)));
+        assert_eq!(value(&runtime, "Count.lost"), Some(Value::Int(0)));
+        runtime.advance(500.0);
+        runtime.reload(0).unwrap();
+        assert_eq!(value(&runtime, "Count.kept"), Some(Value::Int(15)));
+        assert_eq!(value(&runtime, "Count.lost"), Some(Value::Int(0)));
+        runtime.restart(0, true);
+        assert_eq!(value(&runtime, "Count.kept"), Some(Value::Int(0)));
     }
 
     #[test]
