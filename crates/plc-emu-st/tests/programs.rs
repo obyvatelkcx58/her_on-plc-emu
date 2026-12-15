@@ -891,9 +891,7 @@ fn strings_are_edited_and_numbers_coded_in_bcd() {
     assert_eq!(int(&m, "P.CODED"), 0x1234);
     assert_eq!(int(&m, "P.BACK"), 1234);
     assert_eq!(int(&m, "P.WIDE"), 123_456);
-    let error = build_error(
-        "PROGRAM P VAR c : WORD; END_VAR c := INT_TO_BCD(); END_PROGRAM",
-    );
+    let error = build_error("PROGRAM P VAR c : WORD; END_VAR c := INT_TO_BCD(); END_PROGRAM");
     assert!(error.contains("INT_TO_BCD"), "{error}");
 }
 
@@ -911,15 +909,12 @@ fn an_enumeration_value_is_named_with_its_type() {
     let error = build_error(
         "TYPE Mode : (IDLE, RUN); END_TYPE PROGRAM P VAR m : Mode; END_VAR m := Mode#STOP; END_PROGRAM",
     );
-    assert!(error.contains("Mode has no value STOP") || error.contains("MODE has no value STOP"), "{error}");
+    assert!(
+        error.contains("Mode has no value STOP") || error.contains("MODE has no value STOP"),
+        "{error}"
+    );
     let error = build_error("PROGRAM P VAR m : INT; END_VAR m := Shape#ROUND; END_PROGRAM");
     assert!(error.contains("is not an enumeration"), "{error}");
     let error = build_error("PROGRAM P VAR d : INT; END_VAR d := D#2024-01-01; END_PROGRAM");
     assert!(error.contains("D# literals are not supported"), "{error}");
-}
-
-#[test]
-fn ulint_takes_its_whole_range() {
-    let m = run(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/ulint-probe.st")).unwrap());
-    println!("{:?} {:?} {:?} {:?} {:?}", m.watch("P.more"), m.watch("P.less"), m.watch("P.quotient"), m.watch("P.sum_ok"), m.watch("P.text"));
 }

@@ -703,9 +703,10 @@ pub fn pure(function: Builtin, args: &[Value], width: Option<(u8, bool)>) -> Res
                     "{number} does not fit in {digits} digits of binary coded decimal"
                 ));
             }
-            Value::Int(text.bytes().fold(0, |coded, digit| {
-                coded << 4 | i64::from(digit - b'0')
-            }))
+            Value::Int(
+                text.bytes()
+                    .fold(0, |coded, digit| coded << 4 | i64::from(digit - b'0')),
+            )
         }
         EmuDt | EmuTime | EmuUnix | EmuRandom | EmuLog | EmuIdle => {
             return Err("this function needs a running machine".into());
@@ -809,10 +810,19 @@ mod tests {
             ),
             Ok(s("ABXE"))
         );
-        assert_eq!(call("BCD_TO_INT", &[Value::Int(0x1234)]), Ok(Value::Int(1234)));
-        assert_eq!(call("WORD_BCD_TO_INT", &[Value::Int(0x0099)]), Ok(Value::Int(99)));
+        assert_eq!(
+            call("BCD_TO_INT", &[Value::Int(0x1234)]),
+            Ok(Value::Int(1234))
+        );
+        assert_eq!(
+            call("WORD_BCD_TO_INT", &[Value::Int(0x0099)]),
+            Ok(Value::Int(99))
+        );
         assert!(call("BCD_TO_INT", &[Value::Int(0x12A4)]).is_err());
-        assert_eq!(call("INT_TO_BCD", &[Value::Int(1234)]), Ok(Value::Int(0x1234)));
+        assert_eq!(
+            call("INT_TO_BCD", &[Value::Int(1234)]),
+            Ok(Value::Int(0x1234))
+        );
         assert!(call("INT_TO_BCD", &[Value::Int(-1)]).is_err());
         assert_eq!(
             pure(Builtin::ToBcd, &[Value::Int(9999)], Some((16, true))),

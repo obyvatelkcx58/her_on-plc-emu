@@ -175,11 +175,15 @@ master never reads half of one. A program reaches outside itself by name:
 
 **Structured Text.** Programs, function blocks and functions; `VAR`, `VAR_INPUT`, `VAR_OUTPUT`,
 `VAR_IN_OUT`, `VAR_TEMP`, `VAR_EXTERNAL`, `VAR_GLOBAL`, with `CONSTANT`, `AT` and initial values;
-the elementary types, arrays, structures and enumerations; every statement; the standard
-functions and function blocks (`TON`, `TOF`, `TP`, `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`,
-`RS`); and `CONFIGURATION` blocks for the tasks and their intervals. Not supported: pointers and
-references, methods and interfaces, the date and time-of-day types. A program without a
-configuration runs each `PROGRAM` in the order of its files.
+the elementary types, arrays, structures and enumerations, whose values a program may name with
+their type (`Mode#RUN`); every statement; the standard functions, with those on strings (`LEN`,
+`LEFT`, `RIGHT`, `MID`, `FIND`, `CONCAT`, `INSERT`, `DELETE`, `REPLACE`) and on binary coded
+decimal (`BCD_TO_INT`, `INT_TO_BCD`, `WORD_BCD_TO_INT` and the like), and the standard function
+blocks (`TON`, `TOF`, `TP`, `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`, `RS`); and
+`CONFIGURATION` blocks for the tasks and their intervals. Not supported: pointers and references,
+methods and interfaces, the date and time-of-day types, and `ULINT` arithmetic above 2^63 (a
+64-bit value is computed with a sign; `16#` literals give any pattern of bits). A program without
+a configuration runs each `PROGRAM` in the order of its files.
 
 **Ladder and function block diagram.** PLCopen XML (TC6 0201), the format Beremiz and OpenPLC
 Editor keep projects in and that CODESYS, TwinCAT and others export, is converted to Structured

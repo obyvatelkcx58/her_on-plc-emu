@@ -21,11 +21,12 @@
 //!
 //! What it takes: programs, function blocks and functions; `VAR`, `VAR_INPUT`, `VAR_OUTPUT`,
 //! `VAR_IN_OUT`, `VAR_TEMP`, `VAR_EXTERNAL`, `VAR_GLOBAL`, with `CONSTANT`, `AT %MW100` and
-//! initial values; the elementary types but dates, arrays, structures and enumerations; every
-//! statement of the language; the standard functions and function blocks (`TON`, `TOF`, `TP`,
+//! initial values; the elementary types but dates, arrays, structures and enumerations, with
+//! values named as `Mode#RUN`; every statement of the language; the standard functions, with
+//! those on strings and on binary coded decimal, and function blocks (`TON`, `TOF`, `TP`,
 //! `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`, `RS`); and `CONFIGURATION` blocks, for the
 //! tasks and their intervals. What it does not: pointers and references, methods and
-//! interfaces, date and time-of-day types.
+//! interfaces, date and time-of-day types, `ULINT` arithmetic above 2^63.
 //!
 //! A program reaches what is outside it through two traits. [`Resolver`] says, when the
 //! machine is built, what an undeclared name or a direct address (`%MW100`) is; [`Host`] reads

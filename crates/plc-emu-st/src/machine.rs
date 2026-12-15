@@ -1209,7 +1209,9 @@ impl<'u> Compiler<'u, '_> {
             Len | Find => Some(Type::INT),
             Concat | Left | Right | Mid | Insert | Delete | Replace => Some(Type::Str),
             // BCD_TO_INT, WORD_BCD_TO_UINT: the type after _TO_.
-            FromBcd => name.rsplit_once("_TO_").and_then(|(_, to)| Type::elementary(to)),
+            FromBcd => name
+                .rsplit_once("_TO_")
+                .and_then(|(_, to)| Type::elementary(to)),
             // INT_TO_BCD_WORD; INT_TO_BCD, the bits of its argument's width.
             ToBcd => name
                 .split_once("_TO_BCD_")
