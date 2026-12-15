@@ -197,10 +197,12 @@ fn summary(api: &Api, at: usize, runtime: &Runtime) -> Json_ {
     })
 }
 
-/// The site's name, uptime and devices; the devices whose programs have faulted; and the world:
-/// whether it runs, its scans and how late they start.
+/// The site's state.
+///
+/// Its name, uptime and devices; the devices whose programs have faulted; and the world: whether
+/// it runs, its scans and how late they start.
 #[utoipa::path(get, path = "/api/health", tag = "site", responses(
-    (status = 200, body = Object, example = json!({
+    (status = 200, description = "The site", body = Object, example = json!({
         "site": "pumping", "uptime_s": 12.5, "devices": 5, "faults": [],
         "world": {"running": true, "fault": null, "scans": 125, "late_us": 40,
                   "max_late_us": 900, "mean_late_us": 55, "overruns": 0}
@@ -231,11 +233,13 @@ async fn health(State(api): State<Arc<Api>>) -> Reply {
     })))
 }
 
-/// Every device: its address, personality, scan, state and counters, the time of its last scan
-/// on the emulator and on the hardware, and how late its scans start (`late_us`, `max_late_us`,
-/// `mean_late_us`, and `overruns`: the scans so late that a cycle was left out).
+/// Every device.
+///
+/// Its address, personality, scan, state and counters, the time of its last scan on the emulator
+/// and on the hardware, and how late its scans start (`late_us`, `max_late_us`, `mean_late_us`,
+/// and `overruns`: the scans so late that a cycle was left out).
 #[utoipa::path(get, path = "/api/devices", tag = "devices", responses(
-    (status = 200, body = [Object])
+    (status = 200, description = "The devices, in the order of the site", body = [Object])
 ))]
 async fn devices(State(api): State<Arc<Api>>) -> Reply {
     let runtime = api.runtime();
@@ -246,10 +250,12 @@ async fn devices(State(api): State<Arc<Api>>) -> Reply {
     )))
 }
 
-/// One device, as `/api/devices` gives it, with its programs, the notes on its maps, its timing,
-/// clock and hardware, and the instructions of its last scan.
+/// One device.
+///
+/// As `/api/devices` gives it, with its programs, the notes on its maps, its timing, clock and
+/// hardware, and the instructions of its last scan.
 #[utoipa::path(get, path = "/api/devices/{name}", tag = "devices", params(("name" = String, Path, description = "The device's name, in any case")), responses(
-    (status = 200, body = Object),
+    (status = 200, description = "The device", body = Object),
     (status = 404, description = "There is no such device"),
 ))]
 async fn device(State(api): State<Arc<Api>>, Path(name): Path<String>) -> Reply {
@@ -280,10 +286,12 @@ async fn device(State(api): State<Arc<Api>>, Path(name): Path<String>) -> Reply 
     Ok(Json(answer))
 }
 
+/// The values of a device.
+///
 /// The values of its maps, in engineering units; a string's, its text; an array's, each element
 /// as `name[3]`.
 #[utoipa::path(get, path = "/api/devices/{name}/points", tag = "devices", params(("name" = String, Path, description = "The device's name, in any case")), responses(
-    (status = 200, body = [Object]),
+    (status = 200, description = "Its values", body = [Object]),
     (status = 404, description = "There is no such device"),
 ))]
 async fn points(State(api): State<Arc<Api>>, Path(name): Path<String>) -> Reply {
@@ -291,13 +299,15 @@ async fn points(State(api): State<Arc<Api>>, Path(name): Path<String>) -> Reply 
     Ok(Json(json!(api.devices[at].device.snapshot())))
 }
 
-/// Sets a value as its program would, `{{"value": 12.5}}` (`{{"value": "text"}}` for a
-/// string), or forces it, `{{"force": 12.5}}`, until `{{"force": null}}` releases it.
+/// Sets or forces a value.
+///
+/// `{"value": 12.5}` (`{"value": "text"}` for a string) sets it as the device's program would;
+/// `{"force": 12.5}` forces it, until `{"force": null}` releases it.
 #[utoipa::path(put, path = "/api/devices/{name}/points/{point}", tag = "devices",
     params(("name" = String, Path, description = "The device's name, in any case"), ("point" = String, Path, description = "A value of its maps: `flow`, `cellVolts[3]`")),
     request_body(content = Object, example = json!({"value": 12.5})),
     responses(
-        (status = 200, body = Object, example = json!({"name": "flowSet", "value": 12.5})),
+        (status = 200, description = "The value now", body = Object, example = json!({"name": "flowSet", "value": 12.5})),
         (status = 400, description = "Not a value this point takes"),
         (status = 404, description = "There is no such device or value"),
     )
@@ -366,10 +376,12 @@ fn listed(variables: Vec<(String, Value)>, filter: Option<&str>) -> Json_ {
     Json_::Object(map)
 }
 
-/// Its programs' variables, each element and field by its path.
+/// The variables of a device's programs.
+///
+/// Each element and field by its path.
 #[utoipa::path(get, path = "/api/devices/{name}/variables", tag = "devices", params(("name" = String, Path, description = "The device's name, in any case"), Filter),
     responses(
-        (status = 200, body = Object, example = json!({"Main.mode": 2, "Main.delay.ET": "T#1500ms"})),
+        (status = 200, description = "Its variables", body = Object, example = json!({"Main.mode": 2, "Main.delay.ET": "T#1500ms"})),
         (status = 404, description = "There is no such device"),
     )
 )]
@@ -385,9 +397,11 @@ async fn variables(
     )))
 }
 
-/// The world's variables, each element and field by its path.
+/// The world's variables.
+///
+/// Each element and field by its path.
 #[utoipa::path(get, path = "/api/world/variables", tag = "world", params(Filter), responses(
-    (status = 200, body = Object, example = json!({"Tank.level": 42.5}))
+    (status = 200, description = "Its variables", body = Object, example = json!({"Tank.level": 42.5}))
 ))]
 async fn world_variables(State(api): State<Arc<Api>>, Query(filter): Query<Filter>) -> Reply {
     Ok(Json(listed(
@@ -415,11 +429,11 @@ fn do_poke(api: &Api, at: Option<usize>, poke: &Poke) -> Reply {
     Ok(Json(json!({ "path": poke.path, "value": now })))
 }
 
-/// Sets a variable of its programs.
+/// Sets a variable of a device's programs.
 #[utoipa::path(put, path = "/api/devices/{name}/variables", tag = "devices", params(("name" = String, Path, description = "The device's name, in any case")),
     request_body = Poke,
     responses(
-        (status = 200, body = Object, example = json!({"path": "Main.mode", "value": 2})),
+        (status = 200, description = "The variable now", body = Object, example = json!({"path": "Main.mode", "value": 2})),
         (status = 400, description = "There is no such variable, or it does not take the value"),
         (status = 404, description = "There is no such device"),
     )
@@ -435,19 +449,21 @@ async fn poke(
 
 /// Sets a variable of the world's programs.
 #[utoipa::path(put, path = "/api/world/variables", tag = "world", request_body = Poke, responses(
-    (status = 200, body = Object, example = json!({"path": "Tank.inflow", "value": 12.5})),
+    (status = 200, description = "The variable now", body = Object, example = json!({"path": "Tank.inflow", "value": 12.5})),
     (status = 400, description = "There is no such variable, or it does not take the value"),
 ))]
 async fn world_poke(State(api): State<Arc<Api>>, Json(body): Json<Poke>) -> Reply {
     do_poke(&api, None, &body)
 }
 
-/// Disturbs its communication: no answer, an exception to every request, slow answers, or
-/// normal again; for a while, or until it is changed.
+/// Disturbs a device's communication.
+///
+/// No answer, an exception to every request, slow answers, or normal again; for a while, or until
+/// it is changed.
 #[utoipa::path(post, path = "/api/devices/{name}/comm", tag = "devices", params(("name" = String, Path, description = "The device's name, in any case")),
     request_body = CommChange,
     responses(
-        (status = 200, body = Object, example = json!({"comm": "exception 06"})),
+        (status = 200, description = "How it communicates now", body = Object, example = json!({"comm": "exception 06"})),
         (status = 400, description = "Not a mode"),
         (status = 404, description = "There is no such device"),
     )
@@ -462,6 +478,8 @@ async fn comm(
     Ok(Json(json!({ "comm": comm.to_string() })))
 }
 
+/// Stops, runs, restarts or reloads a device's programs.
+///
 /// `stop` its programs; `run` them; `restart` them warm, the `RETAIN` variables and the device's
 /// memory keeping their values; `reset` them, a cold restart from the initial values; `reload`
 /// their files, keeping what is still `RETAIN`. Gives the device as `/api/devices` does, and
@@ -469,7 +487,7 @@ async fn comm(
 #[utoipa::path(post, path = "/api/devices/{name}/{action}", tag = "devices",
     params(("name" = String, Path, description = "The device's name, in any case"), ("action" = String, Path, pattern = "^(stop|run|restart|reset|reload)$")),
     responses(
-        (status = 200, body = Object),
+        (status = 200, description = "The device, and the warnings of a reload", body = Object),
         (status = 400, description = "The files do not load"),
         (status = 404, description = "There is no such device or action"),
     )
@@ -506,9 +524,11 @@ struct Since {
     limit: Option<usize>,
 }
 
-/// What happened, oldest first: writes, faults, program logs, connections.
+/// What happened.
+///
+/// Writes, faults, program logs and connections, oldest first.
 #[utoipa::path(get, path = "/api/events", tag = "site", params(Since), responses(
-    (status = 200, body = [Object])
+    (status = 200, description = "The events", body = [Object])
 ))]
 async fn events(State(api): State<Arc<Api>>, Query(since): Query<Since>) -> Reply {
     let runtime = api.runtime();
@@ -559,8 +579,24 @@ mod tests {
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
         let comm = &doc["components"]["schemas"]["CommChange"];
         assert_eq!(comm["required"], json!(["mode"]), "{comm:#}");
-        assert!(comm["properties"]["seconds"]["oneOf"].is_array(), "{comm:#}");
-        let summary = &doc["paths"]["/api/events"]["get"]["summary"];
-        assert!(summary.as_str().unwrap().starts_with("What happened"), "{summary}");
+        assert!(
+            comm["properties"]["seconds"]["oneOf"].is_array(),
+            "{comm:#}"
+        );
+        assert_eq!(
+            doc["paths"]["/api/events"]["get"]["summary"],
+            "What happened."
+        );
+        // Every answer says what it is, as OpenAPI requires.
+        for (path, item) in doc["paths"].as_object().unwrap() {
+            for (method, operation) in item.as_object().unwrap() {
+                for (status, answer) in operation["responses"].as_object().unwrap() {
+                    assert!(
+                        answer["description"].is_string(),
+                        "{method} {path} {status}"
+                    );
+                }
+            }
+        }
     }
 }
