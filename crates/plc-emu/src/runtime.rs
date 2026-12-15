@@ -5,9 +5,12 @@
 //! outside itself by name:
 //!
 //! - the values of its device's register maps, by their names: `flow`, `level` (in any case, with
-//!   anything but letters and digits written `_`), in engineering units;
+//!   anything but letters and digits written `_`), in engineering units; an array of the map
+//!   (a point with a `count`) is an array, `cellVolts[3]`, with the map's indices;
 //! - its device's memory, by direct address: `%MW100`, `x AT %MD10 : REAL`, where the
-//!   personality says;
+//!   personality says; an array there, `log AT %MW200 : ARRAY[0..9] OF INT`, takes one value of
+//!   the address's size after another, and an array of `BOOL` at `%MX200.0` one bit after
+//!   another;
 //! - the world's global variables, by their names;
 //! - another device's values, as `DEVICE.NAME`: `pump_2.speed`, `tank.level`;
 //! - `EMU_INDEX`, which copy of a replicated device it runs in, and `EMU_UNIT_ID`.
@@ -23,8 +26,8 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use plc_emu_core::{
-    Area, ByteOrder, DataType, Device, EventLog, Image, Rng, Scalar, SiteTime, Tag, TagId, codec,
-    personality::DirectAddress,
+    Area, ByteOrder, DataType, Device, EventLog, Image, Rng, Scalar, SiteTime, Tag, TagArray, TagId,
+    codec, personality::DirectAddress,
 };
 use plc_emu_st::{Direct, Host, Instructions, Machine, ProgramInfo, Resolver, Type, Unit, Value};
 use tokio::sync::watch;
@@ -39,9 +42,18 @@ use crate::{
 enum Binding {
     /// A value of a device's map.
     Tag { device: usize, tag: TagId, ty: Type },
+    /// An array of values of a device's map: the tags from `first` on, of dimensions `dims`,
+    /// each of type `ty`.
+    Tags {
+        device: usize,
+        first: TagId,
+        dims: Vec<usize>,
+        ty: Type,
+    },
     /// A global variable of the world.
     World { index: usize },
-    /// Raw memory of a device, at a direct address.
+    /// Raw memory of a device, at a direct address: a value of type `ty`, or an array of them
+    /// of dimensions `dims`, one after another.
     Raw {
         device: usize,
         area: Area,
@@ -51,6 +63,7 @@ enum Binding {
         data: DataType,
         order: ByteOrder,
         ty: Type,
+        dims: Vec<usize>,
     },
     /// A value that does not change.
     Const(Value),
@@ -97,6 +110,122 @@ fn to_value(ty: &Type, x: f64) -> Value {
 
 fn number(value: &Value) -> f64 {
     value.as_f64().unwrap_or(0.0)
+}
+
+/// Where `path` leads in an array of dimensions `dims`: the place of its first element, the
+/// elements counted in their order from 0, and the dimensions left under it.
+fn descend<'d>(dims: &'d [usize], path: &[usize]) -> (usize, &'d [usize]) {
+    let mut at = 0;
+    let mut left = dims;
+    for &index in path {
+        let Some((_, inner)) = left.split_first() else {
+            break;
+        };
+        at += index * inner.iter().product::<usize>();
+        left = inner;
+    }
+    (at, left)
+}
+
+/// What an array of dimensions `dims` holds from element `at` on: the element when no dimension
+/// is left, else an array of what lies along the first.
+fn gather(dims: &[usize], at: usize, element: &mut dyn FnMut(usize) -> Value) -> Value {
+    match dims.split_first() {
+        None => element(at),
+        Some((len, inner)) => {
+            let width: usize = inner.iter().product();
+            Value::Array(
+                (0..*len)
+                    .map(|index| gather(inner, at + index * width, element))
+                    .collect(),
+            )
+        }
+    }
+}
+
+/// Stores `value` the way [`gather`] reads it.
+fn scatter(dims: &[usize], at: usize, value: Value, element: &mut dyn FnMut(usize, Value)) {
+    match (dims.split_first(), value) {
+        (None, value) => element(at, value),
+        (Some((len, inner)), Value::Array(items)) => {
+            let width: usize = inner.iter().product();
+            for (index, item) in items.into_iter().take(*len).enumerate() {
+                scatter(inner, at + index * width, item, element);
+            }
+        }
+        // An array takes an array: the types are checked.
+        _ => {}
+    }
+}
+
+/// The value of `tag` as a program of type `ty` takes it.
+fn tag_value(image: &Image<'_>, tag: TagId, ty: &Type) -> Value {
+    match image.scalar(tag) {
+        Scalar::Number(x) => to_value(ty, x),
+        Scalar::Text(text) => Value::Str(text),
+    }
+}
+
+fn set_tag(image: &mut Image<'_>, tag: TagId, value: Value) {
+    match value {
+        // A program assigns a STRING only to a string: the types are checked.
+        Value::Str(text) => {
+            let _ = image.set_scalar(tag, &Scalar::Text(text));
+        }
+        other => image.set(tag, number(&other)),
+    }
+}
+
+/// Element `at` of the raw memory a program names by a direct address: `words` registers each
+/// from `register` on, or a bit each from `bit` of it on, or a coil each.
+struct Cells {
+    area: Area,
+    register: u16,
+    words: u16,
+    bit: Option<u8>,
+    data: DataType,
+    order: ByteOrder,
+}
+
+impl Cells {
+    /// The register of element `at`, and its bit there when it is a bit of a word.
+    fn place(&self, at: usize) -> (u16, Option<u8>) {
+        match self.bit {
+            Some(bit) if !self.area.is_bits() => {
+                let bit = usize::from(bit) + at;
+                (self.register + (bit / 16) as u16, Some((bit % 16) as u8))
+            }
+            _ => (self.register + (at * usize::from(self.words)) as u16, None),
+        }
+    }
+
+    fn load(&self, image: &Image<'_>, at: usize, ty: &Type) -> Value {
+        let (register, bit) = self.place(at);
+        let cells = image.words(self.area, register, self.words);
+        match (self.area.is_bits(), bit) {
+            (true, _) => Value::Bool(cells[0] != 0),
+            (false, Some(bit)) => Value::Bool((cells[0] >> bit) & 1 == 1),
+            (false, None) => to_value(ty, codec::decode(self.data, self.order, &cells)),
+        }
+    }
+
+    fn store(&self, image: &mut Image<'_>, at: usize, value: &Value) {
+        let (register, bit) = self.place(at);
+        if self.area.is_bits() {
+            image.set_words(self.area, register, &[u16::from(number(value) != 0.0)]);
+        } else if let Some(bit) = bit {
+            let word = image.words(self.area, register, 1)[0];
+            let word = if number(value) != 0.0 {
+                word | (1 << bit)
+            } else {
+                word & !(1 << bit)
+            };
+            image.set_words(self.area, register, &[word]);
+        } else {
+            let words = codec::encode(self.data, self.order, number(value));
+            image.set_words(self.area, register, &words);
+        }
+    }
 }
 
 /// The type of a direct address: what the program declares, if it fits, or the bit string of
@@ -180,6 +309,7 @@ struct Directory {
     devices: Vec<Arc<Device>>,
     by_name: HashMap<String, usize>,
     tags: Vec<HashMap<String, TagId>>,
+    arrays: Vec<HashMap<String, TagArray>>,
 }
 
 impl Directory {
@@ -199,17 +329,52 @@ impl Directory {
                     .collect()
             })
             .collect();
+        let arrays = devices
+            .iter()
+            .map(|d| {
+                d.arrays()
+                    .map(|(name, array)| (fold(name), array.clone()))
+                    .collect()
+            })
+            .collect();
         Directory {
             devices,
             by_name,
             tags,
+            arrays,
         }
     }
 
-    fn tag(&self, device: usize, name: &str) -> Option<Binding> {
-        let tag = *self.tags[device].get(name)?;
-        let ty = tag_type(&self.devices[device].tags()[tag]);
-        Some(Binding::Tag { device, tag, ty })
+    /// The value `name` of a device's maps, or the array of them, with its type in a program.
+    fn value(&self, device: usize, name: &str) -> Option<(Binding, Type)> {
+        let tags = self.devices[device].tags();
+        if let Some(&tag) = self.tags[device].get(name) {
+            let ty = tag_type(&tags[tag]);
+            let binding = Binding::Tag {
+                device,
+                tag,
+                ty: ty.clone(),
+            };
+            return Some((binding, ty));
+        }
+        let array = self.arrays[device].get(name)?;
+        let element = tag_type(&tags[array.first]);
+        let ty = array
+            .dims
+            .iter()
+            .rev()
+            .fold(element.clone(), |elem, &len| Type::Array {
+                low: array.low,
+                len,
+                elem: Box::new(elem),
+            });
+        let binding = Binding::Tags {
+            device,
+            first: array.first,
+            dims: array.dims.clone(),
+            ty: element,
+        };
+        Some((binding, ty))
     }
 }
 
@@ -241,12 +406,8 @@ impl Resolver for Names<'_> {
             return Some((self.bind(Binding::Const(value)), ty));
         }
         if let Some(me) = self.me
-            && let Some(binding) = self.directory.tag(me, name)
+            && let Some((binding, ty)) = self.directory.value(me, name)
         {
-            let Binding::Tag { ty, .. } = &binding else {
-                unreachable!()
-            };
-            let ty = ty.clone();
             return Some((self.bind(binding), ty));
         }
         if let Some(world) = self.world
@@ -256,11 +417,7 @@ impl Resolver for Names<'_> {
         }
         let (device, value) = name.split_once('.')?;
         let device = *self.directory.by_name.get(device)?;
-        let binding = self.directory.tag(device, value)?;
-        let Binding::Tag { ty, .. } = &binding else {
-            unreachable!()
-        };
-        let ty = ty.clone();
+        let (binding, ty) = self.directory.value(device, value)?;
         Some((self.bind(binding), ty))
     }
 
@@ -279,7 +436,22 @@ impl Resolver for Names<'_> {
             bit: address.bit,
         })?;
         let bit = located.area.is_bits() || located.bit.is_some();
-        let (data, ty) = direct_type(located.words, bit, declared)?;
+        // An array takes one value of the address's size after another.
+        let mut dims = Vec::new();
+        let mut element = declared;
+        while let Some(Type::Array { len, elem, .. }) = element {
+            dims.push(*len);
+            element = Some(elem);
+        }
+        let (data, ty) = direct_type(located.words, bit, element)?;
+        let count: usize = dims.iter().product();
+        let cells = match located.bit {
+            Some(first) if !located.area.is_bits() => (usize::from(first) + count).div_ceil(16),
+            _ => count * usize::from(located.words),
+        };
+        if usize::from(located.register) + cells > 0x1_0000 {
+            return Err(format!("{address}: the array runs past the end of the area"));
+        }
         let binding = Binding::Raw {
             device: me,
             area: located.area,
@@ -288,8 +460,13 @@ impl Resolver for Names<'_> {
             bit: located.bit,
             data,
             order: personality.byte_order,
-            ty: ty.clone(),
+            ty,
+            dims,
         };
+        let ty = declared.cloned().unwrap_or_else(|| match &binding {
+            Binding::Raw { ty, .. } => ty.clone(),
+            _ => Type::Bool,
+        });
         Ok((self.bind(binding), ty))
     }
 }
@@ -343,10 +520,18 @@ impl Host for ScanHost<'_> {
         };
         match binding {
             Binding::Tag { device, tag, ty } => {
-                match self.with_image(*device, |image| image.scalar(*tag)) {
-                    Scalar::Number(x) => to_value(ty, x),
-                    Scalar::Text(text) => Value::Str(text),
-                }
+                self.with_image(*device, |image| tag_value(image, *tag, ty))
+            }
+            Binding::Tags {
+                device,
+                first,
+                dims,
+                ty,
+            } => {
+                let (at, left) = descend(dims, path);
+                self.with_image(*device, |image| {
+                    gather(left, at, &mut |at| tag_value(image, first + at, ty))
+                })
             }
             Binding::World { index } => self
                 .world
@@ -362,13 +547,20 @@ impl Host for ScanHost<'_> {
                 data,
                 order,
                 ty,
+                dims,
             } => {
-                let cells = self.with_image(*device, |image| image.words(*area, *register, *words));
-                match (area.is_bits(), bit) {
-                    (true, _) => Value::Bool(cells[0] != 0),
-                    (false, Some(bit)) => Value::Bool((cells[0] >> bit) & 1 == 1),
-                    (false, None) => to_value(ty, codec::decode(*data, *order, &cells)),
-                }
+                let cells = Cells {
+                    area: *area,
+                    register: *register,
+                    words: *words,
+                    bit: *bit,
+                    data: *data,
+                    order: *order,
+                };
+                let (at, left) = descend(dims, path);
+                self.with_image(*device, |image| {
+                    gather(left, at, &mut |at| cells.load(image, at, ty))
+                })
             }
             Binding::Const(value) => value.clone(),
         }
@@ -379,17 +571,22 @@ impl Host for ScanHost<'_> {
             return;
         };
         match binding {
-            Binding::Tag { device, tag, .. } => match value {
-                // A program assigns a STRING only to a string: the types are checked.
-                Value::Str(text) => {
-                    let text = Scalar::Text(text);
-                    let _ = self.with_image(*device, |image| image.set_scalar(*tag, &text));
-                }
-                other => {
-                    let x = number(&other);
-                    self.with_image(*device, |image| image.set(*tag, x));
-                }
-            },
+            Binding::Tag { device, tag, .. } => {
+                self.with_image(*device, |image| set_tag(image, *tag, value));
+            }
+            Binding::Tags {
+                device,
+                first,
+                dims,
+                ..
+            } => {
+                let (at, left) = descend(dims, path);
+                self.with_image(*device, |image| {
+                    scatter(left, at, value, &mut |at, value| {
+                        set_tag(image, first + at, value);
+                    });
+                });
+            }
             Binding::World { index } => {
                 if let Some(world) = self.world.as_mut() {
                     world.store_global(*index, path, value);
@@ -399,30 +596,26 @@ impl Host for ScanHost<'_> {
                 device,
                 area,
                 register,
+                words,
                 bit,
                 data,
                 order,
+                dims,
                 ..
             } => {
-                let (area, register) = (*area, *register);
+                let cells = Cells {
+                    area: *area,
+                    register: *register,
+                    words: *words,
+                    bit: *bit,
+                    data: *data,
+                    order: *order,
+                };
+                let (at, left) = descend(dims, path);
                 self.with_image(*device, |image| {
-                    if area.is_bits() {
-                        image.set_words(area, register, &[u16::from(number(&value) != 0.0)]);
-                    } else if let Some(bit) = bit {
-                        let word = image.words(area, register, 1)[0];
-                        let word = if number(&value) != 0.0 {
-                            word | (1 << bit)
-                        } else {
-                            word & !(1 << bit)
-                        };
-                        image.set_words(area, register, &[word]);
-                    } else {
-                        image.set_words(
-                            area,
-                            register,
-                            &codec::encode(*data, *order, number(&value)),
-                        );
-                    }
+                    scatter(left, at, value, &mut |at, value| {
+                        cells.store(image, at, &value);
+                    });
                 });
             }
             Binding::Const(_) => {}
@@ -631,16 +824,18 @@ impl Runtime {
             .map_err(|e| anyhow!("device {}: {e}", config.name))?
             .with_time(time.clone());
             for (name, value) in &config.initial {
-                let tag = device.tag(name).ok_or_else(|| {
+                let tags = device.tags_named(name).ok_or_else(|| {
                     anyhow!(
                         "device {}: initial: its maps have no value {name}",
                         config.name
                     )
                 })?;
-                device
-                    .image()
-                    .set_scalar(tag, value)
-                    .map_err(|e| anyhow!("device {}: initial: {e}", config.name))?;
+                for tag in tags {
+                    device
+                        .image()
+                        .set_scalar(tag, value)
+                        .map_err(|e| anyhow!("device {}: initial: {e}", config.name))?;
+                }
             }
             devices.push(Arc::new(device));
         }
