@@ -1,0 +1,528 @@
+//! A site: the devices to emulate, what each of them runs, and the world they sit in, from one
+//! TOML file. Paths in it are relative to the file.
+//!
+//! ```toml
+//! [site]
+//! name = "demo"
+//! http = "127.0.0.1:8080"          # the REST API; left out, there is none
+//! seed = 1                          # jitter and EMU_RANDOM() draw the same numbers every run
+//! time_scale = 1.0                  # 10: ten seconds of the process pass in one
+//!
+//! [world]                           # programs that simulate the process, not a device
+//! programs = ["world/process.st"]
+//! scan = "100ms"
+//!
+//! [[devices]]
+//! name = "plc"
+//! listen = "0.0.0.0:5020"           # left out, the device is not on the network
+//! unit_id = 1
+//! personality = "schneider-modicon" # a built-in one, or a file
+//! maps = ["maps/plc.toml"]
+//! programs = ["lib:control", "st/plc.st"]  # Structured Text, PLCopen XML (ladder, FBD), or a
+//!                                        # library built into the emulator
+//! scan = "50ms"                     # left out, the tasks' interval or the personality's scan
+//! params = { FLOW_MAX = 400.0 }     # global variables of the programs, set from here
+//! initial = { level = 55.0 }        # values of the map at start
+//! access = { flow = "read-write" }  # what a master may do, against the map
+//! overrides = { timing = { delay = "5ms" }, clock = { offset = -2.5 } }   # of the personality
+//! replicate = 3                     # plc-1, plc-2, plc-3, at unit ids 1, 2 and 3
+//! on_fault = "stop"                 # a program error stops the device (stop), or is logged (continue)
+//! ```
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    net::{SocketAddr, ToSocketAddrs},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use plc_emu_core::{Access, Personality, RegisterMap, Seconds};
+use plc_emu_st::Value;
+use serde::Deserialize;
+
+use crate::sources::program_path;
+
+/// What a program error does to a device.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OnFault {
+    /// The device stops running its programs, as a controller halts; it still answers.
+    #[default]
+    Stop,
+    /// The error is logged and the next scan runs.
+    Continue,
+}
+
+/// How the copies of a replicated device are told apart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReplicateBy {
+    /// One address, one unit id each: devices behind a gateway.
+    #[default]
+    Unit,
+    /// One port each, the same unit id.
+    Port,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawHeader {
+    name: Option<String>,
+    description: String,
+    http: Option<String>,
+    seed: Option<u64>,
+    time_scale: Option<f64>,
+    events: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWorld {
+    #[serde(default)]
+    programs: Vec<String>,
+    scan: Option<Seconds>,
+    #[serde(default)]
+    params: toml::Table,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDevice {
+    name: String,
+    #[serde(default)]
+    description: String,
+    listen: Option<String>,
+    unit_id: Option<u8>,
+    personality: Option<String>,
+    #[serde(default)]
+    maps: Vec<String>,
+    #[serde(default)]
+    programs: Vec<String>,
+    scan: Option<Seconds>,
+    #[serde(default)]
+    params: toml::Table,
+    #[serde(default)]
+    initial: toml::Table,
+    #[serde(default)]
+    access: BTreeMap<String, Access>,
+    #[serde(default)]
+    overrides: toml::Table,
+    replicate: Option<u32>,
+    #[serde(default)]
+    replicate_by: ReplicateBy,
+    #[serde(default)]
+    on_fault: OnFault,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSite {
+    #[serde(default)]
+    site: RawHeader,
+    world: Option<RawWorld>,
+    #[serde(default)]
+    devices: Vec<RawDevice>,
+}
+
+/// The world: programs that simulate what the devices measure and drive.
+#[derive(Debug, Clone)]
+pub struct WorldConfig {
+    /// Its program files.
+    pub programs: Vec<PathBuf>,
+    /// How often it runs, in seconds.
+    pub scan: f64,
+    /// Its global variables, set from the site.
+    pub params: Vec<(String, Value)>,
+}
+
+/// One device of the site, a copy of a replicated one included.
+#[derive(Debug, Clone)]
+pub struct DeviceConfig {
+    /// Its name; a copy's ends in `-1`, `-2`, ...
+    pub name: String,
+    /// What it is.
+    pub description: String,
+    /// Which copy it is, from 1; 1 for a device that is not replicated.
+    pub index: u32,
+    /// The address it listens at; `None` when it is not on the network.
+    pub listen: Option<SocketAddr>,
+    /// Its unit id.
+    pub unit_id: u8,
+    /// How it behaves on the wire, with the site's overrides.
+    pub personality: Personality,
+    /// What is in its memory.
+    pub maps: Vec<RegisterMap>,
+    /// Its program files.
+    pub programs: Vec<PathBuf>,
+    /// Its scan cycle in seconds, if the site sets one.
+    pub scan: Option<f64>,
+    /// Its programs' global variables, set from the site.
+    pub params: Vec<(String, Value)>,
+    /// Values of its map at start, by name.
+    pub initial: Vec<(String, f64)>,
+    /// What a master may do, against the map.
+    pub access: BTreeMap<String, Access>,
+    /// What a program error does.
+    pub on_fault: OnFault,
+}
+
+/// A site, read and checked.
+#[derive(Debug, Clone)]
+pub struct Site {
+    /// The file it was read from.
+    pub path: PathBuf,
+    /// Its name.
+    pub name: String,
+    /// What it is.
+    pub description: String,
+    /// Where the REST API listens.
+    pub http: Option<SocketAddr>,
+    /// The seed of jitter and of `EMU_RANDOM()`; none, a new one every run.
+    pub seed: Option<u64>,
+    /// How much faster than real time the site runs.
+    pub time_scale: f64,
+    /// How many events the log keeps.
+    pub events: usize,
+    /// The world, if any.
+    pub world: Option<WorldConfig>,
+    /// The devices, the copies of replicated ones included.
+    pub devices: Vec<DeviceConfig>,
+    /// What is odd about it: unknown keys of its maps, values that overlap.
+    pub notes: Vec<String>,
+}
+
+impl Site {
+    /// Reads and checks the site in `path`, with its maps and personalities.
+    pub fn load(path: &Path) -> Result<Site> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let base = path.parent().unwrap_or(Path::new("."));
+        Site::parse(&text, path, base)
+    }
+
+    /// Reads and checks a site; `path` names it in messages, and `base` is where its relative
+    /// paths start.
+    pub fn parse(text: &str, path: &Path, base: &Path) -> Result<Site> {
+        let raw: RawSite = toml::from_str(text).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let file = |name: &str| base.join(name);
+        let mut notes = Vec::new();
+
+        let time_scale = raw.site.time_scale.unwrap_or(1.0);
+        if !(time_scale.is_finite() && time_scale > 0.0) {
+            bail!("[site] time_scale must be a number above 0");
+        }
+        let http = raw
+            .site
+            .http
+            .as_deref()
+            .map(address)
+            .transpose()
+            .context("[site] http")?;
+
+        let world = match raw.world {
+            None => None,
+            Some(world) => Some(WorldConfig {
+                programs: world
+                    .programs
+                    .iter()
+                    .map(|p| program_path(base, p))
+                    .collect(),
+                scan: world.scan.map_or(0.1, |s| s.0).max(0.001),
+                params: params(&world.params).context("[world] params")?,
+            }),
+        };
+
+        let mut devices = Vec::new();
+        for raw in raw.devices {
+            let place = format!("device {}", raw.name);
+            let personality_name = raw.personality.as_deref().unwrap_or("generic");
+            let personality =
+                Personality::named(personality_name, base).map_err(|e| anyhow!("{place}: {e}"))?;
+            let personality = tuned(personality, &raw.overrides)
+                .with_context(|| format!("{place}: overrides"))?;
+            let mut maps = Vec::new();
+            for map in &raw.maps {
+                let map = RegisterMap::load(&file(map)).map_err(|e| anyhow!("{place}: {e}"))?;
+                notes.extend(map.notes.iter().map(|n| format!("{place}: {n}")));
+                maps.push(map);
+            }
+            let listen = raw
+                .listen
+                .as_deref()
+                .map(address)
+                .transpose()
+                .with_context(|| format!("{place}: listen"))?;
+            let unit_id = raw.unit_id.unwrap_or(1);
+            let count = raw.replicate.unwrap_or(1);
+            if count == 0 {
+                bail!("{place}: replicate is at least 1");
+            }
+            let params = params(&raw.params).with_context(|| format!("{place}: params"))?;
+            let initial = initial(&raw.initial).with_context(|| format!("{place}: initial"))?;
+            for index in 1..=count {
+                let step = index - 1;
+                let (name, unit_id, listen) = if count == 1 {
+                    (raw.name.clone(), unit_id, listen)
+                } else {
+                    let name = format!("{}-{index}", raw.name);
+                    match raw.replicate_by {
+                        ReplicateBy::Unit => {
+                            let unit = u8::try_from(u32::from(unit_id) + step).map_err(|_| {
+                                anyhow!("{place}: {count} copies from unit id {unit_id} pass 255")
+                            })?;
+                            (name, unit, listen)
+                        }
+                        ReplicateBy::Port => {
+                            let listen = listen
+                                .map(|mut at| {
+                                    let port = u16::try_from(u32::from(at.port()) + step).map_err(
+                                        |_| anyhow!("{place}: {count} copies pass port 65535"),
+                                    )?;
+                                    at.set_port(port);
+                                    Ok::<_, anyhow::Error>(at)
+                                })
+                                .transpose()?;
+                            (name, unit_id, listen)
+                        }
+                    }
+                };
+                devices.push(DeviceConfig {
+                    name,
+                    description: raw.description.clone(),
+                    index,
+                    listen,
+                    unit_id,
+                    personality: personality.clone(),
+                    maps: maps.clone(),
+                    programs: raw.programs.iter().map(|p| program_path(base, p)).collect(),
+                    scan: raw.scan.map(|s| s.0.max(0.001)),
+                    params: params.clone(),
+                    initial: initial.clone(),
+                    access: raw.access.clone(),
+                    on_fault: raw.on_fault,
+                });
+            }
+        }
+
+        let mut names = HashSet::new();
+        let mut places = HashSet::new();
+        for device in &devices {
+            if !names.insert(fold(&device.name)) {
+                bail!(
+                    "two devices are named {} (names are told apart without case and punctuation)",
+                    device.name
+                );
+            }
+            if let Some(listen) = device.listen
+                && !places.insert((listen, device.unit_id))
+            {
+                bail!(
+                    "two devices listen at {listen} with unit id {}",
+                    device.unit_id
+                );
+            }
+        }
+        Ok(Site {
+            path: path.to_owned(),
+            name: raw.site.name.unwrap_or(stem),
+            description: raw.site.description,
+            http,
+            seed: raw.site.seed,
+            time_scale,
+            events: raw.site.events.unwrap_or(1000).max(1),
+            world,
+            devices,
+            notes,
+        })
+    }
+}
+
+/// A name as a program writes it: upper case, and anything but a letter or a digit an `_`.
+pub fn fold(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn address(text: &str) -> Result<SocketAddr> {
+    text.to_socket_addrs()
+        .with_context(|| format!("{text} is not an address such as 0.0.0.0:502"))?
+        .next()
+        .ok_or_else(|| anyhow!("{text} names no address"))
+}
+
+/// The personality with the site's overrides: its TOML, with theirs laid over it.
+fn tuned(personality: Personality, overrides: &toml::Table) -> Result<Personality> {
+    if overrides.is_empty() {
+        return Ok(personality);
+    }
+    fn merge(base: &mut toml::Value, over: &toml::Value) {
+        match (base, over) {
+            (toml::Value::Table(base), toml::Value::Table(over)) => {
+                for (key, value) in over {
+                    match base.get_mut(key) {
+                        Some(old) => merge(old, value),
+                        None => {
+                            base.insert(key.clone(), value.clone());
+                        }
+                    }
+                }
+            }
+            (base, over) => *base = over.clone(),
+        }
+    }
+    let mut value = toml::Value::try_from(&personality)?;
+    merge(&mut value, &toml::Value::Table(overrides.clone()));
+    Personality::parse(&toml::to_string(&value)?).map_err(|e| anyhow!(e))
+}
+
+/// A value of the site as a program's value: a `T#` string is a duration.
+pub fn value(value: &toml::Value) -> Result<Value> {
+    Ok(match value {
+        toml::Value::Boolean(b) => Value::Bool(*b),
+        toml::Value::Integer(n) => Value::Int(*n),
+        toml::Value::Float(x) => Value::Real(*x),
+        toml::Value::String(text) => match duration(text) {
+            Some(ms) => Value::Time(ms),
+            None => Value::Str(text.clone()),
+        },
+        toml::Value::Array(items) => {
+            Value::Array(items.iter().map(self::value).collect::<Result<_>>()?)
+        }
+        other => bail!(
+            "{other} is not a value a program holds: give a number, TRUE or FALSE, a string, T#5s or a list"
+        ),
+    })
+}
+
+/// The milliseconds of a duration written `T#1m30s` or `TIME#500ms`.
+pub fn duration(text: &str) -> Option<i64> {
+    let upper = text.trim().to_uppercase();
+    if !(upper.starts_with("T#") || upper.starts_with("TIME#") || upper.starts_with("LTIME#")) {
+        return None;
+    }
+    let tokens = plc_emu_st::lexer::tokens(&upper, "value").ok()?;
+    match tokens.first().map(|t| &t.0) {
+        Some(plc_emu_st::lexer::Tok::Time(ms)) => Some(*ms),
+        _ => None,
+    }
+}
+
+fn params(table: &toml::Table) -> Result<Vec<(String, Value)>> {
+    table
+        .iter()
+        .map(|(name, v)| Ok((name.clone(), value(v).with_context(|| name.clone())?)))
+        .collect()
+}
+
+fn initial(table: &toml::Table) -> Result<Vec<(String, f64)>> {
+    table
+        .iter()
+        .map(|(name, v)| {
+            let number = match v {
+                toml::Value::Boolean(b) => f64::from(u8::from(*b)),
+                toml::Value::Integer(n) => *n as f64,
+                toml::Value::Float(x) => *x,
+                other => bail!("{name}: {other} is not a number"),
+            };
+            Ok((name.clone(), number))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAP: &str = r#"
+        [points]
+        level = { address = 40001, type = "uint16", scale = 0.1 }
+    "#;
+
+    fn site(text: &str) -> Result<Site> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("plc-emu-site-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("map.toml"), MAP).unwrap();
+        Site::parse(text, &dir.join("site.toml"), &dir)
+    }
+
+    #[test]
+    fn copies_and_overrides() {
+        let site = site(
+            r#"
+            [site]
+            name = "test"
+            [[devices]]
+            name = "pump"
+            listen = "127.0.0.1:1502"
+            unit_id = 10
+            personality = "modicon"
+            maps = ["map.toml"]
+            replicate = 3
+            params = { LIMIT = 5.5, NAME = "x", PERIOD = "T#1m30s", FLAGS = [true, false] }
+            initial = { level = 55.5 }
+            overrides = { timing = { delay = "7ms" }, connections = { max = 2 } }
+            [[devices]]
+            name = "valve"
+            listen = "127.0.0.1:1600"
+            replicate = 2
+            replicate_by = "port"
+            "#,
+        )
+        .unwrap();
+        let names: Vec<&str> = site.devices.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["pump-1", "pump-2", "pump-3", "valve-1", "valve-2"]);
+        assert_eq!(site.devices[2].unit_id, 12);
+        assert_eq!(site.devices[2].index, 3);
+        assert_eq!(site.devices[4].listen.unwrap().port(), 1601);
+        let pump = &site.devices[0];
+        assert_eq!(pump.personality.name, "schneider-modicon");
+        assert_eq!(pump.personality.timing.delay, Seconds(0.007));
+        assert_eq!(pump.personality.connections.max, 2);
+        assert_eq!(
+            pump.personality.byte_order,
+            plc_emu_core::ByteOrder::CDAB,
+            "the rest stays"
+        );
+        assert!(
+            pump.params
+                .contains(&("PERIOD".into(), Value::Time(90_000)))
+        );
+        assert!(
+            pump.params
+                .contains(&("NAME".into(), Value::Str("x".into())))
+        );
+        assert_eq!(pump.initial, [("level".to_owned(), 55.5)]);
+    }
+
+    #[test]
+    fn mistakes_are_named() {
+        let unknown =
+            site("[[devices]]\nname = \"a\"\nlisten = \"127.0.0.1:1\"\nsacn = \"1s\"").unwrap_err();
+        assert!(format!("{unknown:#}").contains("sacn"), "{unknown:#}");
+        let twice = site(
+            "[[devices]]\nname = \"a\"\nlisten = \"127.0.0.1:1\"\n[[devices]]\nname = \"b\"\nlisten = \"127.0.0.1:1\"",
+        )
+        .unwrap_err();
+        assert!(format!("{twice:#}").contains("unit id 1"), "{twice:#}");
+        let typo = site("[[devices]]\nname = \"a\"\noverrides = { timing = { dleay = \"1ms\" } }")
+            .unwrap_err();
+        assert!(format!("{typo:#}").contains("dleay"), "{typo:#}");
+        let same =
+            site("[[devices]]\nname = \"pump-1\"\n[[devices]]\nname = \"PUMP_1\"").unwrap_err();
+        assert!(format!("{same:#}").contains("two devices"), "{same:#}");
+    }
+}

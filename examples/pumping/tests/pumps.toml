@@ -1,0 +1,30 @@
+# A drive fails: the other pump takes all it can, and the lead with it.
+
+[scenario]
+name = "drive fault"
+site = "../site.toml"
+device = "station"
+
+[[step]]
+name = "running at 300 m3/h on both pumps"
+world = { DEMAND = 300.0 }
+write = { flowSet = 300.0, runCmd = 1 }
+within = "12s"
+expect = ["state == 2", "pumpsRunning == 2", "flow == 300 ± 2"]
+
+[[step]]
+name = "the drive of pump 1 fails: pump 2 leads, at its full capacity"
+world = { DRIVE_FAULT = 1 }
+within = "6s"
+expect = ["pumpFault == TRUE", "pumpsRunning == 1", "leadPump == 2", "flowCmd == 200 ± 0.1", "flow == 200 ± 2", "speedCmd == 100 ± 0.1"]
+
+[[step]]
+name = "the drive says why"
+device = "pump-1"
+expect = ["status == 3", "faultCode == 7", "speed == 0", "current == 0"]
+
+[[step]]
+name = "repaired, both share the flow again"
+world = { DRIVE_FAULT = 0 }
+within = "8s"
+expect = ["pumpFault == FALSE", "pumpsRunning == 2", "flow == 300 ± 2"]

@@ -1,0 +1,62 @@
+# The protection: the station trips when the tank runs dry under a running pump, and on an
+# emergency stop; a reset brings it back once the cause is gone.
+
+[scenario]
+name = "dry run and emergency stop"
+site = "../site.toml"
+device = "station"
+
+[[step]]
+name = "running at 200 m3/h"
+world = { DEMAND = 200.0 }
+write = { flowSet = 200.0, runCmd = 1 }
+within = "10s"
+expect = ["state == 2", "pumpsRunning == 1", "flow == 200 ± 2"]
+
+[[step]]
+name = "the tank below levelLowLow for 2 s: a trip, the pumps stop at once, the order to run drops"
+world = { TANK_LEVEL = 5.0 }
+within = "4s"
+expect = ["dryRun == TRUE", "state == 4", "tripped == TRUE", "flowCmd == 0", "runCmd == 0"]
+
+[[step]]
+name = "the drives stop"
+within = "3s"
+expect = ["pumpsRunning == 0"]
+
+[[step]]
+name = "a reset while the tank is still low does not clear it"
+write = { resetCmd = 1 }
+wait = "500ms"
+expect = ["dryRun == TRUE", "state == 4"]
+
+[[step]]
+name = "once the tank is back above levelLowLow a reset clears it, and the station is off"
+world = { DEMAND = 0.0, TANK_LEVEL = 50.0 }
+write = { resetCmd = 1 }
+within = "1s"
+expect = ["dryRun == FALSE", "state == 0", "alarms == 0"]
+
+[[step]]
+name = "running again"
+write = { runCmd = 1 }
+within = "4s"
+expect = ["state == 2"]
+
+[[step]]
+name = "an emergency stop trips it at once"
+write = { emergencyStop = true }
+within = "500ms"
+expect = ["emergency == TRUE", "state == 4"]
+
+[[step]]
+name = "a reset while it is held does nothing"
+write = { resetCmd = 1 }
+wait = "300ms"
+expect = ["emergency == TRUE", "state == 4"]
+
+[[step]]
+name = "released and reset: off"
+write = { emergencyStop = false, resetCmd = 1 }
+within = "1s"
+expect = ["emergency == FALSE", "state == 0"]

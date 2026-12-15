@@ -1,0 +1,43 @@
+# What the station does with values out of range. The station controller, %MW memory, takes any
+# write and its program refuses the value; a drive's own strict interface refuses the write.
+
+[scenario]
+name = "values out of range"
+site = "../site.toml"
+device = "station"
+
+[[step]]
+name = "the controller takes the write, but its program does not take the value"
+write = { flowSet = 900.0 }
+within = "1s"
+expect = ["flowSet == 0", "setpointRejected == TRUE"]
+
+[[step]]
+name = "a valid value is taken; the flag stays until a reset"
+write = { flowSet = 120.0 }
+within = "1s"
+expect = ["flowSet == 120", "setpointRejected == TRUE"]
+
+[[step]]
+name = "a reset clears it, and reads back 0"
+write = { resetCmd = 1 }
+within = "1s"
+expect = ["setpointRejected == FALSE", "resetCmd == 0"]
+
+[[step]]
+name = "an unknown control mode is not taken"
+write = { controlMode = 7 }
+within = "1s"
+expect = ["controlMode == 0", "setpointRejected == TRUE"]
+
+[[step]]
+name = "a drive's own interface refuses a value out of its range"
+device = "pump-1"
+write = { speedSet = 150.0 }
+refused = "illegal-value"
+
+[[step]]
+name = "and a write to a value it only shows"
+device = "pump-1"
+write = { speed = 100.0 }
+refused = "illegal-address"

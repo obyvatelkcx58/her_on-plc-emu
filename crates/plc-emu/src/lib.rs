@@ -1,0 +1,14 @@
+//! The emulator: a site of devices that run IEC 61131-3 programs and answer Modbus TCP as the
+//! controllers they stand for do.
+//!
+//! - [`site`] reads a site file: the devices, what each runs, the world they sit in.
+//! - [`runtime`] runs the scan cycles.
+//! - [`launch`] puts a site on the network, with its REST API ([`api`]).
+//! - [`scenario`] runs scenario tests against a site.
+
+pub mod api;
+pub mod launch;
+pub mod runtime;
+pub mod scenario;
+pub mod site;
+pub mod sources;

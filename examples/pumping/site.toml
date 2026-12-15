@@ -1,0 +1,61 @@
+# An example site: a pump station that fills a water tank. A station controller of the Modicon
+# kind runs two pumps, each behind a variable speed drive with a strict Modbus interface of its
+# own (two unit ids behind one gateway), reads the flow meter on the pumps' outlet, and an
+# auxiliary controller of the GE kind runs the ventilation of the pump house in ladder logic. The
+# world simulates the tank, what the town draws from it and the pump house's temperature.
+#
+#   plc-emu run examples/pumping/site.toml
+#   plc-emu test examples/pumping/tests/*.toml
+#
+# Paths are relative to this file.
+
+[site]
+name = "pumping"
+description = "Example pump station"
+http = "127.0.0.1:8080"
+seed = 1
+
+[world]
+programs = ["world/process.st"]
+scan = "100ms"
+
+[[devices]]
+name = "station"
+description = "Station controller"
+listen = "127.0.0.1:5020"
+unit_id = 1
+personality = "schneider-modicon"
+maps = ["maps/station.toml"]
+programs = ["lib:control", "st/station.st"]
+initial = { levelStart = 40.0, levelStop = 80.0, levelLowLow = 10.0, levelHigh = 95.0, rampRate = 50.0 }
+
+[[devices]]
+name = "flowmeter"
+description = "Flow meter on the pumps' outlet"
+listen = "127.0.0.1:5021"
+unit_id = 1
+personality = "generic"
+maps = ["maps/flowmeter.toml"]
+programs = ["st/flowmeter.st"]
+overrides = { unit_id = "strict" }
+
+[[devices]]
+name = "pump"
+description = "Variable speed drive of a pump"
+listen = "127.0.0.1:5022"
+unit_id = 11                        # pump-1 and pump-2 at unit ids 11 and 12
+replicate = 2
+personality = "generic"
+maps = ["maps/drive.toml"]
+programs = ["lib:control", "st/drive.st"]
+scan = "50ms"
+
+[[devices]]
+name = "vent"
+description = "Pump house ventilation"
+listen = "127.0.0.1:5023"
+unit_id = 1
+personality = "ge-fanuc"
+maps = ["maps/vent.toml"]
+programs = ["plcopen/ventilation.xml"]
+initial = { fanOnTemp = 30.0, fanOffTemp = 27.0 }

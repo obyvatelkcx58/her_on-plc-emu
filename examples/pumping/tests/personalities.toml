@@ -1,0 +1,29 @@
+# How each kind of controller answers what its map does not name.
+
+[scenario]
+name = "personalities"
+site = "../site.toml"
+device = "station"
+
+[[step]]
+name = "a Modicon's %MW is memory: a word no map names is written and read back"
+write = { "40500" = 1234 }
+expect = ["40500 == 1234"]
+
+[[step]]
+name = "and a value it only shows takes the write until its program's next scan"
+write = { flowCmd = 777.0 }
+within = "1s"
+expect = ["flowCmd == 0 ± 0.5"]
+
+[[step]]
+name = "a GE controller has 1024 %R words: one past them does not exist"
+device = "vent"
+write = { "41100" = 1 }
+refused = "illegal-address"
+
+[[step]]
+name = "a strict interface has nothing but its map"
+device = "pump-2"
+write = { "40100" = 1 }
+refused = "illegal-address"

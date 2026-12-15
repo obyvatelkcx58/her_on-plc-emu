@@ -1,0 +1,55 @@
+# Schneider Electric Modicon M340 / M580 (Control Expert, formerly Unity Pro).
+#
+# Documented (see `references`): the controller serves a fixed number of requests each MAST
+# cycle and queues the rest (8 on a BMX P34 20, 32 in server mode on an M580 BMEP584040); a
+# typical cycle is 50 to 100 ms; an M340 takes 32 server connections.
+# Assumed: delay, jitter, scan_jitter, and the memory sizes, which are whatever the application
+# configures. `plc-emu probe` times a real controller.
+
+name = "schneider-modicon"
+description = "Schneider Electric Modicon M340/M580 style: %MW words that functions 3 and 4 read alike, %M bits that functions 1 and 2 read alike, 32-bit values low word first, requests served a few each MAST cycle."
+references = [
+    "Schneider Electric FAQ000271408, M580 Modbus requests handled in one scan cycle: https://www.se.com/ae/en/faqs/FAQ000271408/",
+    "Schneider Electric, Modicon automation platform catalogue (May 2012): processing capacities of Modicon platforms; number of simultaneous TCP/IP connections",
+]
+byte_order = "CDAB"          # a REAL or DINT in two %MW has its low word first
+scan = "50ms"                # the MAST task
+functions = [1, 2, 3, 4, 5, 6, 15, 16, 23, 43]
+
+[addressing]
+words = 32464                # %MW0 on: as many as the application configures
+bits = 32634                 # %M0 on
+unmapped_read = "illegal-address"    # past the configured memory
+unmapped_write = "illegal-address"
+read_only_write = "accept"   # %MW is plain memory: the program overwrites it on its next scan
+range_write = "accept"       # memory knows no ranges: the program checks them
+shared_registers = true
+shared_bits = true
+
+[connections]
+max = 32                     # server connections of an M340
+
+[timing]
+delay = "1ms"                # assumed
+jitter = "2ms"               # assumed
+answer = "end-of-scan"       # requests are counted and served a MAST cycle
+per_scan = 8                 # BMX P34 20: 8 a cycle; an M580 BMEP584040: 32
+scan_jitter = "5ms"          # assumed
+
+[identity]                   # example values: put what your controller reports
+vendor_name = "Schneider Electric"
+product_code = "BMX P34 2020"
+revision = "v2.70"
+
+[iec."%MW"]
+area = "holding-register"
+[iec."%MD"]
+area = "holding-register"    # %MD100 is %MW100 and %MW101
+[iec."%MX"]
+area = "holding-register"    # written %MW100.3 in Control Expert
+[iec."%M"]
+area = "coil"
+[iec."%IW"]
+area = "input-register"
+[iec."%I"]
+area = "discrete-input"

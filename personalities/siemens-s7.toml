@@ -1,0 +1,32 @@
+# Siemens S7-1200 / S7-1500 with the MB_SERVER instruction.
+#
+# Documented (see `references`): the program calls MB_SERVER cyclically, and each connection
+# needs an instance and a connection ID of its own, so a request is served when the program
+# comes round to the call; the holding registers are a data block the program names.
+# Assumed: everything else, the list of functions among it (newer versions of the instruction
+# take more: add what yours has). `plc-emu probe` times a real controller.
+
+name = "siemens-s7"
+description = "Siemens S7-1200/1500 style with MB_SERVER: the holding registers are a data block of the size the program gives it, big-endian, each MB_SERVER instance serves one connection, and a request is served when the program calls the instruction. Direct addresses follow the generic rules, not STEP 7's byte offsets."
+references = [
+    "Siemens Industry Online Support, entry 102020340: Modbus/TCP with instructions MB_CLIENT and MB_SERVER",
+]
+byte_order = "ABCD"
+scan = "10ms"                # assumed
+functions = [1, 2, 3, 4, 5, 6, 15, 16]
+
+[addressing]
+unmapped_read = "illegal-address"    # past the end of the data block
+unmapped_write = "illegal-address"
+read_only_write = "accept"
+range_write = "accept"       # memory knows no ranges: the program checks them
+
+[connections]
+max = 1                      # one MB_SERVER instance; a program may run more
+overflow = "refuse"
+
+[timing]
+delay = "1ms"                # assumed
+jitter = "2ms"               # assumed
+answer = "end-of-scan"       # when the cyclic program calls MB_SERVER
+scan_jitter = "2ms"          # assumed

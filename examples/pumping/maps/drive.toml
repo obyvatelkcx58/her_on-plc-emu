@@ -1,0 +1,18 @@
+# A pump's variable speed drive in the example: an interface of its own (personality generic)
+# that refuses what its map does not name, writes to what it only shows, and values out of range.
+
+[map]
+name = "Example pump drive"
+description = "Variable speed drive of a pump"
+address_base = 1
+
+[points]
+speedSet    = { address = 40001, type = "float32", unit = "%", access = "read-write", min = 0, max = 100, description = "Speed setpoint, a share of the rated speed" }
+speed       = { address = 40003, type = "float32", unit = "rpm", description = "Motor speed" }
+current     = { address = 40005, type = "float32", unit = "A", description = "Motor current" }
+status      = { address = 40007, type = "uint16", description = "0 stopped, 1 ready, 2 running, 3 fault" }
+faultCode   = { address = 40008, type = "uint16", description = "0 none, 7 overcurrent" }
+ratedSpeed  = { address = 40009, type = "float32", unit = "rpm" }
+temperature = { address = 40011, type = "int16", scale = 0.1, unit = "°C", description = "Motor winding temperature" }
+runHours    = { address = 40012, type = "float32", unit = "h" }
+run         = { address = 1, type = "bool", access = "read-write", description = "Coil 1: run" }

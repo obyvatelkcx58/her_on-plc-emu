@@ -1,0 +1,28 @@
+# Rockwell ControlLogix / CompactLogix.
+#
+# Logix has no Modbus of its own: this is the Modbus TCP server add-on instruction over arrays
+# of INT. Every value here is an assumption from general knowledge of that instruction: no
+# document was checked, and sizes and the connection limit are whatever the program allocates.
+# `plc-emu probe` fingerprints and times a real controller.
+
+name = "rockwell-logix"
+description = "Rockwell Logix style, which has no Modbus of its own: the Modbus TCP server add-on instruction over arrays of INT. Functions 1 to 6, 15 and 16 only; 32-bit values low word first, as two INTs copied into a DINT or REAL are; few connections. An assumption throughout. Logix names tags and has no direct addresses."
+byte_order = "CDAB"
+scan = "20ms"
+functions = [1, 2, 3, 4, 5, 6, 15, 16]
+iec = {}
+
+[addressing]
+unmapped_read = "illegal-address"
+unmapped_write = "illegal-address"
+read_only_write = "accept"
+range_write = "accept"       # memory knows no ranges: the program checks them
+
+[connections]
+max = 4                      # set what your instruction is configured for
+
+[timing]
+delay = "2ms"
+jitter = "3ms"
+answer = "end-of-scan"       # the add-on instruction runs in a task of the program
+scan_jitter = "2ms"

@@ -1,0 +1,338 @@
+# her_on-plc-emu
+
+A PLC emulator for testing Modbus TCP masters (SCADA, gateways, data collectors) against devices
+that answer the way real controllers do.
+
+A plain Modbus simulator answers whatever it is asked. A controller does not: it refuses an address
+its memory does not have, has a word order of its own, serves requests between two scans of its
+program, takes so many connections and no more, and its values move because a program moves them.
+`plc-emu` runs the device's program, in IEC 61131-3 Structured Text or in ladder and function block
+diagram from PLCopen XML, behind a register map, with the "personality" of a family of controllers
+on the wire.
+
+- **Programs**: Structured Text, run once a scan; ladder (LD) and function block diagram (FBD)
+  from PLCopen XML, converted to Structured Text.
+- **Register maps** in TOML: Modicon addresses, data types, scale and offset, access, ranges, bit
+  fields, alarms.
+- **Personalities**: generic, Schneider Electric Modicon, Rockwell Logix, GE Fanuc / PACSystems,
+  Siemens S7, Beckhoff TwinCAT, CODESYS, OpenPLC: word order, memory, what a gap or a write out of
+  range gets, connections, when a request is served, timing.
+- **A world**: programs that simulate the process the devices control, and that tests move.
+- **Scenario tests** in TOML, run through Modbus as a master would.
+- **A REST API** to read the devices, set and force values, poke variables and inject faults.
+- **A probe** that measures a real controller with reads only, to calibrate a personality.
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Sites](#sites)
+- [Register maps](#register-maps)
+- [Programs](#programs)
+- [Personalities](#personalities)
+- [Timing and the probe](#timing-and-the-probe)
+- [Scenario tests](#scenario-tests)
+- [REST API](#rest-api)
+- [The example](#the-example)
+- [Development](#development)
+
+## Quick start
+
+```bash
+make release                                   # target/release/plc-emu
+target/release/plc-emu run examples/pumping/site.toml
+```
+
+The example's devices listen on `127.0.0.1:5020` to `5023`; read them with any Modbus TCP master,
+and look at them through the REST API:
+
+```bash
+curl -s http://127.0.0.1:8080/api/devices
+curl -s http://127.0.0.1:8080/api/devices/station/points
+```
+
+The commands:
+
+| Command | What it does |
+| --- | --- |
+| `plc-emu run SITE` | Runs a site: its devices on the network, their programs, the world, the REST API |
+| `plc-emu check FILE...` | Reads a site, or program files (`.st`, PLCopen `.xml`), and says what is wrong; runs nothing |
+| `plc-emu test SCENARIO...` | Runs scenario tests, each against its site on free ports |
+| `plc-emu probe ADDRESS` | Measures a real controller with reads only (functions 1, 2, 3, 4, 17 and 43) |
+| `plc-emu personalities [NAME]` | Lists the built-in personalities, or prints one |
+| `plc-emu libraries [NAME]` | Lists the built-in libraries of function blocks, or prints one |
+| `plc-emu convert FILE` | Prints the Structured Text a PLCopen XML file converts to |
+
+## Sites
+
+A site is one TOML file: the devices, what each of them runs, and the world they sit in. Paths in
+it are relative to the file.
+
+```toml
+[site]
+name = "demo"
+http = "127.0.0.1:8080"          # the REST API; left out, there is none
+seed = 1                          # jitter and EMU_RANDOM() draw the same numbers every run
+time_scale = 1.0                  # 10: ten seconds of the process pass in one
+
+[world]                           # programs that simulate the process, not a device
+programs = ["world/process.st"]
+scan = "100ms"
+
+[[devices]]
+name = "plc"
+listen = "0.0.0.0:5020"           # left out, the device is not on the network
+unit_id = 1
+personality = "schneider-modicon" # a built-in one, or a file
+maps = ["maps/plc.toml"]
+programs = ["lib:control", "st/plc.st"]  # Structured Text, PLCopen XML, or a built-in library
+scan = "50ms"                     # left out, the tasks' interval or the personality's scan
+params = { FLOW_MAX = 400.0 }     # global variables of the programs, set from here
+initial = { level = 55.0 }        # values of the map at start
+access = { flow = "read-write" }  # what a master may do, against the map
+overrides = { timing = { delay = "5ms" }, clock = { offset = -2.5 } }   # of the personality
+replicate = 3                     # plc-1, plc-2, plc-3, at unit ids 1, 2 and 3
+on_fault = "stop"                 # a program error stops the device (stop), or is logged (continue)
+```
+
+A replicated device is one program for all its copies; `EMU_INDEX` tells a copy which it is. The
+copies share an address and differ by unit id, as devices behind a gateway do, or take a port
+each with `replicate_by = "port"`.
+
+## Register maps
+
+One TOML file per type of device, one line per value:
+
+```toml
+[map]
+name = "Pump station"
+byte_order = "CDAB"  # of every value that does not say; the personality's if left out
+address_base = 1     # 1: 40001 is holding register 0 on the wire; 0: it is register 1
+
+[points]
+flow       = { address = 40120, type = "float32", unit = "m3/h" }
+level      = { address = 41059, type = "uint16", scale = 0.1, unit = "%" }
+speedLimit = { address = 41100, type = "float32", unit = "%", access = "read-write", min = 0, max = 100 }
+alarms     = { address = 41060, type = "uint16", alarm = true }
+runCmd     = { address = 17, type = "bool", access = "read-write" }        # coil 17
+doorOpen   = { area = "discrete-input", register = 3, type = "bool" }     # the area by name
+
+[bits]
+pumpFault = { source = "alarms", bits = 0, alarm = true }
+levelBand = { source = "alarms", bits = "6-7", labels = ["Normal", "Low", "Very low", "Empty"] }
+```
+
+- Addresses follow the Modicon convention: `4xxxx` holding registers, `3xxxx` input registers,
+  `1xxxx` discrete inputs, below 10000 coils; six digits above 9999 (`410000`). Or name the area
+  and give the register as it goes on the wire.
+- Types: `bool`, `int16`, `uint16`, `int32`, `uint32`, `int64`, `uint64`, `float32`, `float64`.
+  The engineering value is `raw * scale + offset`.
+- `access`: `read` (the default), `read-write` or `write`; `min` and `max` bound what a master may
+  write, and the personality says what a value out of range gets.
+- Bit fields are values of their own, written by programs and read by masters.
+- Keys only a client has a use for (`deadband`, `refresh`) pass in silence; any other unknown key
+  is a note of `plc-emu check`.
+
+## Programs
+
+A device runs its programs once a scan, holding its memory for the length of the scan so that a
+master never reads half of one. A program reaches outside itself by name:
+
+- the values of its device's maps, by their names (in any case; anything but letters and digits
+  written `_`), in engineering units;
+- its device's memory, by direct address (`%MW100`, `x AT %MD10 : REAL`), where the personality
+  says;
+- the world's global variables;
+- another device's values, as `DEVICE.NAME`: `pump_2.speed`;
+- `EMU_INDEX`, which copy of a replicated device it runs in, and `EMU_UNIT_ID`.
+
+**Structured Text.** Programs, function blocks and functions; `VAR`, `VAR_INPUT`, `VAR_OUTPUT`,
+`VAR_IN_OUT`, `VAR_TEMP`, `VAR_EXTERNAL`, `VAR_GLOBAL`, with `CONSTANT`, `AT` and initial values;
+the elementary types, arrays, structures and enumerations; every statement; the standard
+functions and function blocks (`TON`, `TOF`, `TP`, `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`,
+`RS`); and `CONFIGURATION` blocks for the tasks and their intervals. Not supported: pointers and
+references, methods and interfaces, the date and time-of-day types. A program without a
+configuration runs each `PROGRAM` in the order of its files.
+
+**Ladder and function block diagram.** PLCopen XML (TC6 0201), the format Beremiz and OpenPLC
+Editor keep projects in and that CODESYS, TwinCAT and others export, is converted to Structured
+Text: every rung or network becomes statements, contacts `AND`, parallel branches `OR`, coils
+assignments, `S` and `R` coils an `IF`, functions expressions, function blocks calls, edges a
+hidden `R_TRIG` or `F_TRIG`. Instruction list (IL) and sequential function chart (SFC) bodies are
+not converted: such a POU keeps its interface and an empty body, with a warning. `plc-emu convert`
+shows the result.
+
+**The emulator's functions.**
+
+| Function | What it gives |
+| --- | --- |
+| `EMU_DT()` | The seconds since the program's previous scan |
+| `EMU_TIME()` | The time since the emulator started, a `TIME` |
+| `EMU_UNIX()` | The seconds since 1970, by the device's clock |
+| `EMU_RANDOM()` | A number from 0 up to 1 |
+| `EMU_LOG(...)` | Writes its arguments to the event log |
+| `EMU_IDLE()` | The seconds since a master last asked the device anything |
+
+**Libraries.** `lib:control` (`st/control.st`) has function blocks for the control of a process:
+`RampLimiter`, `FirstOrderLag`, `PiecewiseCurve`, `BandTrip`, `HeartbeatCounter`,
+`HeartbeatWatchdog`, `StartStopSequencer`. A site names it among its programs; `plc-emu libraries
+control` prints it.
+
+## Personalities
+
+A personality is how a family of controllers behaves on the wire, whatever its program does. The
+built-in ones answer to their maker's name too (`schneider`, `rockwell`, `ge`, `siemens`,
+`beckhoff`); a site may name a file of its own, and `overrides` changes any key of one.
+
+| Personality | Words | Memory | Requests served | Connections |
+| --- | --- | --- | --- | --- |
+| `generic` | ABCD | what the map names, nothing else | at once | no limit |
+| `schneider-modicon` | CDAB | %MW, read alike by functions 3 and 4 | at the end of a MAST cycle, 8 a cycle | 32 |
+| `rockwell-logix` | CDAB | the arrays of the Modbus server instruction | when its task runs | 4 |
+| `ge-fanuc` | CDAB | %R (1024 by default), %AI, %Q, %I | in the communications window of the sweep | 16 |
+| `siemens-s7` | ABCD | the data block of MB_SERVER | when the program calls MB_SERVER | 1 an instance |
+| `beckhoff-twincat` | CDAB | %MW from register 12288 (0x3000) | at once, beside the runtime | 8 |
+| `codesys` | CDAB | inputs (%IW) and outputs (%QW) of the server device | at the end of the bus cycle | 8 |
+| `openplc` | ABCD | %QW from 0, %MW from 1024, %MD from 2048, %ML from 4096 | at once | no limit |
+
+**What is documented and what is assumed.** Each personality file lists in `references` the
+documents its values come from, and marks with `# assumed` the values no document gives:
+
+- Schneider Electric: requests served each MAST cycle (8 for a BMX P34 20, 32 for an M580
+  BMEP584040), from FAQ000271408 and the Modicon platform catalogue;
+- GE: the Modbus/TCP server of PACSystems (16 server connections, no inactivity timeout, the
+  functions, exception 2 past the configured memory) from GFK-2224, the communications window of
+  the sweep from GFK-2222;
+- Siemens: MB_SERVER called by the cyclic program, one instance a connection, from the Siemens
+  Industry Online Support entry 102020340;
+- Beckhoff: the memory areas of the TF6250 default configuration;
+- OpenPLC: its documented Modbus addressing.
+
+How long an answer takes, its jitter and how much longer a scan may run are not in any manual:
+they are assumptions until measured with `plc-emu probe`. `plc-emu personalities NAME` prints a
+personality with its references.
+
+## Timing and the probe
+
+A personality's `[timing]` says when and how fast a device answers:
+
+```toml
+[timing]
+delay = "2ms"            # every answer waits this long,
+jitter = "3ms"           # and up to this much more
+answer = "end-of-scan"   # or "immediate": requests wait for the running scan to end
+per_scan = 8             # with end-of-scan: requests served a scan, over all connections; 0: all
+scan_jitter = "2ms"      # a scan takes up to this much longer than its interval
+
+[clock]                  # the controller's own clock, which stamps what it measures
+offset = 0.0             # seconds ahead of the host's clock
+drift_ppm = 0.0          # how fast it runs away
+```
+
+What a manual does not say can be seen from outside. `plc-emu probe` asks a real controller with
+reads only, functions 1, 2, 3, 4, 17 and 43, and never a function that writes: what it answers,
+how much a request may ask, what is past its memory, how long an answer takes, whether answers
+wait for the end of the scan and how often a value changes. With `--draft` it writes a
+personality that behaves as it saw:
+
+```bash
+plc-emu probe 192.168.1.10 --unit 1 --register 100 --watch 200 --draft my-plc.toml
+```
+
+`--connections N` opens N connections at once to find the limit; on a controller in service that
+may lock another master out for a moment, so it is off unless asked.
+
+## Scenario tests
+
+A scenario starts its site on free ports and runs steps that write, wait and check through Modbus:
+
+```toml
+[scenario]
+name = "speed limit"
+site = "../site.toml"            # relative to this file
+device = "plc"                   # the device of the steps that do not name one
+
+[[step]]
+name = "a limit is taken and held"
+write = { speedLimit = 80.0 }    # through Modbus, encoded as the map says
+within = "10s"                   # the expectations may take this long to hold
+expect = ["speed <= 80 ± 1", "status == 3", "40120 > 0"]
+
+[[step]]
+name = "a limit out of range is refused"
+write = { speedLimit = -5.0 }
+refused = "illegal-value"        # the write must get this exception
+
+[[step]]
+world = { "Tank.inflow" = 12.5 } # a variable of the world's programs
+poke = { "Main.mode" = 2 }       # a variable of the device's programs
+set = { level = 10.0 }           # a value of the device, as its program would set it
+wait = "2s"
+expect = ["var:Main.state == 4", "world:Tank.inflow == 12.5"]
+```
+
+An expectation is `NAME OP VALUE`, `OP` one of `==`, `!=`, `<`, `<=`, `>`, `>=`, with `± TOLERANCE`
+(or `+- TOLERANCE`) after the value. `NAME` is a value of the device's maps, read through Modbus; a
+raw address such as `40120`, the register as it goes on the wire; `var:PATH`, a variable of the
+device's programs; or `world:PATH`, one of the world's. The values of a step's `write` go out in
+the order of their names.
+
+## REST API
+
+| Method and path | What it does |
+| --- | --- |
+| `GET /api/health` | The site's name, uptime and devices |
+| `GET /api/devices` | Every device: address, personality, scan, state, counters |
+| `GET /api/devices/{name}` | One device, with its programs and the notes on its maps |
+| `GET /api/devices/{name}/points` | The values of its maps, in engineering units |
+| `PUT /api/devices/{name}/points/{point}` | `{"value": 12.5}` sets a value as its program would; `{"force": 12.5}` forces it, `{"force": null}` releases it |
+| `GET /api/devices/{name}/variables?filter=x` | Its programs' variables |
+| `PUT /api/devices/{name}/variables` | `{"path": "Main.mode", "value": 2}` |
+| `POST /api/devices/{name}/comm` | `{"mode": "silent" \| "exception" \| "slow" \| "normal", "code": 6, "delay": 0.5, "seconds": 10}` |
+| `POST /api/devices/{name}/stop`, `/run`, `/reset`, `/reload` | Stop its programs, run them, run them from their initial values, read their files again |
+| `GET /api/world/variables?filter=x`, `PUT /api/world/variables` | The world's variables |
+| `GET /api/events?since=0&limit=100` | What happened: writes, faults, program logs, connections |
+
+## The example
+
+`examples/pumping` is a pump station that fills a water tank:
+
+| Device | Personality | Address | What it is |
+| --- | --- | --- | --- |
+| `station` | `schneider-modicon` | `127.0.0.1:5020`, unit 1 | The station controller, in Structured Text: start and stop, flow or level control, dry-run protection, emergency stop, a watchdog on the master's heartbeat, duty and standby of the pumps |
+| `flowmeter` | `generic`, strict unit id | `127.0.0.1:5021`, unit 1 | A flow meter, input registers only |
+| `pump-1`, `pump-2` | `generic` | `127.0.0.1:5022`, units 11 and 12 | The pumps' drives, one program for both, each with a strict interface of its own |
+| `vent` | `ge-fanuc` | `127.0.0.1:5023`, unit 1 | The pump house ventilation, in ladder logic (PLCopen XML) |
+
+The world (`world/process.st`) fills and drains the tank and warms the pump house. Its tests
+(`examples/pumping/tests`) show each part at work: `make scenarios` runs them.
+
+## Development
+
+```bash
+make help        # the targets
+make build       # every crate, with the tests
+make test        # unit tests, doc tests and the scenarios of the examples
+make clippy      # warnings are errors
+make fmt         # rustfmt.toml has options of nightly rustfmt only
+```
+
+The toolchain is pinned in `rust-toolchain.toml`; formatting needs a nightly rustfmt. Once per
+clone, `make pre-commit-install` installs the hooks of `.pre-commit-config.yaml`.
+
+| Crate | What it is |
+| --- | --- |
+| `plc-emu-core` | Memory, register maps, the codec, personalities, the device |
+| `plc-emu-st` | Structured Text: the parser and the interpreter |
+| `plc-emu-plcopen` | PLCopen XML (ladder, FBD, ST) to Structured Text |
+| `plc-emu-modbus` | The Modbus TCP server and the probe |
+| `plc-emu` | Sites, the runtime, scenario tests, the REST API and the command line |
+
+The dependencies: tokio, tokio-modbus, axum, clap, serde, serde_json, toml, thiserror, anyhow,
+tracing, tracing-subscriber and roxmltree.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to change it and [CHANGELOG.md](CHANGELOG.md) for
+what changed.
+
+## License
+
+[Apache-2.0](LICENSE).

@@ -1,0 +1,52 @@
+# GE Fanuc Series 90-30 and PACSystems RX3i / RX7i (GE Fanuc, then GE Intelligent Platforms, now
+# Emerson).
+#
+# Documented (see `references`): 16 server connections that nothing else shares, and no
+# inactivity timeout; functions 1 to 8, 15, 16 and 20 to 23; coils are %Q, discrete inputs %I,
+# input registers %AI, holding registers %R; with the default configuration %R is 1024 words
+# long; the Ethernet interface is served in the communications window of the sweep, which by
+# default runs until every pending request is done.
+# Assumed: delay, jitter, scan and scan_jitter. Not emulated: file records (functions 20, 21,
+# the %W memory). `plc-emu probe` times a real controller.
+
+name = "ge-fanuc"
+description = "GE Fanuc Series 90 and PACSystems style (now Emerson): %R as holding registers, %AI as input registers, %Q as coils, %I as discrete inputs, 32-bit values low word first, requests served in the communications window of each sweep. Programs write %R100 as %MW99, %AI as %IW, %Q as %QX and %I as %IX."
+references = [
+    "GFK-2224, PACSystems RX7i and RX3i TCP/IP Ethernet Communications User Manual: chapter Modbus/TCP Server",
+    "GFK-2222, PACSystems CPU Reference Manual: parts of the CPU sweep, communications windows",
+]
+byte_order = "CDAB"
+scan = "20ms"                # assumed
+functions = [1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 22, 23]
+
+[addressing]
+words = 1024                 # %R1 on, with the default configuration; up to 32640
+bits = 32768                 # %Q and %I
+unmapped_read = "illegal-address"
+unmapped_write = "illegal-address"
+read_only_write = "accept"
+range_write = "accept"       # memory knows no ranges: the program checks them
+
+[connections]
+max = 16
+idle_timeout = "0s"          # a connection stays until the client closes it
+
+[timing]
+delay = "1ms"                # assumed
+jitter = "2ms"               # assumed
+answer = "end-of-scan"       # the communications window of the sweep
+per_scan = 0                 # run to completion: every pending request
+scan_jitter = "2ms"          # assumed
+
+[iec."%MW"]
+area = "holding-register"
+[iec."%MD"]
+area = "holding-register"
+[iec."%MX"]
+area = "holding-register"
+[iec."%IW"]
+area = "input-register"
+[iec."%QX"]
+area = "coil"
+[iec."%IX"]
+area = "discrete-input"

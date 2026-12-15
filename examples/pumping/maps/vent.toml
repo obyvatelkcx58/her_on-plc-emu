@@ -1,0 +1,20 @@
+# The auxiliary controller of the example: the ventilation of the pump house, in ladder logic
+# (plcopen/ventilation.xml), on a controller of the GE kind (personality ge-fanuc). %R1 is
+# holding register 40001, %Q1 coil 1 and %I1 discrete input 10001; a REAL in %R takes two, low
+# word first.
+
+[map]
+name = "Example auxiliary controller"
+description = "Pump house ventilation"
+address_base = 1
+
+[points]
+roomTemp      = { address = 40001, type = "float32", unit = "°C", description = "%R1: pump house temperature" }
+fanOnTemp     = { address = 40003, type = "float32", unit = "°C", access = "read-write", min = 20, max = 50, description = "%R3: the fan starts above" }
+fanOffTemp    = { address = 40005, type = "float32", unit = "°C", access = "read-write", min = 15, max = 45, description = "%R5: the fan stops below" }
+fanStarts     = { address = 40007, type = "uint16", description = "%R7: how many times the fan started" }
+fanRun        = { address = 1, type = "bool", description = "%Q1: fan running" }
+fanManual     = { address = 2, type = "bool", access = "read-write", description = "%Q2: run the fan whatever the temperature" }
+alarmAck      = { address = 3, type = "bool", access = "read-write", description = "%Q3: acknowledge the over-temperature alarm; reads back 0" }
+overTempAlarm = { address = 4, type = "bool", alarm = true, description = "%Q4: the pump house went above 45 °C" }
+fanFault      = { address = 10001, type = "bool", description = "%I1: fan motor protection tripped" }

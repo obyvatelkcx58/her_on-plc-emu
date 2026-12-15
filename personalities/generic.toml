@@ -1,0 +1,80 @@
+# The generic personality: a strict Modbus TCP server. Every key a personality can set is here,
+# with the value it takes when a file leaves it out.
+
+name = "generic"
+description = "A strict Modbus TCP server: what the map does not name does not exist."
+references = []              # the documents the values come from; the rest is an assumption
+byte_order = "ABCD"          # of the values whose map does not say: ABCD, CDAB, BADC, DCBA
+scan = "100ms"               # the scan cycle, unless the site sets one
+functions = [1, 2, 3, 4, 5, 6, 15, 16, 17, 22, 23, 43]   # any other code: exception 01
+unit_id = "any"              # any: every unit id is answered; strict: the device's own only
+unknown_unit = "silent"      # silent, gateway-target-failed (0B), gateway-path-unavailable (0A)
+
+[limits]                     # over a limit: exception 03
+read_registers = 125
+write_registers = 123
+read_bits = 2000
+write_bits = 1968
+rw_read_registers = 125
+rw_write_registers = 121
+
+[addressing]
+words = 0                    # registers 0..words exist even where the map names nothing
+bits = 0                     # the same for coils and discrete inputs
+unmapped_read = "illegal-address"    # zero, illegal-address
+unmapped_write = "illegal-address"   # accept, ignore, illegal-address
+read_only_write = "illegal-address"  # accept, ignore, illegal-address
+range_write = "illegal-value"        # accept, clamp, illegal-value: outside a point's min and max
+partial_value = "allow"              # allow, illegal-address: half of a 32-bit value
+shared_registers = false     # true: functions 3 and 4 read the same words
+shared_bits = false          # true: functions 1 and 2 read the same bits
+
+[connections]
+max = 0                      # 0: no limit
+overflow = "refuse"          # refuse, drop-oldest
+idle_timeout = "0s"          # 0: never
+
+[timing]
+delay = "0s"                 # every answer waits this long
+jitter = "0s"                # and up to this much more
+answer = "immediate"         # immediate, or end-of-scan: requests wait for the running scan to end
+per_scan = 0                 # with end-of-scan: requests served a scan, over all connections; 0: all
+scan_jitter = "0s"           # a scan takes up to this much longer than `scan`
+
+[clock]                      # the controller's own clock, which stamps what it measures
+offset = 0.0                 # seconds ahead of the host's clock; negative is behind
+drift_ppm = 0.0              # how fast it runs away, in parts per million
+
+[identity]                   # function 43/14; with no vendor name it answers exception 01
+vendor_name = ""
+product_code = ""
+revision = ""
+vendor_url = ""
+product_name = ""
+model_name = ""
+application_name = ""
+server_id = 0                # function 17
+
+# Where a program's direct addresses live: register = base + index * step.
+[iec."%MW"]
+area = "holding-register"
+[iec."%MD"]
+area = "holding-register"
+step = 2                     # %MD1 is %MW2 and %MW3
+[iec."%ML"]
+area = "holding-register"
+step = 4
+[iec."%MX"]
+area = "holding-register"    # %MX7.3 is bit 3 of %MW7
+[iec."%M"]
+area = "coil"                # %M5 is coil 5
+[iec."%QW"]
+area = "holding-register"
+[iec."%QX"]
+area = "coil"
+bits_per_index = 8           # %QX2.3 is coil 19
+[iec."%IW"]
+area = "input-register"
+[iec."%IX"]
+area = "discrete-input"
+bits_per_index = 8

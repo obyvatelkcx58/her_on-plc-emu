@@ -1,0 +1,62 @@
+# The station from rest to a flow and back, read and written through Modbus as a master would.
+
+[scenario]
+name = "start, run at a flow, stop"
+site = "../site.toml"
+device = "station"
+
+[[step]]
+name = "at rest the station is off, its heartbeat counts and it shows the tank"
+wait = "1.5s"
+expect = ["state == 0", "running == FALSE", "flow == 0 ± 0.5", "heartbeat >= 1", "level == 50 ± 0.1", "alarms == 0", "pumpsRunning == 0", "leadPump == 1"]
+
+[[step]]
+name = "an order to run goes through starting"
+write = { runCmd = 1 }
+within = "1s"
+expect = ["state == 1"]
+
+[[step]]
+name = "and runs after the start time"
+within = "4s"
+expect = ["state == 2", "running == TRUE"]
+
+[[step]]
+name = "150 m3/h, as much as the town draws: the lead pump alone, at 75 %"
+world = { DEMAND = 150.0 }
+write = { flowSet = 150.0 }
+within = "8s"
+expect = ["flowCmd == 150 ± 0.1", "flow == 150 ± 1", "speedCmd == 75 ± 0.1", "pumpsRunning == 1", "level == 50 ± 3"]
+
+[[step]]
+name = "its drive runs at 75 % of its rated speed"
+device = "pump-1"
+expect = ["status == 2", "run == TRUE", "speedSet == 75 ± 0.1", "speed == 1110 ± 2", "current == 42.6 ± 0.5"]
+
+[[step]]
+name = "the other one stands"
+device = "pump-2"
+expect = ["status == 0", "run == FALSE", "speed == 0"]
+
+[[step]]
+name = "the flow meter shows it"
+device = "flowmeter"
+expect = ["flow == 150 ± 1", "velocity == 1.327 ± 0.01", "total > 0", "status == 0"]
+
+[[step]]
+name = "300 m3/h: both pumps, at 75 % each"
+world = { DEMAND = 300.0 }
+write = { flowSet = 300.0 }
+within = "8s"
+expect = ["flow == 300 ± 2", "pumpsRunning == 2", "speedCmd == 75 ± 0.1"]
+
+[[step]]
+name = "an order to stop ramps the flow down"
+write = { runCmd = 0 }
+within = "1s"
+expect = ["state == 3"]
+
+[[step]]
+name = "and ends off, the pumps stopped; the other pump leads next time"
+within = "10s"
+expect = ["state == 0", "flowCmd == 0", "pumpsRunning == 0", "stopForced == FALSE", "leadPump == 2"]

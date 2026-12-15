@@ -1,0 +1,35 @@
+# Level mode: the pumps start when the level falls to levelStart and stop when it reaches
+# levelStop; a high level raises an alarm.
+
+[scenario]
+name = "level control"
+site = "../site.toml"
+device = "station"
+
+[[step]]
+name = "running in level mode, the tank above levelStart: the pumps stand"
+write = { controlMode = 1, runCmd = 1 }
+within = "4s"
+expect = ["state == 2", "flowCmd == 0", "pumpsRunning == 0", "level == 50 ± 0.5"]
+
+[[step]]
+name = "the town draws the level down to levelStart: both pumps start"
+world = { DEMAND = 400.0, TANK_LEVEL = 41.0 }
+within = "8s"
+expect = ["flowCmd == 300 ± 0.1", "pumpsRunning == 2", "level < 40"]
+
+[[step]]
+name = "the town draws less than they give: at levelStop they stop, the station runs on"
+world = { DEMAND = 100.0, TANK_LEVEL = 79.0 }
+within = "12s"
+expect = ["flowCmd == 0", "pumpsRunning == 0", "state == 2", "level > 79"]
+
+[[step]]
+name = "after the stop the other pump leads"
+expect = ["leadPump == 2"]
+
+[[step]]
+name = "a high level raises its alarm, and only that"
+world = { DEMAND = 0.0, TANK_LEVEL = 96.0 }
+within = "1s"
+expect = ["levelHighAlarm == TRUE", "alarms == 2", "state == 2"]

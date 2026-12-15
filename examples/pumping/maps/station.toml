@@ -1,0 +1,46 @@
+# The station controller of the example: a controller of the Modicon kind (personality
+# schneider-modicon), whose %MW memory the map names. Its program is st/station.st.
+
+[map]
+name = "Example station controller"
+description = "Pump station"
+address_base = 1
+
+[points]
+# Status
+state            = { address = 40001, type = "uint16", description = "0 off, 1 starting, 2 running, 3 stopping, 4 tripped" }
+heartbeat        = { address = 40002, type = "uint16", description = "1 to 999, one up a second" }
+alarms           = { address = 40003, type = "uint16", alarm = true, description = "The alarm bits, below" }
+pumpsRunning     = { address = 40004, type = "uint16", description = "How many pumps run" }
+leadPump         = { address = 40005, type = "uint16", description = "The pump that starts first, 1 or 2: the other one after each stop" }
+# Measurements
+level            = { address = 40011, type = "float32", unit = "%", description = "Tank level" }
+flow             = { address = 40013, type = "float32", unit = "m3/h", description = "Flow into the tank, from the flow meter" }
+flowCmd          = { address = 40015, type = "float32", unit = "m3/h", description = "The flow asked of the pumps, ramped" }
+speedCmd         = { address = 40017, type = "float32", unit = "%", description = "The speed asked of each running pump" }
+# Controls
+runCmd           = { address = 40101, type = "uint16", access = "read-write", min = 0, max = 1, description = "1: run" }
+resetCmd         = { address = 40102, type = "uint16", access = "read-write", description = "Not 0: reset the alarms whose cause is gone; reads back 0" }
+flowSet          = { address = 40103, type = "float32", unit = "m3/h", access = "read-write", min = 0, max = 400, description = "The flow, in flow mode" }
+controlMode      = { address = 40105, type = "uint16", access = "read-write", min = 0, max = 1, description = "0: the flow of flowSet; 1: the level, between levelStart and levelStop" }
+heartbeatIn      = { address = 40106, type = "uint16", access = "read-write", description = "A counter the master writes: in flow mode the pumps stop when it stands still" }
+# Settings
+levelStart       = { address = 40121, type = "float32", unit = "%", access = "read-write", min = 0, max = 100, description = "Level mode: the pumps start at or below" }
+levelStop        = { address = 40123, type = "float32", unit = "%", access = "read-write", min = 0, max = 100, description = "Level mode: and stop at or above" }
+levelLowLow      = { address = 40125, type = "float32", unit = "%", access = "read-write", min = 0, max = 100, description = "Below it with a pump running: dry run" }
+levelHigh        = { address = 40127, type = "float32", unit = "%", access = "read-write", min = 0, max = 100, description = "At or above it: an alarm" }
+rampRate         = { address = 40129, type = "float32", unit = "m3/h/s", access = "read-write", min = 0, max = 1000, description = "How fast the flow asked changes; 0: at once" }
+watchdogTime     = { address = 40131, type = "uint16", unit = "s", access = "read-write", min = 0, max = 600, description = "0: no watchdog" }
+# Bits
+running          = { address = 1, type = "bool", description = "%M1: the station runs" }
+tripped          = { address = 2, type = "bool", description = "%M2: the station has tripped" }
+emergencyStop    = { address = 10, type = "bool", access = "read-write", description = "%M10: emergency stop, latched until a reset" }
+
+[bits]
+dryRun           = { source = "alarms", bits = 0, alarm = true, description = "The level stayed below levelLowLow with a pump running" }
+levelHighAlarm   = { source = "alarms", bits = 1, alarm = true }
+emergency        = { source = "alarms", bits = 2, alarm = true }
+watchdogExpired  = { source = "alarms", bits = 3, alarm = true }
+setpointRejected = { source = "alarms", bits = 4, alarm = true, description = "A value out of its range was written; it reads back the last valid one" }
+pumpFault        = { source = "alarms", bits = 5, alarm = true }
+stopForced       = { source = "alarms", bits = 6, description = "The last stop did not see the pumps stop in time" }

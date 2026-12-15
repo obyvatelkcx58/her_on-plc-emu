@@ -1,0 +1,52 @@
+# The watchdog on a master's heartbeat: while the counter it writes moves the pumps run; once it
+# stands still for watchdogTime they stop, in flow mode, and they come back with the counter.
+
+[scenario]
+name = "watchdog"
+site = "../site.toml"
+device = "station"
+
+[[step]]
+name = "running at 150 m3/h"
+world = { DEMAND = 150.0 }
+write = { flowSet = 150.0, runCmd = 1 }
+within = "10s"
+expect = ["state == 2", "flow == 150 ± 2"]
+
+[[step]]
+name = "a watchdog of 3 s"
+write = { heartbeatIn = 1, watchdogTime = 3 }
+wait = "2s"
+expect = ["watchdogExpired == FALSE"]
+
+[[step]]
+write = { heartbeatIn = 2 }
+wait = "2s"
+expect = ["watchdogExpired == FALSE"]
+
+[[step]]
+name = "the counter moves: the pumps run on"
+write = { heartbeatIn = 3 }
+wait = "2s"
+expect = ["watchdogExpired == FALSE", "flow == 150 ± 2"]
+
+[[step]]
+name = "the counter stands still: the pumps stop, the station still runs"
+within = "8s"
+expect = ["watchdogExpired == TRUE", "flowCmd == 0", "pumpsRunning == 0", "state == 2"]
+
+[[step]]
+name = "and they come back with it: the counter moves every 2 s again"
+write = { heartbeatIn = 4 }
+wait = "2s"
+expect = ["watchdogExpired == FALSE"]
+
+[[step]]
+write = { heartbeatIn = 5 }
+wait = "2s"
+expect = ["watchdogExpired == FALSE"]
+
+[[step]]
+write = { heartbeatIn = 6 }
+within = "2s"
+expect = ["watchdogExpired == FALSE", "flow == 150 ± 2"]

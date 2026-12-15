@@ -1,0 +1,13 @@
+# The flow meter of the example: an instrument with input registers only, which answers its own
+# unit id and no other (personality generic, unit_id strict).
+
+[map]
+name = "Example flow meter"
+description = "Flow meter on the pumps' outlet"
+address_base = 1
+
+[points]
+flow     = { address = 30001, type = "float32", unit = "m3/h", description = "Flow" }
+velocity = { address = 30003, type = "float32", unit = "m/s", description = "Flow velocity in the pipe" }
+total    = { address = 30005, type = "float64", unit = "m3", description = "Totalizer" }
+status   = { address = 30009, type = "uint16", description = "0 flowing, 1 no flow" }

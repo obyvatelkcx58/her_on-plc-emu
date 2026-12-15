@@ -1,0 +1,228 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A pump station, drawn in ladder and function block diagram: the fixture of the converter's tests. -->
+<project xmlns="http://www.plcopen.org/xml/tc6_0201" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <fileHeader companyName="" productName="plc-emu" productVersion="1" creationDateTime="2026-01-01T00:00:00"/>
+  <contentHeader name="Pumps">
+    <coordinateInfo>
+      <fbd><scaling x="1" y="1"/></fbd>
+      <ld><scaling x="1" y="1"/></ld>
+      <sfc><scaling x="1" y="1"/></sfc>
+    </coordinateInfo>
+  </contentHeader>
+  <types>
+    <dataTypes>
+      <dataType name="Mode">
+        <baseType>
+          <enum><values><value name="Off"/><value name="Hand"/><value name="Auto"/></values></enum>
+        </baseType>
+        <initialValue><simpleValue value="Off"/></initialValue>
+      </dataType>
+      <dataType name="Levels">
+        <baseType>
+          <array>
+            <dimension lower="1" upper="3"/>
+            <baseType><REAL/></baseType>
+          </array>
+        </baseType>
+      </dataType>
+    </dataTypes>
+    <pous>
+      <pou name="Scale" pouType="function">
+        <interface>
+          <returnType><REAL/></returnType>
+          <inputVars>
+            <variable name="raw"><type><INT/></type></variable>
+          </inputVars>
+        </interface>
+        <body>
+          <ST><xhtml:p><![CDATA[Scale := INT_TO_REAL(raw) * 0.1;]]></xhtml:p></ST>
+        </body>
+      </pou>
+      <pou name="Motor" pouType="program">
+        <interface>
+          <localVars>
+            <variable name="Start"><type><BOOL/></type></variable>
+            <variable name="Stop"><type><BOOL/></type></variable>
+            <variable name="Running"><type><BOOL/></type></variable>
+            <variable name="Button"><type><BOOL/></type></variable>
+            <variable name="Presses"><type><INT/></type></variable>
+            <variable name="Alarm"><type><BOOL/></type></variable>
+            <variable name="Fault"><type><BOOL/></type></variable>
+            <variable name="Ack"><type><BOOL/></type></variable>
+            <variable name="Delay"><type><derived name="TON"/></type></variable>
+            <variable name="Ready"><type><BOOL/></type></variable>
+            <variable name="Selected">
+              <type><derived name="Mode"/></type>
+              <initialValue><simpleValue value="Auto"/></initialValue>
+            </variable>
+          </localVars>
+        </interface>
+        <body>
+          <LD>
+            <leftPowerRail localId="1"><position x="10" y="10"/><connectionPointOut formalParameter=""/></leftPowerRail>
+            <!-- Rung 1: (Start OR Running) AND NOT Stop drives Running. -->
+            <contact localId="2" negated="false">
+              <position x="50" y="20"/>
+              <connectionPointIn><connection refLocalId="1"/></connectionPointIn>
+              <connectionPointOut/>
+              <variable>Start</variable>
+            </contact>
+            <contact localId="3" negated="false">
+              <position x="50" y="60"/>
+              <connectionPointIn><connection refLocalId="1"/></connectionPointIn>
+              <connectionPointOut/>
+              <variable>Running</variable>
+            </contact>
+            <contact localId="4" negated="true">
+              <position x="120" y="20"/>
+              <connectionPointIn><connection refLocalId="2"/><connection refLocalId="3"/></connectionPointIn>
+              <connectionPointOut/>
+              <variable>Stop</variable>
+            </contact>
+            <coil localId="5" negated="false">
+              <position x="200" y="20"/>
+              <connectionPointIn><connection refLocalId="4"/></connectionPointIn>
+              <connectionPointOut/>
+              <variable>Running</variable>
+            </coil>
+            <rightPowerRail localId="6"><position x="300" y="10"/><connectionPointIn><connection refLocalId="5"/></connectionPointIn></rightPowerRail>
+            <!-- Rung 2: each press of Button counts once, through a rising edge and an ADD with EN. -->
+            <contact localId="10" negated="false" edge="rising">
+              <position x="50" y="120"/>
+              <connectionPointIn><connection refLocalId="1"/></connectionPointIn>
+              <connectionPointOut/>
+              <variable>Button</variable>
+            </contact>
+            <inVariable localId="11"><position x="50" y="150"/><connectionPointOut/><expression>Presses</expression></inVariable>
+            <inVariable localId="12"><position x="50" y="170"/><connectionPointOut/><expression>1</expression></inVariable>
+            <block localId="13" typeName="ADD">
+              <position x="120" y="120"/>
+              <inputVariables>
+                <variable formalParameter="EN"><connectionPointIn><connection refLocalId="10"/></connectionPointIn></variable>
+                <variable formalParameter="IN1"><connectionPointIn><connection refLocalId="11"/></connectionPointIn></variable>
+                <variable formalParameter="IN2"><connectionPointIn><connection refLocalId="12"/></connectionPointIn></variable>
+              </inputVariables>
+              <inOutVariables/>
+              <outputVariables>
+                <variable formalParameter="ENO"><connectionPointOut/></variable>
+                <variable formalParameter="OUT"><connectionPointOut/></variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="14">
+              <position x="220" y="140"/>
+              <connectionPointIn><connection refLocalId="13" formalParameter="OUT"/></connectionPointIn>
+              <expression>Presses</expression>
+            </outVariable>
+            <!-- Rung 3: a fault sets the alarm, Ack resets it. -->
+            <contact localId="20"><position x="50" y="220"/><connectionPointIn><connection refLocalId="1"/></connectionPointIn><connectionPointOut/><variable>Fault</variable></contact>
+            <coil localId="21" storage="set"><position x="200" y="220"/><connectionPointIn><connection refLocalId="20"/></connectionPointIn><connectionPointOut/><variable>Alarm</variable></coil>
+            <contact localId="22"><position x="50" y="250"/><connectionPointIn><connection refLocalId="1"/></connectionPointIn><connectionPointOut/><variable>Ack</variable></contact>
+            <coil localId="23" storage="reset"><position x="200" y="250"/><connectionPointIn><connection refLocalId="22"/></connectionPointIn><connectionPointOut/><variable>Alarm</variable></coil>
+            <!-- Rung 4: Ready two seconds after the motor runs. -->
+            <contact localId="30"><position x="50" y="300"/><connectionPointIn><connection refLocalId="1"/></connectionPointIn><connectionPointOut/><variable>Running</variable></contact>
+            <inVariable localId="31"><position x="50" y="330"/><connectionPointOut/><expression>T#2s</expression></inVariable>
+            <block localId="32" typeName="TON" instanceName="Delay">
+              <position x="120" y="300"/>
+              <inputVariables>
+                <variable formalParameter="IN"><connectionPointIn><connection refLocalId="30"/></connectionPointIn></variable>
+                <variable formalParameter="PT"><connectionPointIn><connection refLocalId="31"/></connectionPointIn></variable>
+              </inputVariables>
+              <inOutVariables/>
+              <outputVariables>
+                <variable formalParameter="Q"><connectionPointOut/></variable>
+                <variable formalParameter="ET"><connectionPointOut/></variable>
+              </outputVariables>
+            </block>
+            <coil localId="33"><position x="200" y="300"/><connectionPointIn><connection refLocalId="32" formalParameter="Q"/></connectionPointIn><connectionPointOut/><variable>Ready</variable></coil>
+          </LD>
+        </body>
+      </pou>
+      <pou name="Tank" pouType="program">
+        <interface>
+          <localVars>
+            <variable name="Fill"><type><BOOL/></type></variable>
+            <variable name="Counter"><type><derived name="CTU"/></type></variable>
+            <variable name="Batches"><type><INT/></type></variable>
+            <variable name="Level"><type><derived name="Levels"/></type></variable>
+            <variable name="Raw"><type><INT/></type><initialValue><simpleValue value="123"/></initialValue></variable>
+            <variable name="Total"><type><INT/></type></variable>
+          </localVars>
+        </interface>
+        <body>
+          <FBD>
+            <!-- Batches counted by a CTU whose reset is its own Q: a loop, read from the scan before. -->
+            <inVariable localId="1"><position x="10" y="10"/><connectionPointOut/><expression>Fill</expression></inVariable>
+            <inVariable localId="2"><position x="10" y="40"/><connectionPointOut/><expression>3</expression></inVariable>
+            <block localId="3" typeName="CTU" instanceName="Counter">
+              <position x="100" y="10"/>
+              <inputVariables>
+                <variable formalParameter="CU" edge="none"><connectionPointIn><connection refLocalId="1"/></connectionPointIn></variable>
+                <variable formalParameter="R"><connectionPointIn><connection refLocalId="3" formalParameter="Q"/></connectionPointIn></variable>
+                <variable formalParameter="PV"><connectionPointIn><connection refLocalId="2"/></connectionPointIn></variable>
+              </inputVariables>
+              <inOutVariables/>
+              <outputVariables>
+                <variable formalParameter="Q"><connectionPointOut/></variable>
+                <variable formalParameter="CV"><connectionPointOut/></variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="4"><position x="200" y="30"/><connectionPointIn><connection refLocalId="3" formalParameter="CV"/></connectionPointIn><expression>Batches</expression></outVariable>
+            <!-- Level[2] := Scale(Raw), through a connector and its continuation. -->
+            <inVariable localId="10"><position x="10" y="100"/><connectionPointOut/><expression>Raw</expression></inVariable>
+            <block localId="11" typeName="Scale">
+              <position x="100" y="100"/>
+              <inputVariables><variable formalParameter="raw"><connectionPointIn><connection refLocalId="10"/></connectionPointIn></variable></inputVariables>
+              <inOutVariables/>
+              <outputVariables><variable formalParameter="OUT"><connectionPointOut/></variable></outputVariables>
+            </block>
+            <connector name="scaled" localId="12"><position x="180" y="100"/><connectionPointIn><connection refLocalId="11" formalParameter="OUT"/></connectionPointIn></connector>
+            <continuation name="scaled" localId="13"><position x="10" y="160"/><connectionPointOut/></continuation>
+            <outVariable localId="14"><position x="200" y="160"/><connectionPointIn><connection refLocalId="13"/></connectionPointIn><expression>Level[2]</expression></outVariable>
+            <!-- A function whose result nobody reads. -->
+            <block localId="20" typeName="ABS">
+              <position x="100" y="250"/>
+              <inputVariables><variable formalParameter="IN"><connectionPointIn><connection refLocalId="10"/></connectionPointIn></variable></inputVariables>
+              <inOutVariables/>
+              <outputVariables><variable formalParameter="OUT"><connectionPointOut/></variable></outputVariables>
+            </block>
+            <!-- Total := Total + 1 every scan: an in-out variable in a loop. -->
+            <inVariable localId="30"><position x="10" y="300"/><connectionPointOut/><expression>1</expression></inVariable>
+            <block localId="31" typeName="ADD">
+              <position x="100" y="300"/>
+              <inputVariables>
+                <variable formalParameter="IN1"><connectionPointIn><connection refLocalId="32"/></connectionPointIn></variable>
+                <variable formalParameter="IN2"><connectionPointIn><connection refLocalId="30"/></connectionPointIn></variable>
+              </inputVariables>
+              <inOutVariables/>
+              <outputVariables><variable formalParameter="OUT"><connectionPointOut/></variable></outputVariables>
+            </block>
+            <inOutVariable localId="32"><position x="200" y="300"/><connectionPointIn><connection refLocalId="31" formalParameter="OUT"/></connectionPointIn><connectionPointOut/><expression>Total</expression></inOutVariable>
+          </FBD>
+        </body>
+      </pou>
+      <pou name="Unused" pouType="functionBlock">
+        <interface><localVars><variable name="x"><type><INT/></type></variable></localVars></interface>
+        <body><IL><xhtml:p><![CDATA[LD x
+ADD 1
+ST x]]></xhtml:p></IL></body>
+      </pou>
+    </pous>
+  </types>
+  <instances>
+    <configurations>
+      <configuration name="Station">
+        <globalVars constant="true">
+          <variable name="Pumps"><type><INT/></type><initialValue><simpleValue value="2"/></initialValue></variable>
+        </globalVars>
+        <resource name="Cpu">
+          <task name="Fast" interval="PT0.05S" priority="0">
+            <pouInstance name="Motor1" typeName="Motor"/>
+          </task>
+          <task name="Slow" interval="T#200ms" priority="1">
+            <pouInstance name="Tank1" typeName="Tank"/>
+          </task>
+        </resource>
+      </configuration>
+    </configurations>
+  </instances>
+</project>

@@ -1,0 +1,605 @@
+//! Structured Text source to tokens.
+
+use crate::{Direct, Error, Pos};
+
+/// A token.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tok {
+    /// An identifier or a keyword, in upper case: the language does not tell `Run` from `RUN`.
+    Word(String),
+    /// An integer literal: `42`, `16#FF`, `2#1010`, `1_000`.
+    Int(i64),
+    /// A real literal: `1.5`, `2.0E-3`.
+    Real(f64),
+    /// A string literal: `'text'`.
+    Str(String),
+    /// A duration literal, in milliseconds: `T#1h2m3s4ms`, `TIME#500ms`.
+    Time(i64),
+    /// The type of a typed literal, such as `INT#`: the literal follows.
+    Typed(String),
+    /// A direct address: `%MW100`, `%QX0.3`.
+    Direct(Direct),
+    /// `:=`
+    Assign,
+    /// `=>`
+    Arrow,
+    /// `;`
+    Semi,
+    /// `:`
+    Colon,
+    /// `,`
+    Comma,
+    /// `.`
+    Dot,
+    /// `..`
+    DotDot,
+    /// `(`
+    LParen,
+    /// `)`
+    RParen,
+    /// `[`
+    LBracket,
+    /// `]`
+    RBracket,
+    /// `+`
+    Plus,
+    /// `-`
+    Minus,
+    /// `*`
+    Star,
+    /// `/`
+    Slash,
+    /// `**`
+    Power,
+    /// `=`
+    Eq,
+    /// `<>`
+    Ne,
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+    /// `&`
+    Amp,
+    /// The end of the source.
+    Eof,
+}
+
+impl Tok {
+    /// How a message names the token.
+    pub fn describe(&self) -> String {
+        match self {
+            Tok::Word(word) => word.clone(),
+            Tok::Int(n) => n.to_string(),
+            Tok::Real(x) => x.to_string(),
+            Tok::Str(s) => format!("'{s}'"),
+            Tok::Time(ms) => format!("T#{ms}ms"),
+            Tok::Typed(name) => format!("{name}#"),
+            Tok::Direct(direct) => direct.to_string(),
+            Tok::Assign => ":=".into(),
+            Tok::Arrow => "=>".into(),
+            Tok::Semi => ";".into(),
+            Tok::Colon => ":".into(),
+            Tok::Comma => ",".into(),
+            Tok::Dot => ".".into(),
+            Tok::DotDot => "..".into(),
+            Tok::LParen => "(".into(),
+            Tok::RParen => ")".into(),
+            Tok::LBracket => "[".into(),
+            Tok::RBracket => "]".into(),
+            Tok::Plus => "+".into(),
+            Tok::Minus => "-".into(),
+            Tok::Star => "*".into(),
+            Tok::Slash => "/".into(),
+            Tok::Power => "**".into(),
+            Tok::Eq => "=".into(),
+            Tok::Ne => "<>".into(),
+            Tok::Lt => "<".into(),
+            Tok::Le => "<=".into(),
+            Tok::Gt => ">".into(),
+            Tok::Ge => ">=".into(),
+            Tok::Amp => "&".into(),
+            Tok::Eof => "the end of the file".into(),
+        }
+    }
+}
+
+/// The elementary types a typed literal may name.
+const LITERAL_TYPES: [&str; 17] = [
+    "BOOL", "SINT", "INT", "DINT", "LINT", "USINT", "UINT", "UDINT", "ULINT", "BYTE", "WORD",
+    "DWORD", "LWORD", "REAL", "LREAL", "STRING", "WSTRING",
+];
+
+struct Lexer<'a> {
+    chars: Vec<char>,
+    at: usize,
+    line: u32,
+    col: u32,
+    file: &'a str,
+}
+
+impl Lexer<'_> {
+    fn peek(&self, ahead: usize) -> Option<char> {
+        self.chars.get(self.at + ahead).copied()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek(0)?;
+        self.at += 1;
+        if c == '\n' {
+            self.line += 1;
+            self.col = 1;
+        } else {
+            self.col += 1;
+        }
+        Some(c)
+    }
+
+    fn pos(&self) -> Pos {
+        Pos {
+            line: self.line,
+            col: self.col,
+        }
+    }
+
+    fn error(&self, pos: Pos, message: impl Into<String>) -> Error {
+        Error::new(self.file, pos, message)
+    }
+
+    /// Skips spaces and comments: `(* *)` (which nest), `/* */`, `//`, and `{ }` pragmas.
+    fn skip(&mut self) -> Result<(), Error> {
+        loop {
+            match (self.peek(0), self.peek(1)) {
+                (Some(c), _) if c.is_whitespace() => {
+                    self.bump();
+                }
+                (Some('/'), Some('/')) => {
+                    while self.peek(0).is_some_and(|c| c != '\n') {
+                        self.bump();
+                    }
+                }
+                (Some('('), Some('*')) => {
+                    let start = self.pos();
+                    let mut depth = 0;
+                    loop {
+                        match (self.peek(0), self.peek(1)) {
+                            (Some('('), Some('*')) => {
+                                depth += 1;
+                                self.bump();
+                                self.bump();
+                            }
+                            (Some('*'), Some(')')) => {
+                                depth -= 1;
+                                self.bump();
+                                self.bump();
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            (Some(_), _) => {
+                                self.bump();
+                            }
+                            (None, _) => return Err(self.error(start, "this comment never ends")),
+                        }
+                    }
+                }
+                (Some('/'), Some('*')) => {
+                    let start = self.pos();
+                    self.bump();
+                    self.bump();
+                    loop {
+                        match (self.peek(0), self.peek(1)) {
+                            (Some('*'), Some('/')) => {
+                                self.bump();
+                                self.bump();
+                                break;
+                            }
+                            (Some(_), _) => {
+                                self.bump();
+                            }
+                            (None, _) => return Err(self.error(start, "this comment never ends")),
+                        }
+                    }
+                }
+                (Some('{'), _) => {
+                    let start = self.pos();
+                    while self.peek(0).is_some_and(|c| c != '}') {
+                        self.bump();
+                    }
+                    if self.bump().is_none() {
+                        return Err(self.error(start, "this pragma never ends"));
+                    }
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn take_while(&mut self, keep: impl Fn(char) -> bool) -> String {
+        let mut text = String::new();
+        while let Some(c) = self.peek(0).filter(|c| keep(*c)) {
+            text.push(c);
+            self.bump();
+        }
+        text
+    }
+
+    fn number(&mut self, pos: Pos) -> Result<Tok, Error> {
+        let digits = self
+            .take_while(|c| c.is_ascii_digit() || c == '_')
+            .replace('_', "");
+        // 16#FF: the number was the base.
+        if self.peek(0) == Some('#') {
+            self.bump();
+            let base: u32 = digits
+                .parse()
+                .ok()
+                .filter(|b| [2, 8, 10, 16].contains(b))
+                .ok_or_else(|| {
+                    self.error(pos, format!("{digits}# is not a base: 2#, 8#, 10# or 16#"))
+                })?;
+            let text = self
+                .take_while(|c| c.is_ascii_alphanumeric() || c == '_')
+                .replace('_', "");
+            // A word of 64 bits is all its bits, sign or no sign.
+            return u64::from_str_radix(&text, base)
+                .map(|n| Tok::Int(n as i64))
+                .map_err(|_| self.error(pos, format!("{text:?} is not a number in base {base}")));
+        }
+        let mut text = digits;
+        let mut real = false;
+        if self.peek(0) == Some('.') && self.peek(1).is_some_and(|c| c.is_ascii_digit()) {
+            real = true;
+            self.bump();
+            text.push('.');
+            text += &self
+                .take_while(|c| c.is_ascii_digit() || c == '_')
+                .replace('_', "");
+        }
+        if matches!(self.peek(0), Some('e' | 'E'))
+            && (self.peek(1).is_some_and(|c| c.is_ascii_digit())
+                || (matches!(self.peek(1), Some('+' | '-'))
+                    && self.peek(2).is_some_and(|c| c.is_ascii_digit())))
+        {
+            real = true;
+            self.bump();
+            text.push('e');
+            if let Some(sign) = self.peek(0).filter(|c| matches!(c, '+' | '-')) {
+                text.push(sign);
+                self.bump();
+            }
+            text += &self.take_while(|c| c.is_ascii_digit());
+        }
+        if real {
+            text.parse()
+                .map(Tok::Real)
+                .map_err(|_| self.error(pos, format!("{text} is not a number")))
+        } else {
+            text.parse()
+                .map(Tok::Int)
+                .map_err(|_| self.error(pos, format!("{text} is too large")))
+        }
+    }
+
+    /// A duration after `T#`: `1h2m3s4ms`, `1.5s`, `-250ms`, with `_` between the parts.
+    fn duration(&mut self, pos: Pos) -> Result<Tok, Error> {
+        let text = self
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+            .replace('_', "")
+            .to_lowercase();
+        let bad = || {
+            self.error(
+                pos,
+                format!("T#{text} is not a duration such as T#1h2m3s4ms"),
+            )
+        };
+        let (negative, mut rest) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text.as_str()),
+        };
+        if rest.is_empty() {
+            return Err(bad());
+        }
+        let mut total = 0.0;
+        while !rest.is_empty() {
+            let digits = rest
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .ok_or_else(bad)?;
+            let number: f64 = rest[..digits].parse().map_err(|_| bad())?;
+            rest = &rest[digits..];
+            let letters = rest
+                .find(|c: char| c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            let factor = match &rest[..letters] {
+                "d" => 86_400_000.0,
+                "h" => 3_600_000.0,
+                "m" => 60_000.0,
+                "s" => 1000.0,
+                "ms" => 1.0,
+                "us" => 0.001,
+                _ => return Err(bad()),
+            };
+            total += number * factor;
+            rest = &rest[letters..];
+        }
+        let ms = total.round() as i64;
+        Ok(Tok::Time(if negative { -ms } else { ms }))
+    }
+
+    fn string(&mut self, pos: Pos, quote: char) -> Result<Tok, Error> {
+        let mut text = String::new();
+        loop {
+            match self.bump() {
+                None | Some('\n') => return Err(self.error(pos, "this string never ends")),
+                Some(c) if c == quote => return Ok(Tok::Str(text)),
+                Some('$') => match self.bump() {
+                    Some('N' | 'n' | 'L' | 'l') => text.push('\n'),
+                    Some('R' | 'r') => text.push('\r'),
+                    Some('T' | 't') => text.push('\t'),
+                    Some(c @ ('$' | '\'' | '"')) => text.push(c),
+                    Some(high) if high.is_ascii_hexdigit() => {
+                        let low = self.bump().filter(char::is_ascii_hexdigit);
+                        let code = low
+                            .and_then(|low| u8::from_str_radix(&format!("{high}{low}"), 16).ok());
+                        text.push(char::from(
+                            code.ok_or_else(|| self.error(pos, "$ takes two hex digits"))?,
+                        ));
+                    }
+                    _ => return Err(self.error(pos, "unknown $ escape in a string")),
+                },
+                Some(c) => text.push(c),
+            }
+        }
+    }
+
+    /// A direct address after `%`: `MW100`, `QX0.3`, `M5`.
+    fn direct(&mut self, pos: Pos) -> Result<Tok, Error> {
+        let bad = |lexer: &Lexer| {
+            lexer.error(
+                pos,
+                "a direct address is % then I, Q or M, a size (X, B, W, D, L) and a number: %MW100",
+            )
+        };
+        let location = self
+            .bump()
+            .map(|c| c.to_ascii_uppercase())
+            .filter(|c| matches!(c, 'I' | 'Q' | 'M'));
+        let location = location.ok_or_else(|| bad(self))?;
+        let size = self
+            .peek(0)
+            .map(|c| c.to_ascii_uppercase())
+            .filter(|c| matches!(c, 'X' | 'B' | 'W' | 'D' | 'L'));
+        if size.is_some() {
+            self.bump();
+        }
+        let index = self.take_while(|c| c.is_ascii_digit());
+        let index = index.parse().map_err(|_| bad(self))?;
+        let mut bit = None;
+        if self.peek(0) == Some('.') && self.peek(1).is_some_and(|c| c.is_ascii_digit()) {
+            self.bump();
+            let digits = self.take_while(|c| c.is_ascii_digit());
+            bit = Some(digits.parse().map_err(|_| bad(self))?);
+        }
+        Ok(Tok::Direct(Direct {
+            location,
+            size,
+            index,
+            bit,
+        }))
+    }
+
+    fn next(&mut self) -> Result<(Tok, Pos), Error> {
+        self.skip()?;
+        let pos = self.pos();
+        let Some(c) = self.peek(0) else {
+            return Ok((Tok::Eof, pos));
+        };
+        if c.is_ascii_digit() {
+            return Ok((self.number(pos)?, pos));
+        }
+        if c.is_alphabetic() || c == '_' {
+            let word = self
+                .take_while(|c| c.is_alphanumeric() || c == '_')
+                .to_uppercase();
+            if self.peek(0) == Some('#') {
+                self.bump();
+                return match word.as_str() {
+                    "T" | "TIME" | "LT" | "LTIME" => Ok((self.duration(pos)?, pos)),
+                    name if LITERAL_TYPES.contains(&name) => Ok((Tok::Typed(word), pos)),
+                    _ => Err(self.error(pos, format!("{word}# literals are not supported"))),
+                };
+            }
+            return Ok((Tok::Word(word), pos));
+        }
+        self.bump();
+        let two = |lexer: &mut Lexer, next: char, yes: Tok, no: Tok| {
+            if lexer.peek(0) == Some(next) {
+                lexer.bump();
+                yes
+            } else {
+                no
+            }
+        };
+        let tok = match c {
+            '\'' | '"' => self.string(pos, c)?,
+            '%' => self.direct(pos)?,
+            ':' => two(self, '=', Tok::Assign, Tok::Colon),
+            '=' => two(self, '>', Tok::Arrow, Tok::Eq),
+            '*' => two(self, '*', Tok::Power, Tok::Star),
+            '.' => two(self, '.', Tok::DotDot, Tok::Dot),
+            '<' => match self.peek(0) {
+                Some('>') => {
+                    self.bump();
+                    Tok::Ne
+                }
+                Some('=') => {
+                    self.bump();
+                    Tok::Le
+                }
+                _ => Tok::Lt,
+            },
+            '>' => two(self, '=', Tok::Ge, Tok::Gt),
+            ';' => Tok::Semi,
+            ',' => Tok::Comma,
+            '(' => Tok::LParen,
+            ')' => Tok::RParen,
+            '[' => Tok::LBracket,
+            ']' => Tok::RBracket,
+            '+' => Tok::Plus,
+            '-' => Tok::Minus,
+            '/' => Tok::Slash,
+            '&' => Tok::Amp,
+            other => return Err(self.error(pos, format!("unexpected character {other:?}"))),
+        };
+        Ok((tok, pos))
+    }
+}
+
+/// The tokens of `source`, the last being [`Tok::Eof`]; `file` names it in errors.
+pub fn tokens(source: &str, file: &str) -> Result<Vec<(Tok, Pos)>, Error> {
+    let mut lexer = Lexer {
+        chars: source.chars().collect(),
+        at: 0,
+        line: 1,
+        col: 1,
+        file,
+    };
+    let mut out = Vec::new();
+    loop {
+        let (tok, pos) = lexer.next()?;
+        let end = tok == Tok::Eof;
+        out.push((tok, pos));
+        if end {
+            return Ok(out);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lex(source: &str) -> Vec<Tok> {
+        let mut toks: Vec<Tok> = tokens(source, "t")
+            .unwrap()
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(toks.pop(), Some(Tok::Eof));
+        toks
+    }
+
+    #[test]
+    fn numbers() {
+        assert_eq!(
+            lex("42 1_000 16#FF 2#1010_1010 8#17"),
+            [
+                Tok::Int(42),
+                Tok::Int(1000),
+                Tok::Int(255),
+                Tok::Int(170),
+                Tok::Int(15)
+            ]
+        );
+        assert_eq!(
+            lex("1.5 2.0E-3 1e3 0.5"),
+            [
+                Tok::Real(1.5),
+                Tok::Real(0.002),
+                Tok::Real(1000.0),
+                Tok::Real(0.5)
+            ]
+        );
+        // A range is not a real number.
+        assert_eq!(lex("1..5"), [Tok::Int(1), Tok::DotDot, Tok::Int(5)]);
+        assert_eq!(lex("16#FFFF_FFFF_FFFF_FFFF"), [Tok::Int(-1)]);
+        assert!(tokens("7#12", "t").is_err());
+    }
+
+    #[test]
+    fn durations_strings_and_typed_literals() {
+        assert_eq!(
+            lex("T#1h2m3s4ms TIME#500ms t#1.5s T#-250ms T#1d"),
+            [
+                Tok::Time(3_723_004),
+                Tok::Time(500),
+                Tok::Time(1500),
+                Tok::Time(-250),
+                Tok::Time(86_400_000)
+            ]
+        );
+        assert_eq!(
+            lex("'it$'s' 'a$Nb'"),
+            [Tok::Str("it's".into()), Tok::Str("a\nb".into())]
+        );
+        assert_eq!(
+            lex("INT#5 real#1.5 BOOL#TRUE"),
+            [
+                Tok::Typed("INT".into()),
+                Tok::Int(5),
+                Tok::Typed("REAL".into()),
+                Tok::Real(1.5),
+                Tok::Typed("BOOL".into()),
+                Tok::Word("TRUE".into())
+            ]
+        );
+        assert!(tokens("T#5parsecs", "t").is_err());
+        assert!(tokens("DT#2024-01-01", "t").is_err());
+    }
+
+    #[test]
+    fn words_operators_and_comments() {
+        assert_eq!(
+            lex(
+                "x := a_1 <> b; (* note (* nested *) *) y => z // end\n{attribute 'x'} ** <= >= & /* c */ ."
+            ),
+            [
+                Tok::Word("X".into()),
+                Tok::Assign,
+                Tok::Word("A_1".into()),
+                Tok::Ne,
+                Tok::Word("B".into()),
+                Tok::Semi,
+                Tok::Word("Y".into()),
+                Tok::Arrow,
+                Tok::Word("Z".into()),
+                Tok::Power,
+                Tok::Le,
+                Tok::Ge,
+                Tok::Amp,
+                Tok::Dot
+            ]
+        );
+        assert!(tokens("(* open", "t").is_err());
+    }
+
+    #[test]
+    fn direct_addresses_and_positions() {
+        let direct = |location, size, index, bit| {
+            Tok::Direct(Direct {
+                location,
+                size,
+                index,
+                bit,
+            })
+        };
+        assert_eq!(
+            lex("%MW100 %qx0.3 %M5 %MD4 %IW7"),
+            [
+                direct('M', Some('W'), 100, None),
+                direct('Q', Some('X'), 0, Some(3)),
+                direct('M', None, 5, None),
+                direct('M', Some('D'), 4, None),
+                direct('I', Some('W'), 7, None)
+            ]
+        );
+        let toks = tokens("a\n  b", "t").unwrap();
+        assert_eq!(toks[1].1, Pos { line: 2, col: 3 });
+        let error = tokens("a\n  ?", "prog.st").unwrap_err();
+        assert_eq!(error.to_string(), "prog.st:2:3: unexpected character '?'");
+    }
+}

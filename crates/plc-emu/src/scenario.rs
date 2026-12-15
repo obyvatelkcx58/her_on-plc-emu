@@ -1,0 +1,661 @@
+//! Scenario tests: a site started on free ports, and steps that write, wait and check through
+//! Modbus, as a master would, so that the maps, the personality and the programs are tested
+//! together.
+//!
+//! ```toml
+//! [scenario]
+//! name = "speed limit"
+//! site = "../site.toml"          # relative to this file
+//! device = "plc"                 # the device of the steps that do not name one
+//!
+//! [[step]]
+//! name = "a limit is taken and held"
+//! write = { speedLimit = 80.0 }  # through Modbus, encoded as the map says
+//! within = "10s"                 # the expectations may take this long to hold
+//! expect = ["speed <= 80 ± 1", "status == 3", "40120 > 0"]
+//!
+//! [[step]]
+//! name = "a limit out of range is refused"
+//! write = { speedLimit = -5.0 }
+//! refused = "illegal-value"      # the write must get this exception
+//!
+//! [[step]]
+//! world = { "Tank.inflow" = 12.5 }  # a variable of the world's programs
+//! poke = { "Main.mode" = 2 }     # a variable of the device's programs
+//! set = { level = 10.0 }         # a value of the device, as its program would set it
+//! wait = "2s"
+//! expect = ["var:Main.state == 4", "world:Tank.inflow == 12.5"]
+//! ```
+//!
+//! An expectation is `NAME OP VALUE`, with `OP` one of `==`, `!=`, `<`, `<=`, `>`, `>=`, and
+//! `± TOLERANCE` (or `+- TOLERANCE`) after the value where `==` should allow some. `NAME` is a
+//! value of the device's maps, read through Modbus; a Modicon address such as `40120` (the raw
+//! word); `var:PATH`, a variable of the device's programs; or `world:PATH`, one of the world's.
+//! Within a step, the values of `write` go out in the order of their names: to write in another
+//! order, use a step each.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use plc_emu_core::{Area, DataType, Seconds, Tag, codec, map::parse_address};
+use serde::Deserialize;
+use tokio_modbus::{
+    ExceptionCode, Slave,
+    client::{Context, Reader as _, Writer as _, tcp},
+};
+
+use crate::{
+    launch::{Bind, Running},
+    site::{self, Site},
+};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Header {
+    name: Option<String>,
+    site: String,
+    device: Option<String>,
+}
+
+/// One step of a scenario.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Step {
+    name: Option<String>,
+    device: Option<String>,
+    #[serde(default)]
+    set: toml::Table,
+    #[serde(default)]
+    world: toml::Table,
+    #[serde(default)]
+    poke: toml::Table,
+    #[serde(default)]
+    write: toml::Table,
+    refused: Option<String>,
+    wait: Option<Seconds>,
+    within: Option<Seconds>,
+    #[serde(default)]
+    expect: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    scenario: Header,
+    #[serde(default, rename = "step")]
+    steps: Vec<Step>,
+}
+
+/// How a scenario went.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// The steps that held.
+    pub passed: usize,
+    /// The ones that did not, with why.
+    pub failed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Op {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Target {
+    Point(String),
+    Register(Area, u16),
+    Variable(String),
+    World(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Expect {
+    text: String,
+    target: Target,
+    op: Op,
+    value: f64,
+    tolerance: f64,
+}
+
+fn number(text: &str) -> Option<f64> {
+    match text.trim().to_uppercase().as_str() {
+        "TRUE" => Some(1.0),
+        "FALSE" => Some(0.0),
+        other => other.replace('_', "").parse().ok(),
+    }
+}
+
+fn expectation(text: &str) -> Result<Expect> {
+    const OPS: [(&str, Op); 7] = [
+        ("==", Op::Eq),
+        ("!=", Op::Ne),
+        ("<=", Op::Le),
+        (">=", Op::Ge),
+        ("<", Op::Lt),
+        (">", Op::Gt),
+        ("=", Op::Eq),
+    ];
+    let (at, symbol, op) = OPS
+        .iter()
+        .filter_map(|(symbol, op)| text.find(symbol).map(|at| (at, *symbol, *op)))
+        .min_by_key(|(at, symbol, _)| (*at, usize::MAX - symbol.len()))
+        .ok_or_else(|| anyhow!("{text:?} is not NAME OP VALUE, OP one of == != < <= > >="))?;
+    let name = text[..at].trim();
+    let rest = &text[at + symbol.len()..];
+    let (value, tolerance) = match rest.split_once('±').or_else(|| rest.split_once("+-")) {
+        Some((value, tolerance)) => (
+            value,
+            number(tolerance).ok_or_else(|| anyhow!("{text:?}: the tolerance is not a number"))?,
+        ),
+        None => (rest, 0.0),
+    };
+    let value = number(value)
+        .ok_or_else(|| anyhow!("{text:?}: {} is not a number, TRUE or FALSE", value.trim()))?;
+    let target = if let Some(path) = name.strip_prefix("var:") {
+        Target::Variable(path.trim().to_owned())
+    } else if let Some(path) = name.strip_prefix("world:") {
+        Target::World(path.trim().to_owned())
+    } else if let Ok(address) = name.parse::<u32>() {
+        let (area, register) = parse_address(address, 0).map_err(|e| anyhow!("{text:?}: {e}"))?;
+        Target::Register(area, register)
+    } else if name.is_empty() {
+        bail!("{text:?} names nothing");
+    } else {
+        Target::Point(name.to_owned())
+    };
+    Ok(Expect {
+        text: text.trim().to_owned(),
+        target,
+        op,
+        value,
+        tolerance: tolerance.abs(),
+    })
+}
+
+impl Expect {
+    fn holds(&self, actual: f64) -> bool {
+        let near = (actual - self.value).abs() <= self.tolerance;
+        match self.op {
+            Op::Eq => near,
+            Op::Ne => !near,
+            Op::Lt => actual < self.value,
+            Op::Le => actual <= self.value + self.tolerance,
+            Op::Gt => actual > self.value,
+            Op::Ge => actual >= self.value - self.tolerance,
+        }
+    }
+}
+
+fn unsigned(data_type: DataType) -> DataType {
+    match data_type {
+        DataType::Int16 => DataType::Uint16,
+        DataType::Int32 => DataType::Uint32,
+        DataType::Int64 => DataType::Uint64,
+        other => other,
+    }
+}
+
+fn mask(first: u8, last: u8) -> u64 {
+    let width = u32::from(last - first) + 1;
+    if width >= 64 {
+        u64::MAX
+    } else {
+        (1 << width) - 1
+    }
+}
+
+/// The engineering value of `tag` in the words read for it.
+fn decode(tag: &Tag, words: &[u16]) -> f64 {
+    match tag.bits {
+        Some((first, last)) => {
+            let raw = codec::decode(unsigned(tag.data_type), tag.byte_order, words) as u64;
+            ((raw >> first) & mask(first, last)) as f64
+        }
+        None => codec::decode(tag.data_type, tag.byte_order, words) * tag.scale + tag.offset,
+    }
+}
+
+/// The words of `tag` that hold `value`, where they held `old`.
+fn encode(tag: &Tag, value: f64, old: &[u16]) -> Vec<u16> {
+    match tag.bits {
+        Some((first, last)) => {
+            let kind = unsigned(tag.data_type);
+            let raw = codec::decode(kind, tag.byte_order, old) as u64;
+            let field = (value.round().max(0.0) as u64) & mask(first, last);
+            let raw = (raw & !(mask(first, last) << first)) | (field << first);
+            codec::encode(kind, tag.byte_order, raw as f64)
+        }
+        None => codec::encode(
+            tag.data_type,
+            tag.byte_order,
+            (value - tag.offset) / tag.scale,
+        ),
+    }
+}
+
+/// An error of a Modbus call, as a step says it.
+fn exception_name(code: ExceptionCode) -> String {
+    let code = u8::from(code);
+    let name = match code {
+        1 => "illegal-function",
+        2 => "illegal-address",
+        3 => "illegal-value",
+        4 => "device-failure",
+        6 => "busy",
+        _ => return format!("exception {code:02X}"),
+    };
+    name.to_owned()
+}
+
+fn wanted_exception(text: &str) -> Result<u8> {
+    Ok(
+        match text.trim().to_lowercase().replace(['_', ' '], "-").as_str() {
+            "illegal-function" | "1" | "01" => 1,
+            "illegal-address" | "illegal-data-address" | "2" | "02" => 2,
+            "illegal-value" | "illegal-data-value" | "3" | "03" => 3,
+            "device-failure" | "server-device-failure" | "4" | "04" => 4,
+            "busy" | "server-device-busy" | "6" | "06" => 6,
+            other => bail!(
+                "refused = {other:?}: give illegal-function, illegal-address, illegal-value, device-failure or busy"
+            ),
+        },
+    )
+}
+
+/// A scenario, with its site running.
+struct Run<'a> {
+    running: &'a Running,
+    clients: HashMap<String, Context>,
+}
+
+impl Run<'_> {
+    async fn client(&mut self, device: &str) -> Result<&mut Context> {
+        let reach = self
+            .running
+            .device(device)
+            .ok_or_else(|| anyhow!("there is no device {device}"))?;
+        let address = reach
+            .address
+            .ok_or_else(|| anyhow!("{device} is not on the network: it has no listen"))?;
+        if !self.clients.contains_key(device) {
+            let context = tcp::connect_slave(address, Slave(reach.unit_id))
+                .await
+                .with_context(|| format!("connecting to {device}"))?;
+            self.clients.insert(device.to_owned(), context);
+        }
+        Ok(self.clients.get_mut(device).expect("just put in"))
+    }
+
+    fn tag(&self, device: &str, name: &str) -> Result<Tag> {
+        let reach = self
+            .running
+            .device(device)
+            .ok_or_else(|| anyhow!("there is no device {device}"))?;
+        let device_ = &reach.device;
+        let id = device_
+            .tag(name)
+            .or_else(|| device_.tag_folded(&name.to_uppercase()))
+            .ok_or_else(|| anyhow!("{device} has no value {name}"))?;
+        Ok(device_.tags()[id].clone())
+    }
+
+    /// Reads `count` cells of `area` through Modbus.
+    async fn read(
+        &mut self,
+        device: &str,
+        area: Area,
+        register: u16,
+        count: u16,
+    ) -> Result<Vec<u16>> {
+        let client = self.client(device).await?;
+        let wait = Duration::from_secs(5);
+        let answer = match area {
+            Area::Coil => tokio::time::timeout(wait, client.read_coils(register, count))
+                .await
+                .map(|r| r.map(|r| r.map(bits))),
+            Area::DiscreteInput => {
+                tokio::time::timeout(wait, client.read_discrete_inputs(register, count))
+                    .await
+                    .map(|r| r.map(|r| r.map(bits)))
+            }
+            Area::InputRegister => {
+                tokio::time::timeout(wait, client.read_input_registers(register, count)).await
+            }
+            Area::HoldingRegister => {
+                tokio::time::timeout(wait, client.read_holding_registers(register, count)).await
+            }
+        };
+        match answer {
+            Err(_) => {
+                self.clients.remove(device);
+                bail!(
+                    "{device} did not answer a read of {} in 5 s",
+                    area.address(register)
+                )
+            }
+            Ok(Err(error)) => {
+                self.clients.remove(device);
+                bail!("reading {} of {device}: {error}", area.address(register))
+            }
+            Ok(Ok(Err(code))) => bail!(
+                "reading {} of {device}: {}",
+                area.address(register),
+                exception_name(code)
+            ),
+            Ok(Ok(Ok(words))) => Ok(words),
+        }
+    }
+
+    /// Writes cells through Modbus; the exception, if the device refuses.
+    async fn write(
+        &mut self,
+        device: &str,
+        area: Area,
+        register: u16,
+        cells: &[u16],
+    ) -> Result<Option<u8>> {
+        let single = self
+            .running
+            .device(device)
+            .is_some_and(|d| d.device.personality().supports(6))
+            && !self
+                .running
+                .device(device)
+                .is_some_and(|d| d.device.personality().supports(16));
+        let client = self.client(device).await?;
+        let wait = Duration::from_secs(5);
+        let answer = match area {
+            Area::Coil if cells.len() == 1 => {
+                tokio::time::timeout(wait, client.write_single_coil(register, cells[0] != 0)).await
+            }
+            Area::Coil => {
+                let coils: Vec<bool> = cells.iter().map(|c| *c != 0).collect();
+                tokio::time::timeout(wait, client.write_multiple_coils(register, &coils)).await
+            }
+            Area::HoldingRegister if cells.len() == 1 && single => {
+                tokio::time::timeout(wait, client.write_single_register(register, cells[0])).await
+            }
+            Area::HoldingRegister => {
+                tokio::time::timeout(wait, client.write_multiple_registers(register, cells)).await
+            }
+            other => bail!("a master cannot write a {other}"),
+        };
+        match answer {
+            Err(_) => {
+                self.clients.remove(device);
+                bail!(
+                    "{device} did not answer a write of {} in 5 s",
+                    area.address(register)
+                )
+            }
+            Ok(Err(error)) => {
+                self.clients.remove(device);
+                bail!("writing {} of {device}: {error}", area.address(register))
+            }
+            Ok(Ok(Err(code))) => Ok(Some(u8::from(code))),
+            Ok(Ok(Ok(()))) => Ok(None),
+        }
+    }
+
+    async fn read_point(&mut self, device: &str, name: &str) -> Result<f64> {
+        let tag = self.tag(device, name)?;
+        let count = if tag.area.is_bits() {
+            1
+        } else {
+            tag.registers()
+        };
+        let words = self.read(device, tag.area, tag.register, count).await?;
+        Ok(if tag.area.is_bits() {
+            f64::from(words[0])
+        } else {
+            decode(&tag, &words)
+        })
+    }
+
+    /// Writes a value of the map, or a raw word at a Modicon address.
+    async fn write_point(&mut self, device: &str, name: &str, value: f64) -> Result<Option<u8>> {
+        if let Ok(address) = name.parse::<u32>() {
+            let (area, register) = parse_address(address, 0).map_err(|e| anyhow!(e))?;
+            return self.write(device, area, register, &[value as u16]).await;
+        }
+        let tag = self.tag(device, name)?;
+        if tag.area.is_bits() {
+            return self
+                .write(device, tag.area, tag.register, &[u16::from(value != 0.0)])
+                .await;
+        }
+        let old = if tag.bits.is_some() {
+            self.read(device, tag.area, tag.register, tag.registers())
+                .await?
+        } else {
+            vec![0; usize::from(tag.registers())]
+        };
+        let words = encode(&tag, value, &old);
+        self.write(device, tag.area, tag.register, &words).await
+    }
+
+    async fn actual(&mut self, device: &str, target: &Target) -> Result<f64> {
+        let at = |runtime: &crate::runtime::Runtime| runtime.station(device);
+        match target {
+            Target::Point(name) => self.read_point(device, name).await,
+            Target::Register(area, register) => {
+                Ok(f64::from(self.read(device, *area, *register, 1).await?[0]))
+            }
+            Target::Variable(path) => {
+                let runtime = self
+                    .running
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let value = runtime
+                    .watch(at(&runtime), path)
+                    .ok_or_else(|| anyhow!("{device} has no variable {path}"))?;
+                value
+                    .as_f64()
+                    .ok_or_else(|| anyhow!("{path} is {}, not a number", value.kind()))
+            }
+            Target::World(path) => {
+                let runtime = self
+                    .running
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let value = runtime
+                    .watch(None, path)
+                    .ok_or_else(|| anyhow!("the world has no variable {path}"))?;
+                value
+                    .as_f64()
+                    .ok_or_else(|| anyhow!("{path} is {}, not a number", value.kind()))
+            }
+        }
+    }
+
+    /// Runs a step: what fails, if anything.
+    async fn step(&mut self, step: &Step, device: &str) -> Result<Vec<String>> {
+        let mut failures = Vec::new();
+        for (name, value) in &step.set {
+            let value = number(&value.to_string())
+                .ok_or_else(|| anyhow!("set {name}: {value} is not a number"))?;
+            let tag = self.tag(device, name)?;
+            let reach = self.running.device(device).expect("tag found it");
+            let id = reach.device.tag(&tag.name).expect("the same device");
+            reach.device.image().set(id, value);
+        }
+        for (table, at) in [(&step.world, None), (&step.poke, Some(device))] {
+            for (path, value) in table {
+                let value = site::value(value)?;
+                let mut runtime = self
+                    .running
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let station = at
+                    .map(|name| {
+                        runtime
+                            .station(name)
+                            .ok_or_else(|| anyhow!("there is no device {name}"))
+                    })
+                    .transpose()?;
+                runtime
+                    .poke(station, path, value)
+                    .map_err(|e| anyhow!("{path}: {e}"))?;
+            }
+        }
+        let wanted = step.refused.as_deref().map(wanted_exception).transpose()?;
+        for (name, value) in &step.write {
+            let value = number(&value.to_string())
+                .ok_or_else(|| anyhow!("write {name}: {value} is not a number"))?;
+            let refused = self.write_point(device, name, value).await?;
+            match (refused, wanted) {
+                (None, None) => {}
+                (Some(code), Some(want)) if code == want => {}
+                (Some(code), _) => failures.push(format!(
+                    "write {name} = {value}: refused with {}",
+                    exception_name(ExceptionCode::new(code))
+                )),
+                (None, Some(want)) => failures.push(format!(
+                    "write {name} = {value}: taken, but it should be refused with {}",
+                    exception_name(ExceptionCode::new(want))
+                )),
+            }
+        }
+        let scale = self.running.time_scale;
+        if let Some(wait) = step.wait {
+            tokio::time::sleep(Duration::from_secs_f64(wait.0 / scale)).await;
+        }
+        let expectations: Vec<Expect> = step
+            .expect
+            .iter()
+            .map(|e| expectation(e))
+            .collect::<Result<_>>()?;
+        let deadline =
+            Instant::now() + Duration::from_secs_f64(step.within.map_or(0.0, |w| w.0) / scale);
+        loop {
+            let mut misses = Vec::new();
+            for expect in &expectations {
+                match self.actual(device, &expect.target).await {
+                    Ok(actual) if expect.holds(actual) => {}
+                    Ok(actual) => misses.push(format!("{}: it is {actual}", expect.text)),
+                    Err(error) => misses.push(format!("{}: {error:#}", expect.text)),
+                }
+            }
+            if misses.is_empty() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let within = step
+                    .within
+                    .map(|w| format!(" (waited {} s)", w.0))
+                    .unwrap_or_default();
+                failures.extend(misses.into_iter().map(|m| format!("{m}{within}")));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(failures)
+    }
+}
+
+fn bits(cells: Vec<bool>) -> Vec<u16> {
+    cells.into_iter().map(u16::from).collect()
+}
+
+/// Runs the scenario in `path`, printing each step, and says how it went.
+pub async fn run(path: &Path) -> Result<Outcome> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let file: File = toml::from_str(&text).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    let base = path.parent().unwrap_or(Path::new("."));
+    let site_path: PathBuf = base.join(&file.scenario.site);
+    let site = Site::load(&site_path)?;
+    let default_device = file
+        .scenario
+        .device
+        .clone()
+        .or_else(|| site.devices.first().map(|d| d.name.clone()))
+        .ok_or_else(|| anyhow!("{} has no device", site_path.display()))?;
+    let name = file
+        .scenario
+        .name
+        .clone()
+        .unwrap_or_else(|| path.display().to_string());
+    println!("{name} ({})", path.display());
+    let running = Running::start(&site, Bind::Ephemeral).await?;
+    let mut run = Run {
+        running: &running,
+        clients: HashMap::new(),
+    };
+    let mut outcome = Outcome::default();
+    for (number, step) in file.steps.iter().enumerate() {
+        let device = step
+            .device
+            .clone()
+            .unwrap_or_else(|| default_device.clone());
+        let label = step
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("step {}", number + 1));
+        let failures = match run.step(step, &device).await {
+            Ok(failures) => failures,
+            Err(error) => vec![format!("{error:#}")],
+        };
+        if failures.is_empty() {
+            println!("  ok      {label}");
+            outcome.passed += 1;
+        } else {
+            println!("  FAILED  {label}");
+            for failure in &failures {
+                println!("          {failure}");
+            }
+            outcome
+                .failed
+                .push(format!("{name}: {label}: {}", failures.join("; ")));
+        }
+    }
+    drop(run);
+    let runtime = running.runtime.lock().unwrap_or_else(|e| e.into_inner());
+    for station in runtime.stations.iter().filter(|s| s.fault.is_some()) {
+        println!(
+            "  note: {} has a program fault: {}",
+            station.config.name,
+            station.fault.as_deref().unwrap_or("")
+        );
+    }
+    Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expectations() {
+        let e = expectation("speed <= 2500 ± 1").unwrap();
+        assert_eq!(
+            (e.target.clone(), e.op, e.value, e.tolerance),
+            (Target::Point("speed".into()), Op::Le, 2500.0, 1.0)
+        );
+        assert!(e.holds(2501.0) && !e.holds(2501.5));
+        let e = expectation("var:Main.state == 4").unwrap();
+        assert_eq!(e.target, Target::Variable("Main.state".into()));
+        let e = expectation("40120 != 0").unwrap();
+        assert_eq!(e.target, Target::Register(Area::HoldingRegister, 120));
+        assert!(e.holds(3.0) && !e.holds(0.0));
+        let e = expectation("running = TRUE").unwrap();
+        assert_eq!((e.op, e.value), (Op::Eq, 1.0));
+        let e = expectation("world:Tank.inflow == 50 +- 0.01").unwrap();
+        assert!(e.holds(49.995) && !e.holds(49.98));
+        assert!(expectation("speed is big").is_err());
+        assert!(expectation("== 3").is_err());
+        assert_eq!(wanted_exception("Illegal value").unwrap(), 3);
+    }
+}

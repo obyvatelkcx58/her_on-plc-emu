@@ -1,0 +1,1037 @@
+//! The runtime: the scan cycle of every device and of the world, on one thread.
+//!
+//! Each device runs its programs once a scan, holding its memory for the length of the scan,
+//! so that a master never reads half of one. The world runs on its own cycle. A program reaches
+//! outside itself by name:
+//!
+//! - the values of its device's register maps, by their names: `flow`, `level` (in any case, with
+//!   anything but letters and digits written `_`), in engineering units;
+//! - its device's memory, by direct address: `%MW100`, `x AT %MD10 : REAL`, where the
+//!   personality says;
+//! - the world's global variables, by their names;
+//! - another device's values, as `DEVICE.NAME`: `pump_2.speed`, `tank.level`;
+//! - `EMU_INDEX`, which copy of a replicated device it runs in, and `EMU_UNIT_ID`.
+//!
+//! The world reaches the devices' values the same way, as `DEVICE.NAME`.
+
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Result, anyhow};
+use plc_emu_core::{
+    Area, ByteOrder, DataType, Device, EventLog, Image, Rng, Tag, TagId, codec,
+    personality::DirectAddress,
+};
+use plc_emu_st::{Direct, Host, Machine, ProgramInfo, Resolver, Type, Unit, Value};
+use tokio::sync::watch;
+
+use crate::{
+    site::{DeviceConfig, OnFault, Site, WorldConfig, fold},
+    sources::Sources,
+};
+
+/// What a name a program does not declare stands for.
+#[derive(Debug, Clone)]
+enum Binding {
+    /// A value of a device's map.
+    Tag { device: usize, tag: TagId, ty: Type },
+    /// A global variable of the world.
+    World { index: usize },
+    /// Raw memory of a device, at a direct address.
+    Raw {
+        device: usize,
+        area: Area,
+        register: u16,
+        words: u16,
+        bit: Option<u8>,
+        data: DataType,
+        order: ByteOrder,
+        ty: Type,
+    },
+    /// A value that does not change.
+    Const(Value),
+}
+
+/// The program type of a value of a map.
+fn tag_type(tag: &Tag) -> Type {
+    if tag.is_bool() {
+        return Type::Bool;
+    }
+    if let Some((first, last)) = tag.bits {
+        return if last - first < 16 {
+            Type::UINT
+        } else {
+            Type::UDINT
+        };
+    }
+    if tag.scale != 1.0 || tag.offset != 0.0 {
+        return Type::LReal;
+    }
+    match tag.data_type {
+        DataType::Bool => Type::Bool,
+        DataType::Int16 => Type::INT,
+        DataType::Uint16 => Type::UINT,
+        DataType::Int32 => Type::DINT,
+        DataType::Uint32 => Type::UDINT,
+        DataType::Int64 => Type::LINT,
+        DataType::Uint64 => Type::ULINT,
+        DataType::Float32 => Type::Real,
+        DataType::Float64 => Type::LReal,
+    }
+}
+
+fn to_value(ty: &Type, x: f64) -> Value {
+    match ty {
+        Type::Bool => Value::Bool(x != 0.0),
+        Type::Int { .. } => Value::Int(x.round() as i64),
+        Type::Real => Value::Real(f64::from(x as f32)),
+        Type::Time => Value::Time(x.round() as i64),
+        _ => Value::Real(x),
+    }
+}
+
+fn number(value: &Value) -> f64 {
+    value.as_f64().unwrap_or(0.0)
+}
+
+/// The type of a direct address: what the program declares, if it fits, or the bit string of
+/// its size.
+fn direct_type(words: u16, bit: bool, declared: Option<&Type>) -> Result<(DataType, Type), String> {
+    if bit {
+        return match declared {
+            None | Some(Type::Bool) => Ok((DataType::Bool, Type::Bool)),
+            Some(other) => Err(format!("a bit holds a BOOL, not a {}", other.name())),
+        };
+    }
+    let fits = |ty: &Type| -> Option<DataType> {
+        Some(match (words, ty) {
+            (1, Type::Bool) => DataType::Bool,
+            (
+                1,
+                Type::Int {
+                    bits: 8 | 16,
+                    signed: true,
+                },
+            ) => DataType::Int16,
+            (
+                1,
+                Type::Int {
+                    bits: 8 | 16,
+                    signed: false,
+                },
+            ) => DataType::Uint16,
+            (
+                2,
+                Type::Int {
+                    bits: 32,
+                    signed: true,
+                },
+            )
+            | (2, Type::Time) => DataType::Int32,
+            (
+                2,
+                Type::Int {
+                    bits: 32,
+                    signed: false,
+                },
+            ) => DataType::Uint32,
+            (2, Type::Real) => DataType::Float32,
+            (
+                4,
+                Type::Int {
+                    bits: 64,
+                    signed: true,
+                },
+            )
+            | (4, Type::Time) => DataType::Int64,
+            (
+                4,
+                Type::Int {
+                    bits: 64,
+                    signed: false,
+                },
+            ) => DataType::Uint64,
+            (4, Type::LReal) => DataType::Float64,
+            _ => return None,
+        })
+    };
+    let ty = match declared {
+        Some(ty) => ty.clone(),
+        None => match words {
+            1 => Type::UINT,
+            2 => Type::UDINT,
+            _ => Type::ULINT,
+        },
+    };
+    match fits(&ty) {
+        Some(data) => Ok((data, ty)),
+        None => Err(format!("a {} does not fit {words} register(s)", ty.name())),
+    }
+}
+
+/// The devices' names and values, for programs to find.
+#[derive(Debug)]
+struct Directory {
+    devices: Vec<Arc<Device>>,
+    by_name: HashMap<String, usize>,
+    tags: Vec<HashMap<String, TagId>>,
+}
+
+impl Directory {
+    fn new(devices: Vec<Arc<Device>>) -> Directory {
+        let by_name = devices
+            .iter()
+            .enumerate()
+            .map(|(at, d)| (fold(d.name()), at))
+            .collect();
+        let tags = devices
+            .iter()
+            .map(|d| {
+                d.tags()
+                    .iter()
+                    .enumerate()
+                    .map(|(id, tag)| (fold(&tag.name), id))
+                    .collect()
+            })
+            .collect();
+        Directory {
+            devices,
+            by_name,
+            tags,
+        }
+    }
+
+    fn tag(&self, device: usize, name: &str) -> Option<Binding> {
+        let tag = *self.tags[device].get(name)?;
+        let ty = tag_type(&self.devices[device].tags()[tag]);
+        Some(Binding::Tag { device, tag, ty })
+    }
+}
+
+/// Says what a program's undeclared names are, and records it.
+struct Names<'a> {
+    me: Option<usize>,
+    directory: &'a Directory,
+    world: Option<&'a Machine>,
+    consts: Vec<(String, Value)>,
+    bindings: Vec<Binding>,
+}
+
+impl Names<'_> {
+    fn bind(&mut self, binding: Binding) -> u32 {
+        self.bindings.push(binding);
+        (self.bindings.len() - 1) as u32
+    }
+}
+
+impl Resolver for Names<'_> {
+    fn name(&mut self, name: &str) -> Option<(u32, Type)> {
+        if let Some((_, value)) = self.consts.iter().find(|(known, _)| known == name) {
+            let ty = match value {
+                Value::Int(_) => Type::UDINT,
+                Value::Str(_) => Type::Str,
+                _ => Type::Bool,
+            };
+            let value = value.clone();
+            return Some((self.bind(Binding::Const(value)), ty));
+        }
+        if let Some(me) = self.me
+            && let Some(binding) = self.directory.tag(me, name)
+        {
+            let Binding::Tag { ty, .. } = &binding else {
+                unreachable!()
+            };
+            let ty = ty.clone();
+            return Some((self.bind(binding), ty));
+        }
+        if let Some(world) = self.world
+            && let Some((index, ty)) = world.global(name)
+        {
+            return Some((self.bind(Binding::World { index }), ty));
+        }
+        let (device, value) = name.split_once('.')?;
+        let device = *self.directory.by_name.get(device)?;
+        let binding = self.directory.tag(device, value)?;
+        let Binding::Tag { ty, .. } = &binding else {
+            unreachable!()
+        };
+        let ty = ty.clone();
+        Some((self.bind(binding), ty))
+    }
+
+    fn direct(&mut self, address: &Direct, declared: Option<&Type>) -> Result<(u32, Type), String> {
+        let Some(me) = self.me else {
+            return Err(
+                "the world has no memory of its own: name a device's value as DEVICE.NAME".into(),
+            );
+        };
+        let device = &self.directory.devices[me];
+        let personality = device.personality();
+        let located = personality.locate(&DirectAddress {
+            location: address.location,
+            size: address.size,
+            index: address.index,
+            bit: address.bit,
+        })?;
+        let bit = located.area.is_bits() || located.bit.is_some();
+        let (data, ty) = direct_type(located.words, bit, declared)?;
+        let binding = Binding::Raw {
+            device: me,
+            area: located.area,
+            register: located.register,
+            words: located.words,
+            bit: located.bit,
+            data,
+            order: personality.byte_order,
+            ty: ty.clone(),
+        };
+        Ok((self.bind(binding), ty))
+    }
+}
+
+/// The time of the site: milliseconds since it started, faster than real time if it says.
+#[derive(Debug, Clone)]
+struct Clock {
+    start: Instant,
+    start_unix_ms: f64,
+    scale: f64,
+}
+
+impl Clock {
+    fn sim_ms(&self) -> f64 {
+        self.start.elapsed().as_secs_f64() * 1000.0 * self.scale
+    }
+
+    /// What a device's own clock shows at `sim_ms`, in milliseconds since 1970.
+    fn unix_ms(&self, sim_ms: f64, offset: f64, drift_ppm: f64) -> i64 {
+        (self.start_unix_ms + sim_ms + offset * 1000.0 + drift_ppm * 1e-6 * sim_ms) as i64
+    }
+}
+
+/// What a program reaches while it runs.
+struct ScanHost<'a> {
+    own: Option<(usize, Image<'a>)>,
+    directory: &'a Directory,
+    world: Option<&'a mut Machine>,
+    bindings: &'a [Binding],
+    now_ms: i64,
+    unix_ms: i64,
+    idle: f64,
+    events: &'a EventLog,
+    source: &'a str,
+}
+
+impl ScanHost<'_> {
+    fn with_image<R>(&mut self, device: usize, f: impl FnOnce(&mut Image<'_>) -> R) -> R {
+        match &mut self.own {
+            Some((own, image)) if *own == device => f(image),
+            _ => f(&mut self.directory.devices[device].image()),
+        }
+    }
+}
+
+impl Host for ScanHost<'_> {
+    fn load(&mut self, id: u32, path: &[usize]) -> Value {
+        let Some(binding) = self.bindings.get(id as usize) else {
+            return Value::default();
+        };
+        match binding {
+            Binding::Tag { device, tag, ty } => {
+                let x = self.with_image(*device, |image| image.get(*tag));
+                to_value(ty, x)
+            }
+            Binding::World { index } => self
+                .world
+                .as_ref()
+                .map(|world| world.load_global(*index, path))
+                .unwrap_or_default(),
+            Binding::Raw {
+                device,
+                area,
+                register,
+                words,
+                bit,
+                data,
+                order,
+                ty,
+            } => {
+                let cells = self.with_image(*device, |image| image.words(*area, *register, *words));
+                match (area.is_bits(), bit) {
+                    (true, _) => Value::Bool(cells[0] != 0),
+                    (false, Some(bit)) => Value::Bool((cells[0] >> bit) & 1 == 1),
+                    (false, None) => to_value(ty, codec::decode(*data, *order, &cells)),
+                }
+            }
+            Binding::Const(value) => value.clone(),
+        }
+    }
+
+    fn store(&mut self, id: u32, path: &[usize], value: Value) {
+        let Some(binding) = self.bindings.get(id as usize) else {
+            return;
+        };
+        match binding {
+            Binding::Tag { device, tag, .. } => {
+                let x = number(&value);
+                self.with_image(*device, |image| image.set(*tag, x));
+            }
+            Binding::World { index } => {
+                if let Some(world) = self.world.as_mut() {
+                    world.store_global(*index, path, value);
+                }
+            }
+            Binding::Raw {
+                device,
+                area,
+                register,
+                bit,
+                data,
+                order,
+                ..
+            } => {
+                let (area, register) = (*area, *register);
+                self.with_image(*device, |image| {
+                    if area.is_bits() {
+                        image.set_words(area, register, &[u16::from(number(&value) != 0.0)]);
+                    } else if let Some(bit) = bit {
+                        let word = image.words(area, register, 1)[0];
+                        let word = if number(&value) != 0.0 {
+                            word | (1 << bit)
+                        } else {
+                            word & !(1 << bit)
+                        };
+                        image.set_words(area, register, &[word]);
+                    } else {
+                        image.set_words(
+                            area,
+                            register,
+                            &codec::encode(*data, *order, number(&value)),
+                        );
+                    }
+                });
+            }
+            Binding::Const(_) => {}
+        }
+    }
+
+    fn now_ms(&mut self) -> i64 {
+        self.now_ms
+    }
+
+    fn unix_ms(&mut self) -> i64 {
+        self.unix_ms
+    }
+
+    fn log(&mut self, text: &str) {
+        self.events.push(self.source, "program", text);
+    }
+
+    fn idle(&mut self) -> f64 {
+        self.idle
+    }
+}
+
+/// When the programs of a machine are due: each at its task's interval, or every scan.
+#[derive(Debug, Clone)]
+struct Tasks {
+    intervals: Vec<Option<f64>>,
+    last: Vec<Option<f64>>,
+}
+
+impl Tasks {
+    fn new(programs: &[ProgramInfo]) -> Tasks {
+        Tasks {
+            intervals: programs
+                .iter()
+                .map(|p| p.interval_ms.map(|ms| ms as f64))
+                .collect(),
+            last: vec![None; programs.len()],
+        }
+    }
+
+    /// Whether program `index` runs in the scan at `now`, which is due every `period`.
+    fn due(&mut self, index: usize, now: f64, period: f64) -> bool {
+        let due = match (self.intervals[index], self.last[index]) {
+            (None, _) | (_, None) => true,
+            // Half a scan early is on time: a task runs at the scan nearest its moment.
+            (Some(interval), Some(last)) => now - last >= interval - period / 2.0,
+        };
+        if due {
+            self.last[index] = Some(now);
+        }
+        due
+    }
+
+    fn reset(&mut self) {
+        self.last.iter_mut().for_each(|last| *last = None);
+    }
+}
+
+/// The period of a machine: what the site says, or its tasks' shortest interval, or `fallback`.
+fn period(set: Option<f64>, programs: &[ProgramInfo], fallback: f64) -> f64 {
+    if let Some(seconds) = set {
+        return seconds * 1000.0;
+    }
+    let intervals: Vec<f64> = programs
+        .iter()
+        .filter_map(|p| p.interval_ms)
+        .map(|ms| ms as f64)
+        .collect();
+    if !intervals.is_empty() && intervals.len() == programs.len() {
+        return intervals.iter().copied().fold(f64::MAX, f64::min).max(1.0);
+    }
+    fallback * 1000.0
+}
+
+/// The world and its programs.
+#[derive(Debug)]
+pub struct World {
+    config: WorldConfig,
+    machine: Machine,
+    bindings: Vec<Binding>,
+    tasks: Tasks,
+    period_ms: f64,
+    next_ms: f64,
+    /// Whether its programs run.
+    pub running: bool,
+    /// The error that stopped it, if one did.
+    pub fault: Option<String>,
+    /// How many scans it has run.
+    pub scans: u64,
+}
+
+/// A device and its programs.
+#[derive(Debug)]
+pub struct Station {
+    /// What the site says of it.
+    pub config: DeviceConfig,
+    /// The device.
+    pub device: Arc<Device>,
+    machine: Option<Machine>,
+    bindings: Vec<Binding>,
+    tasks: Tasks,
+    period_ms: f64,
+    next_ms: f64,
+    ticks: watch::Sender<u64>,
+    /// The error that stopped it, or the last one, if one did.
+    pub fault: Option<String>,
+    /// How many scans it has run.
+    pub scans: u64,
+    /// How long its last scan took, in microseconds of real time.
+    pub last_scan_us: u64,
+    /// The longest one.
+    pub max_scan_us: u64,
+}
+
+impl Station {
+    /// The scan counter its Modbus server waits on, for personalities that answer between
+    /// scans.
+    pub fn scans(&self) -> watch::Receiver<u64> {
+        self.ticks.subscribe()
+    }
+
+    /// Its scan cycle, in milliseconds.
+    pub fn period_ms(&self) -> f64 {
+        self.period_ms
+    }
+
+    /// The programs it runs.
+    pub fn programs(&self) -> Vec<ProgramInfo> {
+        self.machine
+            .as_ref()
+            .map(Machine::programs)
+            .unwrap_or_default()
+    }
+}
+
+/// Builds the machine of `units`, with what its names stand for.
+fn build(
+    units: &[Arc<Unit>],
+    params: &[(String, Value)],
+    names: &mut Names<'_>,
+    seed: u64,
+) -> Result<Option<(Machine, Vec<Binding>)>> {
+    if units.is_empty() {
+        return Ok(None);
+    }
+    let refs: Vec<&Unit> = units.iter().map(|u| u.as_ref()).collect();
+    let mut machine = Machine::build(&refs, params, names).map_err(|e| anyhow!(e))?;
+    machine.seed(seed);
+    Ok(Some((machine, std::mem::take(&mut names.bindings))))
+}
+
+/// Every machine of a site, and the time.
+#[derive(Debug)]
+pub struct Runtime {
+    /// The site's name.
+    pub name: String,
+    /// What happened.
+    pub events: Arc<EventLog>,
+    /// The world, if the site has one.
+    pub world: Option<World>,
+    /// The devices.
+    pub stations: Vec<Station>,
+    directory: Directory,
+    clock: Clock,
+    rng: Rng,
+    started: Instant,
+    /// What converting PLCopen files left out.
+    pub warnings: Vec<String>,
+}
+
+impl Runtime {
+    /// The machines of `site`, ready to run.
+    pub fn build(site: &Site) -> Result<Runtime> {
+        let events = Arc::new(EventLog::new(site.events));
+        let mut rng = site.seed.map_or_else(Rng::new, Rng::seeded);
+        let mut sources = Sources::default();
+
+        let mut devices = Vec::new();
+        for config in &site.devices {
+            let device = Device::new(
+                &config.name,
+                config.personality.clone(),
+                &config.maps,
+                &config.access,
+                events.clone(),
+            )
+            .map_err(|e| anyhow!("device {}: {e}", config.name))?;
+            for (name, value) in &config.initial {
+                let tag = device.tag(name).ok_or_else(|| {
+                    anyhow!(
+                        "device {}: initial: its maps have no value {name}",
+                        config.name
+                    )
+                })?;
+                device.image().set(tag, *value);
+            }
+            devices.push(Arc::new(device));
+        }
+        let directory = Directory::new(devices);
+
+        let world = match &site.world {
+            None => None,
+            Some(config) => {
+                let units = sources.load_all(&config.programs)?;
+                let mut names = Names {
+                    me: None,
+                    directory: &directory,
+                    world: None,
+                    consts: Vec::new(),
+                    bindings: Vec::new(),
+                };
+                match build(&units, &config.params, &mut names, rng.next_u64())
+                    .map_err(|e| anyhow!("world: {e}"))?
+                {
+                    None => None,
+                    Some((machine, bindings)) => {
+                        let programs = machine.programs();
+                        let period_ms = period(Some(config.scan), &programs, config.scan);
+                        Some(World {
+                            config: config.clone(),
+                            tasks: Tasks::new(&programs),
+                            machine,
+                            bindings,
+                            period_ms,
+                            next_ms: 0.0,
+                            running: true,
+                            fault: None,
+                            scans: 0,
+                        })
+                    }
+                }
+            }
+        };
+
+        let mut stations = Vec::new();
+        for (at, config) in site.devices.iter().enumerate() {
+            let units = sources.load_all(&config.programs)?;
+            let mut names = Names {
+                me: Some(at),
+                directory: &directory,
+                world: world.as_ref().map(|w| &w.machine),
+                consts: vec![
+                    ("EMU_INDEX".into(), Value::Int(i64::from(config.index))),
+                    ("EMU_UNIT_ID".into(), Value::Int(i64::from(config.unit_id))),
+                ],
+                bindings: Vec::new(),
+            };
+            let built = build(&units, &config.params, &mut names, rng.next_u64())
+                .map_err(|e| anyhow!("device {}: {e}", config.name))?;
+            let (machine, bindings) = built.map_or((None, Vec::new()), |(m, b)| (Some(m), b));
+            let programs = machine.as_ref().map(Machine::programs).unwrap_or_default();
+            let period_ms = period(config.scan, &programs, config.personality.scan.0.max(0.001));
+            // Devices do not start in step: each at its own moment of its first period.
+            let next_ms = rng.unit() * period_ms;
+            stations.push(Station {
+                config: config.clone(),
+                device: directory.devices[at].clone(),
+                machine,
+                bindings,
+                tasks: Tasks::new(&programs),
+                period_ms,
+                next_ms,
+                ticks: watch::channel(0).0,
+                fault: None,
+                scans: 0,
+                last_scan_us: 0,
+                max_scan_us: 0,
+            });
+        }
+
+        let clock = Clock {
+            start: Instant::now(),
+            start_unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64() * 1000.0),
+            scale: site.time_scale,
+        };
+        let mut runtime = Runtime {
+            name: site.name.clone(),
+            events,
+            world,
+            stations,
+            directory,
+            clock,
+            rng,
+            started: Instant::now(),
+            warnings: sources.warnings,
+        };
+        runtime.cold_start_all();
+        Ok(runtime)
+    }
+
+    /// Seconds since the runtime was built, in real time.
+    pub fn uptime(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    /// The time of the site, in milliseconds since it started.
+    pub fn sim_ms(&self) -> f64 {
+        self.clock.sim_ms()
+    }
+
+    /// The device named `name`, by its place.
+    pub fn station(&self, name: &str) -> Option<usize> {
+        let folded = fold(name);
+        self.stations
+            .iter()
+            .position(|s| fold(&s.config.name) == folded)
+    }
+
+    fn cold_start_all(&mut self) {
+        for at in 0..self.stations.len() {
+            self.cold_start(at);
+        }
+    }
+
+    /// Gives a device's located variables their initial values.
+    fn cold_start(&mut self, at: usize) {
+        let Runtime {
+            world,
+            stations,
+            directory,
+            events,
+            ..
+        } = self;
+        let station = &mut stations[at];
+        let Some(machine) = &station.machine else {
+            return;
+        };
+        let mut host = ScanHost {
+            own: Some((at, directory.devices[at].image())),
+            directory,
+            world: world.as_mut().map(|w| &mut w.machine),
+            bindings: &station.bindings,
+            now_ms: 0,
+            unix_ms: 0,
+            idle: 0.0,
+            events,
+            source: &station.config.name,
+        };
+        machine.start(&mut host);
+    }
+
+    /// Runs what is due, and says how long the thread may sleep before something else is.
+    pub fn step(&mut self) -> Duration {
+        let now = self.clock.sim_ms();
+        if self.world.as_ref().is_some_and(|w| w.next_ms <= now) {
+            self.scan_world(now);
+        }
+        for at in 0..self.stations.len() {
+            if self.stations[at].next_ms <= now {
+                self.scan_device(at, now);
+            }
+        }
+        let next = self
+            .stations
+            .iter()
+            .map(|s| s.next_ms)
+            .chain(self.world.iter().map(|w| w.next_ms))
+            .fold(f64::MAX, f64::min);
+        if next == f64::MAX {
+            return Duration::from_millis(100);
+        }
+        let wait = (next - self.clock.sim_ms()).max(0.0) / self.clock.scale;
+        Duration::from_secs_f64(wait / 1000.0)
+    }
+
+    fn scan_world(&mut self, now: f64) {
+        let Runtime {
+            world,
+            directory,
+            events,
+            ..
+        } = self;
+        let Some(world) = world.as_mut() else { return };
+        world.next_ms = later(world.next_ms, world.period_ms, now);
+        if !world.running {
+            return;
+        }
+        let mut host = ScanHost {
+            own: None,
+            directory,
+            world: None,
+            bindings: &world.bindings,
+            now_ms: now as i64,
+            unix_ms: self.clock.unix_ms(now, 0.0, 0.0),
+            idle: 0.0,
+            events,
+            source: "world",
+        };
+        for index in 0..world.tasks.intervals.len() {
+            if world.tasks.due(index, now, world.period_ms)
+                && let Err(error) = world.machine.run(index, &mut host)
+            {
+                events.push("world", "fault", format!("{error}; the world stops"));
+                world.fault = Some(error.to_string());
+                world.running = false;
+                break;
+            }
+        }
+        world.scans += 1;
+    }
+
+    fn scan_device(&mut self, at: usize, now: f64) {
+        let Runtime {
+            world,
+            stations,
+            directory,
+            events,
+            clock,
+            rng,
+            ..
+        } = self;
+        let station = &mut stations[at];
+        let jitter = station.config.personality.timing.scan_jitter.0 * 1000.0 * rng.unit();
+        station.next_ms = later(station.next_ms, station.period_ms + jitter, now);
+        let device = &directory.devices[at];
+        if device.running()
+            && let Some(machine) = station.machine.as_mut()
+        {
+            let begun = Instant::now();
+            let clock_of = &device.personality().clock;
+            let mut host = ScanHost {
+                own: Some((at, device.image())),
+                directory,
+                world: world.as_mut().map(|w| &mut w.machine),
+                bindings: &station.bindings,
+                now_ms: now as i64,
+                unix_ms: clock.unix_ms(now, clock_of.offset, clock_of.drift_ppm),
+                idle: device.stats().idle().unwrap_or(f64::from(u32::MAX)),
+                events,
+                source: &station.config.name,
+            };
+            for index in 0..station.tasks.intervals.len() {
+                if !station.tasks.due(index, now, station.period_ms) {
+                    continue;
+                }
+                if let Err(error) = machine.run(index, &mut host) {
+                    let text = error.to_string();
+                    let what = match station.config.on_fault {
+                        OnFault::Stop => {
+                            device.set_running(false);
+                            "the device stops"
+                        }
+                        OnFault::Continue => "the scan goes on",
+                    };
+                    if station.fault.as_deref() != Some(text.as_str())
+                        || station.config.on_fault == OnFault::Stop
+                    {
+                        events.push(&station.config.name, "fault", format!("{text}; {what}"));
+                    }
+                    station.fault = Some(text);
+                    if station.config.on_fault == OnFault::Stop {
+                        break;
+                    }
+                }
+            }
+            drop(host);
+            let took = begun.elapsed().as_micros() as u64;
+            station.last_scan_us = took;
+            station.max_scan_us = station.max_scan_us.max(took);
+        }
+        station.scans += 1;
+        station.ticks.send_modify(|count| *count += 1);
+    }
+
+    /// Runs a device's programs again; `cold` gives every variable its initial value first.
+    pub fn restart(&mut self, at: usize, cold: bool) {
+        let station = &mut self.stations[at];
+        station.fault = None;
+        if cold && let Some(machine) = station.machine.as_mut() {
+            machine.reset();
+            station.tasks.reset();
+        }
+        station.device.set_running(true);
+        if cold {
+            self.cold_start(at);
+        }
+        let what = if cold { "cold restart" } else { "run" };
+        self.events
+            .push(&self.stations[at].config.name, "program", what);
+    }
+
+    /// Stops a device's programs; it still answers.
+    pub fn stop(&mut self, at: usize) {
+        self.stations[at].device.set_running(false);
+        self.events
+            .push(&self.stations[at].config.name, "program", "stop");
+    }
+
+    /// Reads a device's program files again and runs them from their initial values. On an
+    /// error the programs that ran go on.
+    pub fn reload(&mut self, at: usize) -> Result<Vec<String>> {
+        let mut sources = Sources::default();
+        let config = self.stations[at].config.clone();
+        let units = sources.load_all(&config.programs)?;
+        let seed = self.rng.next_u64();
+        let mut names = Names {
+            me: Some(at),
+            directory: &self.directory,
+            world: self.world.as_ref().map(|w| &w.machine),
+            consts: vec![
+                ("EMU_INDEX".into(), Value::Int(i64::from(config.index))),
+                ("EMU_UNIT_ID".into(), Value::Int(i64::from(config.unit_id))),
+            ],
+            bindings: Vec::new(),
+        };
+        let built = build(&units, &config.params, &mut names, seed)?;
+        let station = &mut self.stations[at];
+        let (machine, bindings) = built.map_or((None, Vec::new()), |(m, b)| (Some(m), b));
+        let programs = machine.as_ref().map(Machine::programs).unwrap_or_default();
+        station.tasks = Tasks::new(&programs);
+        station.period_ms = period(config.scan, &programs, config.personality.scan.0.max(0.001));
+        station.machine = machine;
+        station.bindings = bindings;
+        station.fault = None;
+        station.device.set_running(true);
+        self.cold_start(at);
+        self.events.push(&config.name, "program", "reloaded");
+        Ok(sources.warnings)
+    }
+
+    /// A device's program variables, or the world's when `at` is `None`.
+    pub fn variables(&self, at: Option<usize>) -> Vec<(String, Value)> {
+        let machine = match at {
+            Some(at) => self.stations[at].machine.as_ref(),
+            None => self.world.as_ref().map(|w| &w.machine),
+        };
+        machine.map(Machine::variables).unwrap_or_default()
+    }
+
+    /// One variable, named as [`Runtime::variables`] names it.
+    pub fn watch(&self, at: Option<usize>, path: &str) -> Option<Value> {
+        let machine = match at {
+            Some(at) => self.stations[at].machine.as_ref(),
+            None => self.world.as_ref().map(|w| &w.machine),
+        };
+        machine?.watch(path)
+    }
+
+    /// Stores a value in a variable of a device's programs, or of the world's.
+    pub fn poke(&mut self, at: Option<usize>, path: &str, value: Value) -> Result<(), String> {
+        let machine = match at {
+            Some(at) => self.stations[at].machine.as_mut(),
+            None => self.world.as_mut().map(|w| &mut w.machine),
+        };
+        let machine = machine.ok_or("there is no program there")?;
+        machine.poke(path, value)
+    }
+
+    /// The world's program files.
+    pub fn world_programs(&self) -> Vec<PathBuf> {
+        self.world
+            .as_ref()
+            .map(|w| w.config.programs.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// The next moment of a cycle: one period after the last, or now, if the thread fell behind.
+fn later(next: f64, period: f64, now: f64) -> f64 {
+    let after = next + period;
+    if after < now { now } else { after }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_types() {
+        assert_eq!(
+            direct_type(1, false, None),
+            Ok((DataType::Uint16, Type::UINT))
+        );
+        assert_eq!(
+            direct_type(2, false, Some(&Type::Real)),
+            Ok((DataType::Float32, Type::Real))
+        );
+        assert_eq!(
+            direct_type(2, false, Some(&Type::DINT)),
+            Ok((DataType::Int32, Type::DINT))
+        );
+        assert!(direct_type(1, false, Some(&Type::Real)).is_err());
+        assert_eq!(direct_type(1, true, None), Ok((DataType::Bool, Type::Bool)));
+        assert!(direct_type(1, true, Some(&Type::INT)).is_err());
+    }
+
+    #[test]
+    fn tasks_run_at_their_interval() {
+        let programs = [
+            ProgramInfo {
+                name: "a".into(),
+                program: "A".into(),
+                interval_ms: None,
+            },
+            ProgramInfo {
+                name: "b".into(),
+                program: "B".into(),
+                interval_ms: Some(100),
+            },
+        ];
+        assert_eq!(period(None, &programs, 0.02), 20.0);
+        assert_eq!(period(Some(0.05), &programs, 0.02), 50.0);
+        let mut tasks = Tasks::new(&programs);
+        let runs: Vec<(bool, bool)> = (0..6)
+            .map(|n| f64::from(n) * 50.0)
+            .map(|now| (tasks.due(0, now, 50.0), tasks.due(1, now, 50.0)))
+            .collect();
+        assert_eq!(runs.iter().filter(|(a, _)| *a).count(), 6);
+        assert_eq!(
+            runs.iter().map(|(_, b)| *b).collect::<Vec<_>>(),
+            [true, false, true, false, true, false]
+        );
+    }
+
+    #[test]
+    fn a_late_thread_does_not_catch_up_in_a_burst() {
+        assert_eq!(later(100.0, 50.0, 120.0), 150.0);
+        assert_eq!(later(100.0, 50.0, 400.0), 400.0);
+    }
+}

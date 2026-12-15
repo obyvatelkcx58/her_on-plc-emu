@@ -1,0 +1,68 @@
+# The pump house ventilation, a ladder program (plcopen/ventilation.xml) on the auxiliary
+# controller.
+
+[scenario]
+name = "pump house ventilation, in ladder logic"
+site = "../site.toml"
+device = "vent"
+
+[[step]]
+name = "cool, the fan stands still"
+wait = "0.5s"
+expect = ["fanRun == FALSE", "roomTemp == 20 ± 0.5", "fanStarts == 0", "fanFault == FALSE"]
+
+[[step]]
+name = "above 30 °C it starts"
+world = { ROOM_C = 33.0 }
+within = "1s"
+expect = ["fanRun == TRUE", "fanStarts == 1"]
+
+[[step]]
+name = "it runs on down to 27 °C"
+world = { ROOM_C = 27.5 }
+wait = "0.5s"
+expect = ["fanRun == TRUE"]
+
+[[step]]
+name = "and stops below"
+within = "10s"
+expect = ["fanRun == FALSE", "roomTemp < 27"]
+
+[[step]]
+name = "on demand it runs whatever the temperature"
+write = { fanManual = true }
+within = "1s"
+expect = ["fanRun == TRUE", "fanStarts == 2"]
+
+[[step]]
+name = "but never with its motor protection tripped"
+world = { FAN_BROKEN = true }
+within = "1s"
+expect = ["fanFault == TRUE", "fanRun == FALSE"]
+
+[[step]]
+name = "repaired, and back to the thermostat"
+world = { FAN_BROKEN = false }
+write = { fanManual = false }
+within = "1s"
+expect = ["fanFault == FALSE", "fanRun == FALSE"]
+
+[[step]]
+name = "above 45 °C the alarm latches"
+world = { ROOM_C = 47.0 }
+within = "1s"
+expect = ["overTempAlarm == TRUE", "fanRun == TRUE"]
+
+[[step]]
+name = "an acknowledgement while it is still hot does not clear it, and reads back 0"
+world = { ROOM_C = 47.0 }
+write = { alarmAck = true }
+wait = "0.3s"
+expect = ["overTempAlarm == TRUE", "alarmAck == FALSE"]
+
+[[step]]
+name = "cooler, an acknowledgement clears it"
+world = { ROOM_C = 35.0 }
+write = { alarmAck = true }
+within = "1s"
+expect = ["overTempAlarm == FALSE"]

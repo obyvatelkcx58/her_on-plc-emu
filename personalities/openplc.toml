@@ -1,0 +1,46 @@
+# The OpenPLC runtime's Modbus server, with its default layout.
+
+name = "openplc"
+description = "OpenPLC runtime style: %QX coils, %IX discrete inputs, %IW input registers; the holding registers hold %QW from 0, %MW from 1024, %MD from 2048 and %ML from 4096. A program written for OpenPLC is at the addresses it has there."
+references = [
+    "OpenPLC documentation, Modbus slave and PLC addressing: https://openplcproject.github.io/reference/modbus-slave",
+]
+byte_order = "ABCD"
+scan = "20ms"
+functions = [1, 2, 3, 4, 5, 6, 15, 16]
+
+[addressing]
+words = 8192
+bits = 8192
+unmapped_read = "illegal-address"
+unmapped_write = "illegal-address"
+read_only_write = "accept"
+range_write = "accept"       # memory knows no ranges: the program checks them
+
+[timing]
+delay = "1ms"                # assumed
+jitter = "2ms"               # assumed
+answer = "immediate"         # the server has threads of its own and locks the image for a moment
+scan_jitter = "2ms"          # assumed
+
+[iec."%QX"]
+area = "coil"
+bits_per_index = 8
+[iec."%IX"]
+area = "discrete-input"
+bits_per_index = 8
+[iec."%IW"]
+area = "input-register"
+[iec."%QW"]
+area = "holding-register"
+[iec."%MW"]
+area = "holding-register"
+base = 1024
+[iec."%MD"]
+area = "holding-register"
+base = 2048
+step = 2
+[iec."%ML"]
+area = "holding-register"
+base = 4096
+step = 4

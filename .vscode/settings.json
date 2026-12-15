@@ -1,0 +1,79 @@
+{
+    "[rust]": {
+        "editor.defaultFormatter": "rust-lang.rust-analyzer",
+        "editor.formatOnSave": true,
+        "editor.semanticHighlighting.enabled": false
+    },
+    "[toml]": {
+        "editor.defaultFormatter": "tamasfe.even-better-toml",
+        "editor.formatOnSave": true
+    },
+    "chat.editor.fontFamily": "Ubuntu Sans Mono, Consolas, Cascadia Code",
+    "chat.fontFamily": "Ubuntu Sans Mono, Consolas, Cascadia Code",
+    "debug.console.fontFamily": "Ubuntu Sans Mono, Consolas, Cascadia Code",
+    "editor.codeLensFontFamily": "Ubuntu Sans Mono, Consolas, Cascadia Code",
+    "editor.folding": false,
+    "editor.foldingImportsByDefault": false,
+    "editor.fontFamily": "Ubuntu Sans Mono, Consolas, Cascadia Code",
+    "editor.fontLigatures": true,
+    "editor.fontSize": 13,
+    "editor.inlayHints.fontFamily": "Ubuntu Sans Mono, Consolas, Cascadia Code",
+    "editor.inlineSuggest.fontFamily": "Ubuntu Sans Mono, Consolas, Cascadia Code",
+    "editor.snippetSuggestions": "top",
+    "editor.tabCompletion": "on",
+    "explorer.compactFolders": false,
+    "files.associations": {
+        "version": "plaintext"
+    },
+    "files.watcherExclude": {
+        "**/.python/**": true,
+        "**/.tools/**": true,
+        "**/target/**": true
+    },
+    "lldb.consoleMode": "commands",
+    "lldb.dereferencePointers": true,
+    "lldb.displayFormat": "auto",
+    "lldb.showDisassembly": "never",
+    "markdown.preview.fontFamily": "Ubuntu Sans Mono, Consolas, Cascadia Code",
+    "notebook.markup.fontFamily": "Ubuntu Sans Mono, Consolas, Cascadia Code",
+    "notebook.output.fontFamily": "Ubuntu Sans Mono, Consolas, Cascadia Code",
+    "rust-analyzer.cachePriming.enable": true,
+    "rust-analyzer.cachePriming.numThreads": 2,
+    "rust-analyzer.cargo.allTargets": true,
+    "rust-analyzer.cargo.buildScripts.enable": true,
+    "rust-analyzer.cargo.extraEnv": {
+        "CARGO_BUILD_JOBS": "2"
+    },
+    "rust-analyzer.cargo.features": "all",
+    "rust-analyzer.check.command": "clippy",
+    "rust-analyzer.linkedProjects": [
+        "Cargo.toml"
+    ],
+    "rust-analyzer.numThreads": 2,
+    "rust-analyzer.procMacro.attributes.enable": true,
+    "rust-analyzer.procMacro.enable": true,
+    "rust-analyzer.rustup.toolchain": "1.93.1",
+    "scm.inputFontFamily": "Ubuntu Sans Mono, Consolas, Cascadia Code",
+    "terminal.integrated.fontFamily": "Ubuntu Sans Mono, Consolas, Cascadia Mono",
+    "terminal.integrated.fontLigatures.enabled": true,
+    "terminal.integrated.fontSize": 13,
+    "terminal.integrated.fontWeight": "400",
+    "terminal.integrated.fontWeightBold": "550",
+    "workbench.colorCustomizations": {
+        "[Default Dark+]": {
+            "editorHoverWidget.background": "#1e1e1e",
+            "editorHoverWidget.border": "#3c3c3c",
+            "editorHoverWidget.foreground": "#d4d4d4",
+            "editorHoverWidget.statusBarBackground": "#252526"
+        },
+        "[Default Light+]": {
+            "editorHoverWidget.background": "#ffffff",
+            "editorHoverWidget.border": "#d0d7de",
+            "editorHoverWidget.foreground": "#1f2328",
+            "editorHoverWidget.statusBarBackground": "#f6f8fa"
+        }
+    },
+    "workbench.iconTheme": "material-icon-theme",
+    "workbench.tree.indent": 24,
+    "workbench.tree.renderIndentGuides": "always"
+}

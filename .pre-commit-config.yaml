@@ -1,0 +1,49 @@
+default_install_hook_types:
+  - pre-commit
+  - commit-msg
+  - pre-push
+default_stages:
+  - pre-commit
+  - pre-push
+  - manual
+default_language_version:
+    python: "3"
+exclude: ^target/
+repos:
+- repo: https://github.com/pre-commit/pre-commit-hooks
+  rev: v5.0.0
+  hooks:
+  - id: check-case-conflict
+  - id: check-json
+    # VS Code settings are JSON with comments.
+    exclude: ^\.vscode/
+  - id: check-shebang-scripts-are-executable
+  - id: check-toml
+  - id: check-xml
+  - id: check-yaml
+  - id: end-of-file-fixer
+  - id: mixed-line-ending
+    args: ["--fix=lf"]
+  - id: no-commit-to-branch
+    args: ["--branch", "main", "--branch", "develop", "--branch", "master"]
+  - id: trailing-whitespace
+- repo: https://github.com/commitizen-tools/commitizen
+  rev: v4.1.0
+  hooks:
+  - id: commitizen
+    stages:
+    - commit-msg
+- repo: https://github.com/zricethezav/gitleaks
+  rev: v8.19.2
+  hooks:
+  - id: gitleaks
+    stages: [pre-push]
+- repo: local
+  hooks:
+  # rustfmt.toml has options of nightly rustfmt only.
+  - id: cargo-fmt
+    name: cargo +nightly fmt
+    entry: cargo +nightly fmt --all -- --check
+    language: system
+    types: [rust]
+    pass_filenames: false

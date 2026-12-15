@@ -1,0 +1,55 @@
+# Beckhoff TwinCAT with the Modbus TCP server (TF6250), in its default configuration.
+#
+# Documented (see `references`): holding registers 0x3000 to 0x5FFF are the PLC memory area
+# (%MW0 on), 0x6000 to 0x7FFF the PLC data area, and 0x8000 to 0x80FF of each of the four areas
+# an array of 256 the program declares (mb_Output_Registers, mb_Input_Registers, mb_Output_Coils,
+# mb_Input_Coils).
+# Assumed: everything else. What is below 0x3000 depends on the version (in TwinCAT 2, the
+# process image). `plc-emu probe` times a real controller.
+
+name = "beckhoff-twincat"
+description = "Beckhoff TwinCAT style with the Modbus TCP server in its default configuration: the PLC memory area %MW starts at holding register 12288 (0x3000); 32-bit values low word first; the server is a service beside the runtime and answers on its own."
+references = [
+    "Beckhoff Information System, TF6250 TwinCAT 3 Modbus TCP, Default Configuration: https://infosys.beckhoff.com/content/1033/tf6250_tc3_modbus_tcp/192746507.html",
+]
+byte_order = "CDAB"
+scan = "10ms"                # assumed
+functions = [1, 2, 3, 4, 5, 6, 15, 16, 23]
+
+[addressing]
+words = 33024                # up to 0x80FF
+bits = 33024
+unmapped_read = "illegal-address"
+unmapped_write = "illegal-address"
+read_only_write = "accept"
+range_write = "accept"       # memory knows no ranges: the program checks them
+
+[connections]
+max = 8                      # assumed
+
+[timing]
+delay = "3ms"                # assumed
+jitter = "5ms"               # assumed
+answer = "immediate"         # assumed: the server is a service beside the runtime
+scan_jitter = "1ms"          # assumed
+
+[iec."%QW"]
+area = "holding-register"
+[iec."%MW"]
+area = "holding-register"
+base = 12288
+[iec."%MD"]
+area = "holding-register"
+base = 12288
+step = 2
+[iec."%MX"]
+area = "holding-register"
+base = 12288
+[iec."%IW"]
+area = "input-register"
+[iec."%QX"]
+area = "coil"
+bits_per_index = 8
+[iec."%IX"]
+area = "discrete-input"
+bits_per_index = 8

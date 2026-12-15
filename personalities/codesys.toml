@@ -1,0 +1,38 @@
+# A CODESYS V3 controller with the Modbus TCP server device, on a little-endian target: WAGO PFC,
+# Schneider M241/M251 and many others.
+#
+# Every value here is an assumption from general knowledge of the product: no document was
+# checked, and the real mapping is whatever the project's I/O mapping says. `plc-emu probe`
+# fingerprints and times a real controller.
+
+name = "codesys"
+description = "CODESYS V3 style with the Modbus TCP server device: holding registers are the program's inputs (%IW), input registers its outputs (%QW), 32-bit values low word first. An assumption throughout: the real mapping is whatever the project's I/O mapping says."
+byte_order = "CDAB"
+scan = "20ms"
+functions = [1, 2, 3, 4, 5, 6, 15, 16, 23]
+
+[addressing]
+unmapped_read = "illegal-address"
+unmapped_write = "illegal-address"
+read_only_write = "accept"
+range_write = "accept"       # memory knows no ranges: the program checks them
+
+[connections]
+max = 8
+
+[timing]
+delay = "1ms"
+jitter = "2ms"
+answer = "end-of-scan"       # the Modbus server device runs in the bus cycle task
+scan_jitter = "2ms"
+
+[iec."%IW"]
+area = "holding-register"    # what a master writes is the program's input
+[iec."%QW"]
+area = "input-register"      # what the program outputs, a master reads
+[iec."%IX"]
+area = "coil"
+bits_per_index = 8
+[iec."%QX"]
+area = "discrete-input"
+bits_per_index = 8
