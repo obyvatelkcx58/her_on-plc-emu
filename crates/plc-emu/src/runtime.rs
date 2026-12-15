@@ -1416,6 +1416,102 @@ mod tests {
         assert_eq!(*ticks.borrow(), 11);
     }
 
+    const ARRAYS: &str = r#"
+        [points]
+        total = { address = 40001, type = "float32" }
+        cells = { address = 40101, type = "uint16", scale = 0.001, unit = "V", count = 4 }
+        temps = { address = 40201, type = "int16", count = [2, 3], stride = [10, 2], first = 0 }
+        status = { address = 40301, type = "uint16", count = 3 }
+        names = { address = 40401, type = "string", length = 4, count = 2 }
+
+        [bits]
+        fault = { source = "status", bits = 0, alarm = true }
+    "#;
+
+    #[test]
+    fn a_program_sees_the_arrays_of_its_map_and_of_its_memory() {
+        let program = "PROGRAM Main
+            VAR
+                i, j : INT;
+                copy : ARRAY[1..4] OF LREAL;
+                log AT %MW500 : ARRAY[0..3] OF INT := [7, 8, 9];
+                wide AT %MD300 : ARRAY[1..2] OF REAL;
+                flags AT %MX700.14 : ARRAY[0..3] OF BOOL;
+                outs AT %QX1.0 : ARRAY[0..9] OF BOOL;
+            END_VAR
+            FOR i := 1 TO 4 DO
+                cells[i] := cells[i] + INT_TO_LREAL(i) / 10.0;
+            END_FOR;
+            copy := cells;
+            total := copy[1] + copy[2] + copy[3] + copy[4];
+            FOR i := 0 TO 1 DO
+                FOR j := 0 TO 2 DO
+                    temps[i, j] := i * 10 + j;
+                END_FOR;
+            END_FOR;
+            status[2] := 1;
+            fault[3] := fault[2];
+            names[2] := 'AB';
+            log[3] := log[0] + log[1];
+            wide[2] := 1.5;
+            flags[1] := TRUE;
+            flags[2] := flags[1];
+            outs[9] := TRUE;
+            END_PROGRAM";
+        let reader = "PROGRAM Reader VAR seen : LREAL; END_VAR
+            seen := PLC.cells[2] + INT_TO_LREAL(PLC.temps[1, 2]);
+            END_PROGRAM";
+        let text = r#"
+            [[devices]]
+            name = "plc"
+            maps = ["map.toml"]
+            programs = ["main.st"]
+            scan = "100ms"
+            initial = { cells = 3.0 }
+            access = { cells = "read-write" }
+
+            [[devices]]
+            name = "reader"
+            programs = ["reader.st"]
+            scan = "100ms"
+        "#;
+        let files = [("map.toml", ARRAYS), ("main.st", program), ("reader.st", reader)];
+        let mut runtime = Runtime::simulated(&site("arrays", &files, text)).unwrap();
+        runtime.advance(100.0);
+        let device = runtime.stations[0].device.clone();
+        assert_eq!(device.tags().len(), 1 + 4 + 6 + 3 + 2 + 3);
+        let get = |name: &str| device.image().scalar(device.tag(name).unwrap());
+        let holding = |register, count| device.image().words(Area::HoldingRegister, register, count);
+        assert_eq!(holding(101, 4), [3100, 3200, 3300, 3400]);
+        assert_eq!(get("cells[3]"), Scalar::Number(3.3));
+        assert_eq!(get("total"), Scalar::Number(13.0));
+        // The second row of temps is 10 registers after the first, its values 2 apart.
+        assert_eq!(get("temps[1,2]"), Scalar::Number(12.0));
+        assert_eq!(holding(211, 5), [10, 0, 11, 0, 12]);
+        assert_eq!(holding(301, 3), [0, 1, 1]);
+        assert_eq!(get("fault[2]"), Scalar::Number(1.0));
+        assert_eq!(get("names[2]"), Scalar::Text("AB".into()));
+        assert_eq!(holding(500, 4), [7, 8, 9, 15]);
+        assert_eq!(holding(600, 4), [0, 0, 0x3FC0, 0]);
+        assert_eq!(holding(700, 2), [0x8000, 0x0001]);
+        assert_eq!(device.image().words(Area::Coil, 8, 10)[9], 1);
+        // A master writes an element as any other value; the other device read two of them.
+        assert_eq!(device.write(Area::HoldingRegister, 102, &[4000]), Ok(()));
+        assert_eq!(get("cells[2]"), Scalar::Number(4.0));
+        runtime.advance(100.0);
+        assert_eq!(runtime.watch(Some(1), "Reader.seen"), Some(Value::Real(4.1 + 12.0)));
+
+        let refused = |declaration: &str| {
+            let program = format!("PROGRAM Main VAR {declaration} END_VAR END_PROGRAM");
+            let files = [("map.toml", ARRAYS), ("main.st", program.as_str()), ("reader.st", reader)];
+            let error = Runtime::simulated(&site("arrays-refused", &files, text)).unwrap_err();
+            format!("{error:#}")
+        };
+        assert!(refused("a AT %MW10 : ARRAY[0..3] OF REAL;").contains("does not fit"));
+        assert!(refused("a AT %MW65530 : ARRAY[0..9] OF INT;").contains("past the end"));
+        assert!(refused("a AT %MX10.0 : ARRAY[0..3] OF INT;").contains("a bit holds a BOOL"));
+    }
+
     #[test]
     fn a_heartbeat_keeps_its_period_whatever_the_scans_do() {
         let program = "PROGRAM Main VAR beat : HeartbeatCounter; END_VAR beat(); END_PROGRAM";
