@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `map_keys` in a site: the keys its maps carry for another program, taken in silence.
 - Durations in microseconds and nanoseconds (`0.08us`, `60ns`).
 - The REST API shows the instructions of a device's last scan and how long it takes on the hardware.
+- `plc_emu::cli`: the command line as a library, and `main_as`, which runs it under the name and version of another binary.
 
 ### Changed
 

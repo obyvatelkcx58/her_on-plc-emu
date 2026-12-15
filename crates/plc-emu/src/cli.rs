@@ -1,0 +1,431 @@
+//! The command line of `plc-emu`: run a site of emulated controllers, check one, probe a real
+//! controller, convert PLCopen XML, run scenario tests. [`main`] is the binary's; [`main_as`] runs
+//! the same under the name and version of another binary.
+
+use std::{
+    net::{SocketAddr, ToSocketAddrs},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
+use plc_emu_core::{Personality, duration::parse_duration};
+use plc_emu_st::{Machine, NoHost};
+
+use crate::{
+    launch::{Bind, Running},
+    runtime::Runtime,
+    scenario,
+    site::Site,
+    sources::Sources,
+};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "plc-emu",
+    version,
+    about = "A PLC emulator: IEC 61131-3 programs, vendor personalities, Modbus TCP"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run a site: its devices on the network, their programs, the world, the REST API.
+    Run {
+        /// The site file.
+        site: PathBuf,
+        /// Where the REST API listens, instead of what the site says.
+        #[arg(long)]
+        http: Option<String>,
+    },
+    /// Read a site, or program files (.st, PLCopen .xml), and say what is wrong. Runs nothing.
+    Check {
+        /// A site file, or program files.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Ask a real controller how it behaves on the wire, with reads only (functions 1, 2, 3, 4,
+    /// 17 and 43): what it knows, how much a request may ask, what is past its memory, how long
+    /// an answer takes and whether it waits for the end of the scan.
+    Probe {
+        /// Its address, such as 192.168.1.10 or 192.168.1.10:502.
+        address: String,
+        /// The unit id to ask.
+        #[arg(long, default_value_t = 1)]
+        unit: u8,
+        /// A holding register that exists: the timed reads ask for it.
+        #[arg(long, default_value_t = 0)]
+        register: u16,
+        /// How many requests each timed series has.
+        #[arg(long, default_value_t = 200)]
+        samples: u32,
+        /// How long to wait for an answer.
+        #[arg(long, default_value = "2s")]
+        timeout: String,
+        /// A holding register whose value changes, to see how often it does.
+        #[arg(long)]
+        watch: Option<u16>,
+        /// How long to watch it.
+        #[arg(long, default_value = "10s")]
+        watch_for: String,
+        /// How many connections to open at once, to find the limit; 0 leaves the test out. On a
+        /// controller in service, this may lock another master out for a moment.
+        #[arg(long, default_value_t = 0)]
+        connections: u32,
+        /// Write the draft of a personality that behaves as the probe saw to this file.
+        #[arg(long)]
+        draft: Option<PathBuf>,
+    },
+    /// List the built-in personalities, or print one.
+    Personalities {
+        /// The one to print.
+        name: Option<String>,
+    },
+    /// List the libraries of function blocks built into the emulator, or print one. A site
+    /// runs one as `lib:NAME`.
+    Libraries {
+        /// The one to print.
+        name: Option<String>,
+    },
+    /// Print the Structured Text a PLCopen XML file (ladder, FBD, ST) converts to.
+    Convert {
+        /// The PLCopen XML file.
+        file: PathBuf,
+        /// Write it here instead.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Run scenario tests: each starts its site on free ports and checks it through Modbus.
+    Test {
+        /// The scenario files.
+        #[arg(required = true)]
+        scenarios: Vec<PathBuf>,
+    },
+}
+
+/// Runs the command line of `plc-emu`.
+pub fn main() -> ExitCode {
+    run_cli(Cli::command())
+}
+
+/// Runs the command line of `plc-emu` under the name and version of another binary: that of a
+/// project which ships the emulator with sites of its own. `--version` names the engine's version
+/// too.
+///
+/// ```no_run
+/// fn main() -> std::process::ExitCode {
+///     plc_emu::cli::main_as(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+/// }
+/// ```
+pub fn main_as(name: &'static str, version: &str) -> ExitCode {
+    // clap holds the strings of a command for as long as the program runs.
+    let version: &'static str =
+        Box::leak(format!("{version} (plc-emu {})", env!("CARGO_PKG_VERSION")).into_boxed_str());
+    run_cli(Cli::command().name(name).bin_name(name).version(version))
+}
+
+fn run_cli(command: clap::Command) -> ExitCode {
+    let cli = match Cli::from_arg_matches(&command.get_matches()) {
+        Ok(cli) => cli,
+        Err(error) => error.exit(),
+    };
+    let quiet = matches!(
+        cli.command,
+        Command::Test { .. } | Command::Check { .. } | Command::Convert { .. }
+    );
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new(if quiet { "warn" } else { "info" })
+    });
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .init();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(cli.command)) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(command: Command) -> Result<ExitCode> {
+    match command {
+        Command::Run { site, http } => serve(&site, http).await,
+        Command::Check { files } => check(&files),
+        Command::Probe {
+            address,
+            unit,
+            register,
+            samples,
+            timeout,
+            watch,
+            watch_for,
+            connections,
+            draft,
+        } => {
+            let target = target(&address)?;
+            let options = plc_emu_modbus::Options {
+                unit,
+                address: register,
+                samples: samples.max(1),
+                timeout: Duration::from_secs_f64(parse_duration(&timeout).map_err(|e| anyhow!(e))?),
+                watch,
+                watch_for: Duration::from_secs_f64(
+                    parse_duration(&watch_for).map_err(|e| anyhow!(e))?,
+                ),
+                connections,
+            };
+            eprintln!("probing {target}, unit {unit}, with reads only ...");
+            let report = plc_emu_modbus::probe(target, &options).await;
+            println!("{report}");
+            if let Some(path) = draft {
+                std::fs::write(&path, report.personality())
+                    .with_context(|| format!("writing {}", path.display()))?;
+                println!(
+                    "A draft personality is in {}: check it before you use it.",
+                    path.display()
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Personalities { name } => {
+            match name {
+                Some(name) => {
+                    let personality = Personality::builtin(&name)
+                        .ok_or_else(|| anyhow!("{name} is not a built-in personality"))?;
+                    println!("{}", toml::to_string(&personality)?);
+                }
+                None => {
+                    for name in Personality::builtins() {
+                        let personality = Personality::builtin(name).expect("built in");
+                        let aliases = Personality::aliases(name);
+                        let also = if aliases.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (also {})", aliases.join(", "))
+                        };
+                        println!("{name}{also}\n    {}\n", personality.description);
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Libraries { name } => {
+            match name {
+                Some(name) => {
+                    let text = crate::sources::library(&name).ok_or_else(|| {
+                        anyhow!(
+                            "{name} is not a built-in library: there is {}",
+                            crate::sources::libraries().join(", ")
+                        )
+                    })?;
+                    print!("{text}");
+                }
+                None => {
+                    for name in crate::sources::libraries() {
+                        let text = crate::sources::library(name).expect("built in");
+                        let blocks: Vec<&str> = text
+                            .lines()
+                            .filter_map(|line| {
+                                line.strip_prefix("FUNCTION_BLOCK ")
+                                    .or_else(|| line.strip_prefix("FUNCTION "))
+                            })
+                            .map(|rest| rest.split([' ', ':']).next().unwrap_or(rest))
+                            .collect();
+                        println!("lib:{name}\n    {}\n", blocks.join(", "));
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Convert { file, output } => {
+            let xml = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let converted = plc_emu_plcopen::to_st(&xml, &file.display().to_string())
+                .map_err(|e| anyhow!(e))?;
+            for warning in &converted.warnings {
+                eprintln!("warning: {warning}");
+            }
+            match output {
+                Some(path) => std::fs::write(&path, &converted.st)
+                    .with_context(|| format!("writing {}", path.display()))?,
+                None => print!("{}", converted.st),
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Test { scenarios } => {
+            let mut passed = 0;
+            let mut failed = Vec::new();
+            for path in &scenarios {
+                match scenario::run(path).await {
+                    Ok(outcome) => {
+                        passed += outcome.passed;
+                        failed.extend(outcome.failed);
+                    }
+                    Err(error) => failed.push(format!("{}: {error:#}", path.display())),
+                }
+            }
+            println!("\n{passed} steps passed, {} failed", failed.len());
+            for failure in &failed {
+                println!("  {failure}");
+            }
+            Ok(if failed.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+    }
+}
+
+/// An address with the Modbus port if it gives none.
+fn target(text: &str) -> Result<SocketAddr> {
+    let with_port = if text.contains(':') {
+        text.to_owned()
+    } else {
+        format!("{text}:502")
+    };
+    with_port
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| anyhow!("{text} names no address"))
+}
+
+async fn serve(path: &Path, http: Option<String>) -> Result<ExitCode> {
+    let mut site = Site::load(path)?;
+    if let Some(http) = http {
+        site.http = Some(target(&http)?);
+    }
+    for note in &site.notes {
+        tracing::warn!("{note}");
+    }
+    let running = Running::start(&site, Bind::AsConfigured).await?;
+    {
+        let runtime = running.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        for warning in &runtime.warnings {
+            tracing::warn!("{warning}");
+        }
+        println!(
+            "{} ({} devices{})",
+            site.name,
+            running.devices.len(),
+            if site.world.is_some() {
+                ", a world"
+            } else {
+                ""
+            }
+        );
+        for (reach, station) in running.devices.iter().zip(&runtime.stations) {
+            let address = reach.address.map_or("not on the network".to_owned(), |a| {
+                format!("{a} unit {}", reach.unit_id)
+            });
+            println!(
+                "  {:<16} {:<28} {:<18} scan {} ms, {} programs",
+                reach.name,
+                address,
+                reach.device.personality().name,
+                station.period_ms(),
+                station.programs().len()
+            );
+        }
+        if let Some(http) = running.http {
+            println!("REST API at http://{http}/api/devices");
+        }
+    }
+    tokio::signal::ctrl_c().await?;
+    println!("stopping");
+    drop(running);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn check(files: &[PathBuf]) -> Result<ExitCode> {
+    let sites: Vec<&PathBuf> = files
+        .iter()
+        .filter(|f| f.extension().is_some_and(|e| e == "toml"))
+        .collect();
+    let programs: Vec<&PathBuf> = files
+        .iter()
+        .filter(|f| f.extension().is_none_or(|e| e != "toml"))
+        .collect();
+    for path in sites {
+        let site = Site::load(path)?;
+        let runtime = Runtime::build(&site)?;
+        let devices = runtime.stations.len();
+        let plural = if devices == 1 { "" } else { "s" };
+        println!(
+            "{}: {devices} device{plural}, every map and program builds",
+            path.display()
+        );
+        for station in &runtime.stations {
+            let programs: Vec<String> = station
+                .programs()
+                .iter()
+                .map(|p| match p.interval_ms {
+                    Some(ms) => format!("{} every {ms} ms", p.name),
+                    None => p.name.clone(),
+                })
+                .collect();
+            println!(
+                "  {:<16} {:<18} {} values, scan {} ms, programs: {}",
+                station.config.name,
+                station.device.personality().name,
+                station.device.tags().len(),
+                station.period_ms(),
+                if programs.is_empty() {
+                    "none".into()
+                } else {
+                    programs.join(", ")
+                }
+            );
+            for note in station.device.notes() {
+                println!("    note: {note}");
+            }
+        }
+        for note in &site.notes {
+            println!("  note: {note}");
+        }
+        for warning in &runtime.warnings {
+            println!("  warning: {warning}");
+        }
+    }
+    if !programs.is_empty() {
+        let mut sources = Sources::default();
+        let mut units = Vec::new();
+        for path in &programs {
+            units.push(sources.load(path)?);
+        }
+        let refs: Vec<&plc_emu_st::Unit> = units.iter().map(|u| u.as_ref()).collect();
+        let machine = Machine::build(&refs, &[], &mut NoHost::default()).map_err(|e| {
+            anyhow!("{e}\n(a name from a register map, or a direct address, needs the device: check the site file instead)")
+        })?;
+        let names: Vec<String> = machine.programs().iter().map(|p| p.name.clone()).collect();
+        println!(
+            "{} files build: programs {}",
+            programs.len(),
+            names.join(", ")
+        );
+        for warning in &sources.warnings {
+            println!("  warning: {warning}");
+        }
+    }
+    if files.is_empty() {
+        bail!("nothing to check");
+    }
+    Ok(ExitCode::SUCCESS)
+}

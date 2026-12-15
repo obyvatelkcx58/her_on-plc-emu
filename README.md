@@ -375,6 +375,18 @@ clone, `make pre-commit-install` installs the hooks of `.pre-commit-config.yaml`
 The dependencies: tokio, tokio-modbus, axum, clap, serde, serde_json, toml, thiserror, anyhow,
 tracing, tracing-subscriber and roxmltree.
 
+A project that keeps its own sites in a repository of its own can ship the emulator under its own
+name. It needs a binary crate with `plc-emu` as a dependency (by path, or git) whose `main` runs
+the command line, unchanged:
+
+```rust
+fn main() -> std::process::ExitCode {
+    plc_emu::cli::main_as(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+}
+```
+
+Its `--version` gives its own version and the engine's, such as `0.1.0 (plc-emu 0.2.0)`.
+
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how to change it and [CHANGELOG.md](CHANGELOG.md) for
 what changed.
 
