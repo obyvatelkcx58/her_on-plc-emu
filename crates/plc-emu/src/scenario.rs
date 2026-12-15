@@ -60,7 +60,7 @@ use plc_emu_core::{Area, DataType, Scalar, Seconds, Tag, codec, map::parse_addre
 use plc_emu_st::Value;
 use serde::Deserialize;
 use tokio_modbus::{
-    ExceptionCode, Slave,
+    Slave,
     client::{Context, Reader as _, Writer as _, tcp},
 };
 
@@ -172,6 +172,8 @@ impl std::fmt::Display for Refused {
             Refused::Exception(3) => "illegal-value",
             Refused::Exception(4) => "device-failure",
             Refused::Exception(6) => "busy",
+            Refused::Exception(10) => "gateway-path-unavailable",
+            Refused::Exception(11) => "gateway-target-failed",
             Refused::Exception(code) => return write!(f, "exception {code:02X}"),
             Refused::NoAnswer => "no-answer",
         })
@@ -187,6 +189,8 @@ fn refusal(name: &str) -> Option<Refused> {
             "illegal-value" | "illegal-data-value" => Refused::Exception(3),
             "device-failure" | "server-device-failure" => Refused::Exception(4),
             "busy" | "server-device-busy" => Refused::Exception(6),
+            "gateway-path-unavailable" => Refused::Exception(10),
+            "gateway-target-failed" => Refused::Exception(11),
             "no-answer" => Refused::NoAnswer,
             _ => return None,
         },
@@ -470,9 +474,9 @@ impl Run<'_> {
         area: Area,
         register: u16,
         count: u16,
-    ) -> Result<Vec<u16>> {
+    ) -> Result<Cells> {
+        let wait = self.timeout;
         let client = self.client(device).await?;
-        let wait = Duration::from_secs(5);
         let answer = match area {
             Area::Coil => tokio::time::timeout(wait, client.read_coils(register, count))
                 .await
@@ -489,35 +493,42 @@ impl Run<'_> {
                 tokio::time::timeout(wait, client.read_holding_registers(register, count)).await
             }
         };
+        let address = area.address(register);
         match answer {
+            // The answer may still come: on this connection it would be taken for the next one's.
             Err(_) => {
                 self.clients.remove(device);
-                bail!(
-                    "{device} did not answer a read of {} in 5 s",
-                    area.address(register)
-                )
+                Ok(Err((
+                    Refused::NoAnswer,
+                    format!(
+                        "{device} did not answer a read of {address} in {} s",
+                        wait.as_secs_f64()
+                    ),
+                )))
             }
             Ok(Err(error)) => {
                 self.clients.remove(device);
-                bail!("reading {} of {device}: {error}", area.address(register))
+                bail!("reading {address} of {device}: {error}")
             }
-            Ok(Ok(Err(code))) => bail!(
-                "reading {} of {device}: {}",
-                area.address(register),
-                exception_name(code)
-            ),
-            Ok(Ok(Ok(words))) => Ok(words),
+            Ok(Ok(Err(code))) => {
+                let refused = Refused::Exception(u8::from(code));
+                Ok(Err((
+                    refused,
+                    format!("reading {address} of {device}: {refused}"),
+                )))
+            }
+            Ok(Ok(Ok(words))) => Ok(Ok(words)),
         }
     }
 
-    /// Writes cells through Modbus; the exception, if the device refuses.
+    /// Writes cells through Modbus; how the device turns the write down, if it does.
     async fn write(
         &mut self,
         device: &str,
         area: Area,
         register: u16,
         cells: &[u16],
-    ) -> Result<Option<u8>> {
+    ) -> Result<Option<Refused>> {
         let single = self
             .running
             .device(device)
@@ -526,8 +537,8 @@ impl Run<'_> {
                 .running
                 .device(device)
                 .is_some_and(|d| d.device.personality().supports(16));
+        let wait = self.timeout;
         let client = self.client(device).await?;
-        let wait = Duration::from_secs(5);
         let answer = match area {
             Area::Coil if cells.len() == 1 => {
                 tokio::time::timeout(wait, client.write_single_coil(register, cells[0] != 0)).await
@@ -547,33 +558,33 @@ impl Run<'_> {
         match answer {
             Err(_) => {
                 self.clients.remove(device);
-                bail!(
-                    "{device} did not answer a write of {} in 5 s",
-                    area.address(register)
-                )
+                Ok(Some(Refused::NoAnswer))
             }
             Ok(Err(error)) => {
                 self.clients.remove(device);
                 bail!("writing {} of {device}: {error}", area.address(register))
             }
-            Ok(Ok(Err(code))) => Ok(Some(u8::from(code))),
+            Ok(Ok(Err(code))) => Ok(Some(Refused::Exception(u8::from(code)))),
             Ok(Ok(Ok(()))) => Ok(None),
         }
     }
 
-    async fn read_point(&mut self, device: &str, name: &str) -> Result<Scalar> {
+    async fn read_point(&mut self, device: &str, name: &str) -> Result<Got> {
         let tag = self.tag(device, name)?;
         let count = if tag.area.is_bits() {
             1
         } else {
             tag.registers()
         };
-        let words = self.read(device, tag.area, tag.register, count).await?;
-        Ok(match tag.data_type {
+        let words = match self.read(device, tag.area, tag.register, count).await? {
+            Ok(words) => words,
+            Err((refused, said)) => return Ok(Got::Refused(refused, said)),
+        };
+        Ok(Got::Value(match tag.data_type {
             _ if tag.area.is_bits() => Scalar::Number(f64::from(words[0])),
             DataType::String(_) => Scalar::Text(codec::decode_text(tag.byte_order, &words)),
             _ => Scalar::Number(decode(&tag, &words)),
-        })
+        }))
     }
 
     /// Writes a value of the map, or a raw word at a Modicon address.
@@ -582,7 +593,7 @@ impl Run<'_> {
         device: &str,
         name: &str,
         value: &Scalar,
-    ) -> Result<Option<u8>> {
+    ) -> Result<Option<Refused>> {
         if let Ok(address) = name.parse::<u32>() {
             let Scalar::Number(value) = value else {
                 bail!("{name} is a register: it takes a number");
@@ -605,9 +616,16 @@ impl Run<'_> {
                 .write(device, tag.area, tag.register, &[u16::from(value != 0.0)])
                 .await;
         }
+        // A field of bits is written with the rest of its word, which is read first: a device
+        // that turns that read down has turned the write down.
         let old = if tag.bits.is_some() {
-            self.read(device, tag.area, tag.register, tag.registers())
+            match self
+                .read(device, tag.area, tag.register, tag.registers())
                 .await?
+            {
+                Ok(words) => words,
+                Err((refused, _)) => return Ok(Some(refused)),
+            }
         } else {
             vec![0; usize::from(tag.registers())]
         };
@@ -615,13 +633,16 @@ impl Run<'_> {
         self.write(device, tag.area, tag.register, &words).await
     }
 
-    async fn actual(&mut self, device: &str, target: &Target) -> Result<Scalar> {
+    async fn actual(&mut self, device: &str, target: &Target) -> Result<Got> {
         let at = |runtime: &crate::runtime::Runtime| runtime.station(device);
         match target {
             Target::Point(name) => self.read_point(device, name).await,
-            Target::Register(area, register) => Ok(Scalar::Number(f64::from(
-                self.read(device, *area, *register, 1).await?[0],
-            ))),
+            Target::Register(area, register) => {
+                Ok(match self.read(device, *area, *register, 1).await? {
+                    Ok(words) => Got::Value(Scalar::Number(f64::from(words[0]))),
+                    Err((refused, said)) => Got::Refused(refused, said),
+                })
+            }
             Target::Variable(path) => {
                 let runtime = self
                     .running
@@ -631,7 +652,7 @@ impl Run<'_> {
                 let value = runtime
                     .watch(at(&runtime), path)
                     .ok_or_else(|| anyhow!("{device} has no variable {path}"))?;
-                variable(path, value)
+                variable(path, value).map(Got::Value)
             }
             Target::World(path) => {
                 let runtime = self
@@ -642,7 +663,7 @@ impl Run<'_> {
                 let value = runtime
                     .watch(None, path)
                     .ok_or_else(|| anyhow!("the world has no variable {path}"))?;
-                variable(path, value)
+                variable(path, value).map(Got::Value)
             }
         }
     }
@@ -650,6 +671,13 @@ impl Run<'_> {
     /// Runs a step: what fails, if anything.
     async fn step(&mut self, step: &Step, device: &str) -> Result<Vec<String>> {
         let mut failures = Vec::new();
+        if let Some(change) = &step.comm {
+            self.running
+                .device(device)
+                .ok_or_else(|| anyhow!("there is no device {device}"))?
+                .disturb(change)
+                .map_err(|e| anyhow!("comm: {e}"))?;
+        }
         for (name, value) in &step.set {
             let value = site::scalar(value).with_context(|| format!("set {name}"))?;
             let tag = self.tag(device, name)?;
@@ -681,20 +709,25 @@ impl Run<'_> {
                     .map_err(|e| anyhow!("{path}: {e}"))?;
             }
         }
-        let wanted = step.refused.as_deref().map(wanted_exception).transpose()?;
+        let wanted = step.refused.as_deref().map(wanted_refusal).transpose()?;
         for (name, value) in &step.write {
             let value = site::scalar(value).with_context(|| format!("write {name}"))?;
             let refused = self.write_point(device, name, &value).await?;
             match (refused, wanted) {
                 (None, None) => {}
-                (Some(code), Some(want)) if code == want => {}
-                (Some(code), _) => failures.push(format!(
-                    "write {name} = {value}: refused with {}",
-                    exception_name(ExceptionCode::new(code))
+                (Some(refused), Some(want)) if refused == want => {}
+                (Some(Refused::NoAnswer), _) => failures.push(format!(
+                    "write {name} = {value}: {device} did not answer in {} s",
+                    self.timeout.as_secs_f64()
+                )),
+                (Some(refused), _) => {
+                    failures.push(format!("write {name} = {value}: refused with {refused}"));
+                }
+                (None, Some(Refused::NoAnswer)) => failures.push(format!(
+                    "write {name} = {value}: taken, but it should get no answer"
                 )),
                 (None, Some(want)) => failures.push(format!(
-                    "write {name} = {value}: taken, but it should be refused with {}",
-                    exception_name(ExceptionCode::new(want))
+                    "write {name} = {value}: taken, but it should be refused with {want}"
                 )),
             }
         }
@@ -719,8 +752,11 @@ impl Run<'_> {
             let mut misses = Vec::new();
             for expect in &expectations {
                 match self.actual(device, &expect.target).await {
-                    Ok(actual) if expect.holds(&actual) => {}
-                    Ok(actual) => misses.push(format!("{}: it is {actual}", expect.text)),
+                    Ok(got) if expect.holds(&got) => {}
+                    Ok(Got::Value(actual)) => {
+                        misses.push(format!("{}: it is {actual}", expect.text));
+                    }
+                    Ok(Got::Refused(_, said)) => misses.push(format!("{}: {said}", expect.text)),
                     Err(error) => misses.push(format!("{}: {error:#}", expect.text)),
                 }
             }
@@ -780,6 +816,13 @@ pub async fn run_in(path: &Path, time: Option<Time>) -> Result<Outcome> {
         .name
         .clone()
         .unwrap_or_else(|| path.display().to_string());
+    let timeout = match file.scenario.timeout {
+        None => TIMEOUT,
+        Some(timeout) => Duration::try_from_secs_f64(timeout.0)
+            .ok()
+            .filter(|timeout| !timeout.is_zero())
+            .ok_or_else(|| anyhow!("{}: a timeout of {} s", path.display(), timeout.0))?,
+    };
     let running = match time.unwrap_or(file.scenario.time) {
         Time::Real => {
             println!("{name} ({})", path.display());
@@ -793,9 +836,14 @@ pub async fn run_in(path: &Path, time: Option<Time>) -> Result<Outcome> {
     let mut run = Run {
         running: &running,
         clients: HashMap::new(),
+        timeout,
     };
-    let mut outcome = Outcome::default();
+    let mut outcome = Outcome {
+        name: name.clone(),
+        ..Outcome::default()
+    };
     for (number, step) in file.steps.iter().enumerate() {
+        let started = Instant::now();
         let device = step
             .device
             .clone()
@@ -820,6 +868,11 @@ pub async fn run_in(path: &Path, time: Option<Time>) -> Result<Outcome> {
                 .failed
                 .push(format!("{name}: {label}: {}", failures.join("; ")));
         }
+        outcome.steps.push(StepOutcome {
+            name: label,
+            failures,
+            took: started.elapsed(),
+        });
     }
     drop(run);
     let runtime = running.runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -839,11 +892,12 @@ mod tests {
 
     #[test]
     fn expectations() {
-        let n = Scalar::Number;
+        let n = |value: f64| Got::Value(Scalar::Number(value));
+        let wanted = |value: f64| Wanted::Value(Scalar::Number(value));
         let e = expectation("speed <= 2500 ± 1").unwrap();
         assert_eq!(
             (e.target.clone(), e.op, e.value.clone(), e.tolerance),
-            (Target::Point("speed".into()), Op::Le, n(2500.0), 1.0)
+            (Target::Point("speed".into()), Op::Le, wanted(2500.0), 1.0)
         );
         assert!(e.holds(&n(2501.0)) && !e.holds(&n(2501.5)));
         let e = expectation("var:Main.state == 4").unwrap();
@@ -852,18 +906,49 @@ mod tests {
         assert_eq!(e.target, Target::Register(Area::HoldingRegister, 120));
         assert!(e.holds(&n(3.0)) && !e.holds(&n(0.0)));
         let e = expectation("running = TRUE").unwrap();
-        assert_eq!((e.op, e.value), (Op::Eq, n(1.0)));
+        assert_eq!((e.op, e.value), (Op::Eq, wanted(1.0)));
         let e = expectation("world:Tank.inflow == 50 +- 0.01").unwrap();
         assert!(e.holds(&n(49.995)) && !e.holds(&n(49.98)));
-        let text = |t: &str| Scalar::Text(t.into());
+        let text = |t: &str| Got::Value(Scalar::Text(t.into()));
         let e = expectation("serial == 'PS-0001'").unwrap();
-        assert_eq!(e.value, text("PS-0001"));
+        assert_eq!(e.value, Wanted::Value(Scalar::Text("PS-0001".into())));
         assert!(e.holds(&text("PS-0001")) && !e.holds(&text("PS-0002")) && !e.holds(&n(0.0)));
         let e = expectation(r#"var:Main.msg != "a +- b""#).unwrap();
         assert!(e.holds(&text("ab")) && !e.holds(&text("a +- b")));
         assert!(expectation("serial < 'B'").is_err());
         assert!(expectation("speed is big").is_err());
         assert!(expectation("== 3").is_err());
-        assert_eq!(wanted_exception("Illegal value").unwrap(), 3);
+    }
+
+    #[test]
+    fn refusals() {
+        let refused = |refused| Got::Refused(refused, String::new());
+        let e = expectation("40120 == illegal-address").unwrap();
+        assert_eq!(e.value, Wanted::Refused(Refused::Exception(2)));
+        assert!(e.holds(&refused(Refused::Exception(2))));
+        assert!(!e.holds(&refused(Refused::Exception(4))));
+        assert!(!e.holds(&refused(Refused::NoAnswer)));
+        assert!(!e.holds(&Got::Value(Scalar::Number(2.0))));
+        let e = expectation("level == no-answer").unwrap();
+        assert!(e.holds(&refused(Refused::NoAnswer)));
+        let e = expectation("level == 2").unwrap();
+        assert!(!e.holds(&refused(Refused::Exception(2))));
+        assert!(expectation("level != busy").is_err());
+        assert!(expectation("var:Main.state == busy").is_err());
+        assert!(expectation("world:Tank.level == no-answer").is_err());
+
+        assert_eq!(
+            wanted_refusal("Illegal value").unwrap(),
+            Refused::Exception(3)
+        );
+        assert_eq!(wanted_refusal("06").unwrap(), Refused::Exception(6));
+        assert_eq!(wanted_refusal("no-answer").unwrap(), Refused::NoAnswer);
+        assert!(wanted_refusal("0").is_err() && wanted_refusal("sometimes").is_err());
+        for code in 1..=u8::MAX {
+            let refused = Refused::Exception(code);
+            assert_eq!(wanted_refusal(&code.to_string()).unwrap(), refused);
+            let named = refused.to_string();
+            assert!(named.starts_with("exception ") || refusal(&named) == Some(refused));
+        }
     }
 }
