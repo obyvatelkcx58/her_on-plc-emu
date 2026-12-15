@@ -352,6 +352,28 @@ mod tests {
     }
 
     #[test]
+    fn eight_bits_are_the_low_byte_of_a_register() {
+        let order = ByteOrder::ABCD;
+        assert_eq!(encode(DataType::Uint8, order, 200.0), [0x00C8]);
+        assert_eq!(encode(DataType::Int8, order, 100.0), [0x0064]);
+        // Below 0 the sign fills the high byte: -2 is -2 for a master that reads an int16 too.
+        assert_eq!(encode(DataType::Int8, order, -2.0), [0xFFFE]);
+        assert_eq!(encode(DataType::Int8, order, -128.0), [0xFF80]);
+        // What a master leaves in the high byte does not count.
+        assert_eq!(decode(DataType::Int8, order, &[0x00FE]), -2.0);
+        assert_eq!(decode(DataType::Int8, order, &[0xFFFE]), -2.0);
+        assert_eq!(decode(DataType::Uint8, order, &[0x12C8]), 200.0);
+        // With the bytes of a register swapped, the value is in the other one.
+        assert_eq!(encode(DataType::Uint8, ByteOrder::BADC, 200.0), [0xC800]);
+        assert_eq!(decode(DataType::Uint8, ByteOrder::DCBA, &[0xC812]), 200.0);
+        assert_eq!(encode(DataType::Int8, order, 300.0), [0x007F]);
+        assert_eq!(encode(DataType::Int8, order, -300.0), [0xFF80]);
+        assert_eq!(encode(DataType::Uint8, order, 300.0), [0x00FF]);
+        assert_eq!(encode(DataType::Uint8, order, -5.0), [0]);
+        assert_eq!((DataType::Uint8.bits(), DataType::Uint32.bits()), (8, 32));
+    }
+
+    #[test]
     fn integers_saturate() {
         assert_eq!(encode(DataType::Int16, ByteOrder::ABCD, 1e9), [0x7FFF]);
         assert_eq!(encode(DataType::Int16, ByteOrder::ABCD, -1e9), [0x8000]);

@@ -1129,6 +1129,63 @@ mod tests {
     }
 
     #[test]
+    fn a_value_of_eight_bits_takes_a_register() {
+        const BYTES: &str = r#"
+            [points]
+            count = { address = 40001, type = "uint8", access = "read-write", initial = 200 }
+            trim = { address = 40002, type = "int8", access = "read-write", initial = -2 }
+            gain = { address = 40003, type = "uint8", scale = 0.1, access = "read-write", max = 2 }
+            flags = { address = 40004, type = "uint8", count = 2 }
+
+            [bits]
+            ready = { source = "flags", bits = 7 }
+        "#;
+        let map = RegisterMap::parse(BYTES, "test", "test").unwrap();
+        let personality = Personality {
+            addressing: Addressing {
+                range_write: RangeWrite::IllegalValue,
+                ..Addressing::default()
+            },
+            ..Personality::default()
+        };
+        let events = Arc::new(EventLog::new(4));
+        let device = Device::new("dev", personality, &[map], &BTreeMap::new(), events).unwrap();
+        let holding = Area::HoldingRegister;
+        assert_eq!(device.read(holding, 1, 2), Ok(vec![0x00C8, 0xFFFE]));
+        let (count, trim, gain) = (
+            device.tag("count").unwrap(),
+            device.tag("trim").unwrap(),
+            device.tag("gain").unwrap(),
+        );
+        let ready = device.tag("ready[2]").unwrap();
+        // A master that fills the high byte with the sign, and one that leaves it 0.
+        device.write(holding, 2, &[0xFF85]).unwrap();
+        assert_eq!(device.image().get(trim), -123.0);
+        device.write(holding, 2, &[0x0085]).unwrap();
+        assert_eq!(device.image().get(trim), -123.0);
+        // min and max are of the value, as for any type; what does not fit the byte saturates.
+        device.write(holding, 3, &[15]).unwrap();
+        assert_eq!(device.image().get(gain), 1.5);
+        assert_eq!(device.write(holding, 3, &[21]), Err(Refusal::IllegalValue));
+        let mut image = device.image();
+        image.set(count, 300.0);
+        image.set(trim, -5.0);
+        image.set(ready, 1.0);
+        assert_eq!((image.get(count), image.get(ready)), (255.0, 1.0));
+        drop(image);
+        assert_eq!(
+            device.read(holding, 1, 5),
+            Ok(vec![0x00FF, 0xFFFB, 15, 0, 0x0080])
+        );
+        let bad = RegisterMap::parse(
+            "[points]\nflags = { address = 40001, type = \"uint8\" }\n[bits]\nhigh = { source = \"flags\", bits = 8 }",
+            "test",
+            "test",
+        );
+        assert!(bad.unwrap_err().to_string().contains("within 8"));
+    }
+
+    #[test]
     fn a_value_out_of_its_range_is_refused_clamped_or_taken() {
         const RANGED: &str = r#"
             [points]

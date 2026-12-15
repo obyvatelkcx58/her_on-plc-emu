@@ -1689,6 +1689,37 @@ mod tests {
     }
 
     #[test]
+    fn a_program_sees_the_bytes_of_its_map_as_short_integers() {
+        let map = r#"
+            [points]
+            steps = { address = 40001, type = "uint8", initial = 250 }
+            trim = { address = 40002, type = "int8", access = "read-write" }
+            sum = { address = 40003, type = "int16" }
+        "#;
+        // steps is a USINT and goes round at 256, as on a controller; trim is a SINT.
+        let program = "PROGRAM Main
+            steps := steps + 4;
+            sum := trim + USINT_TO_INT(steps);
+            END_PROGRAM";
+        let text = r#"
+            [[devices]]
+            name = "plc"
+            maps = ["map.toml"]
+            programs = ["main.st"]
+            scan = "100ms"
+        "#;
+        let site = site("bytes", &[("map.toml", map), ("main.st", program)], text);
+        let mut runtime = Runtime::simulated(&site).unwrap();
+        let device = runtime.stations[0].device.clone();
+        let holding = Area::HoldingRegister;
+        runtime.advance(100.0);
+        assert_eq!(device.read(holding, 0, 3), Ok(vec![254, 0, 254]));
+        assert_eq!(device.write(holding, 1, &[0xFFFD]), Ok(()));
+        runtime.advance(100.0);
+        assert_eq!(device.read(holding, 0, 3), Ok(vec![2, 0xFFFD, 0xFFFF]));
+    }
+
+    #[test]
     fn a_heartbeat_keeps_its_period_whatever_the_scans_do() {
         let program = "PROGRAM Main VAR beat : HeartbeatCounter; END_VAR beat(); END_PROGRAM";
         let text = r#"

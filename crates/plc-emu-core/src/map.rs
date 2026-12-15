@@ -1093,6 +1093,9 @@ mod tests {
             bad(r#"address = 40001, type = "uint16", initial = 70000"#).contains("does not fit")
         );
         assert!(bad(r#"address = 40001, type = "uint16", initial = -1"#).contains("does not fit"));
+        assert!(bad(r#"address = 40001, type = "uint8", initial = 256"#).contains("does not fit"));
+        assert!(bad(r#"address = 40001, type = "int8", initial = -129"#).contains("does not fit"));
+        assert!(bad(r#"address = 17, type = "uint8""#).contains("must be bool"));
         assert!(
             bad(r#"address = 40001, type = "uint16", max = 10, initial = 11"#)
                 .contains("above max")
