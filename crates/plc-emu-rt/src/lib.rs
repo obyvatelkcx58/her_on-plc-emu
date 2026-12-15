@@ -171,15 +171,19 @@ mod sys {
 mod tests {
     use super::*;
 
-    /// The CPUs the process may run on, from the kernel.
+    /// The CPUs the calling thread may run on, from the kernel.
     fn allowed() -> Vec<usize> {
-        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
         let line = status
             .lines()
             .find(|l| l.starts_with("Cpus_allowed_list:"))
             .unwrap();
         let mut cpus = Vec::new();
-        for part in line.trim_start_matches("Cpus_allowed_list:").trim().split(',') {
+        for part in line
+            .trim_start_matches("Cpus_allowed_list:")
+            .trim()
+            .split(',')
+        {
             let (first, last) = part.split_once('-').unwrap_or((part, part));
             cpus.extend(first.parse::<usize>().unwrap()..=last.parse::<usize>().unwrap());
         }

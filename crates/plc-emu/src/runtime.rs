@@ -1453,13 +1453,19 @@ mod tests {
             (4, before + 1),
             "one scan, however many cycles were left out"
         );
-        assert!(late.last_us >= 25_000 && late.max_us >= late.last_us, "{late:?}");
+        assert!(
+            late.last_us >= 25_000 && late.max_us >= late.last_us,
+            "{late:?}"
+        );
         assert!(late.mean_us() >= 8_000, "{late:?}");
 
         let mut simulated = Runtime::simulated(&site).unwrap();
         simulated.advance(1000.0);
         assert_eq!(simulated.stations[0].scans, 100);
-        assert_eq!(simulated.stations[0].late.max_us, 0, "a time that is moved is never late");
+        assert_eq!(
+            simulated.stations[0].late.max_us, 0,
+            "a time that is moved is never late"
+        );
     }
 
     #[test]
