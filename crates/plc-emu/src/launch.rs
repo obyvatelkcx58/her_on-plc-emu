@@ -50,20 +50,41 @@ pub struct Reachable {
 
 /// How a test disturbs a device's communication: the body of `POST /api/devices/{name}/comm`,
 /// and the `comm` of a scenario's step.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(example = json!({"mode": "exception", "code": 6, "seconds": "10s"}))]
 pub struct CommChange {
     /// `silent`: no answer; `exception`: every request gets an exception; `slow`: every answer
     /// takes longer; `normal`: as the personality says.
+    #[schema(pattern = "^(normal|silent|exception|slow)$")]
     pub mode: String,
     /// The exception code of `exception`; 4 when left out.
     pub code: Option<u8>,
     /// How much longer an answer of `slow` takes; a second when left out.
     #[serde(default, deserialize_with = "duration")]
+    #[schema(schema_with = duration_schema)]
     pub delay: Option<Seconds>,
     /// How long it lasts; left out, until it is changed.
     #[serde(default, deserialize_with = "duration")]
+    #[schema(schema_with = duration_schema)]
     pub seconds: Option<Seconds>,
+}
+
+/// A duration as [`CommChange`] takes it, for the API's description.
+fn duration_schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+    use utoipa::openapi::schema::{ObjectBuilder, OneOfBuilder, Type};
+    OneOfBuilder::new()
+        .item(
+            ObjectBuilder::new()
+                .schema_type(Type::Number)
+                .description(Some("seconds")),
+        )
+        .item(
+            ObjectBuilder::new()
+                .schema_type(Type::String)
+                .description(Some("a duration such as 500ms, 2s or 1m")),
+        )
+        .into()
 }
 
 /// A duration of [`CommChange`]: a number of seconds, or text such as `"500ms"`. A number below

@@ -20,12 +20,15 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
-    routing::{get, post, put},
+    response::Html,
+    routing::get,
 };
 use plc_emu_core::{DataType, Scalar};
 use plc_emu_st::Value;
 use serde::Deserialize;
 use serde_json::{Value as Json_, json};
+use utoipa::{IntoParams, OpenApi, ToSchema};
+use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
     launch::{CommChange, Reachable},
@@ -68,21 +71,63 @@ impl Api {
     }
 }
 
-/// The routes, over `state`.
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "plc-emu REST API",
+        description = "What the devices of a running site hold and do, and the levers of a test. \
+            Values are in engineering units; a device is named in any case."
+    ),
+    tags(
+        (name = "site", description = "The site as a whole"),
+        (name = "devices", description = "The devices, their values, programs and communication"),
+        (name = "world", description = "The programs that simulate the process"),
+    )
+)]
+struct Doc;
+
+/// The routes, over `state`, with their description as OpenAPI at `/api/openapi.json` and as a
+/// page at `/api/docs`.
 pub fn router(state: Arc<Api>) -> Router {
-    Router::new()
-        .route("/api/health", get(health))
-        .route("/api/devices", get(devices))
-        .route("/api/devices/{name}", get(device))
-        .route("/api/devices/{name}/points", get(points))
-        .route("/api/devices/{name}/points/{point}", put(set_point))
-        .route("/api/devices/{name}/variables", get(variables).put(poke))
-        .route("/api/devices/{name}/comm", post(comm))
-        .route("/api/devices/{name}/{action}", post(action))
-        .route("/api/world/variables", get(world_variables).put(world_poke))
-        .route("/api/events", get(events))
+    let (router, doc) = described();
+    let doc = serde_json::to_value(&doc).unwrap_or_default();
+    router
+        .route("/api/openapi.json", get(move || async move { Json(doc) }))
+        .route("/api/docs", get(|| async { Html(DOCS) }))
         .with_state(state)
 }
+
+/// The routes and their description, from the same list: one cannot leave the other behind.
+fn described() -> (Router<Arc<Api>>, utoipa::openapi::OpenApi) {
+    OpenApiRouter::with_openapi(Doc::openapi())
+        .routes(routes!(health))
+        .routes(routes!(devices))
+        .routes(routes!(device))
+        .routes(routes!(points))
+        .routes(routes!(set_point))
+        .routes(routes!(variables, poke))
+        .routes(routes!(comm))
+        .routes(routes!(action))
+        .routes(routes!(world_variables, world_poke))
+        .routes(routes!(events))
+        .split_for_parts()
+}
+
+/// The page of `/api/docs`: the description, as ReDoc shows it. The browser takes ReDoc from
+/// its CDN; without the internet, `/api/openapi.json` is still there.
+const DOCS: &str = r#"<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>plc-emu REST API</title>
+</head>
+<body>
+<redoc spec-url="openapi.json"></redoc>
+<script src="https://cdn.jsdelivr.net/npm/redoc@2/bundles/redoc.standalone.js"></script>
+</body>
+</html>
+"#;
 
 /// A program's value as JSON: a duration as `T#..ms`.
 pub fn to_json(value: &Value) -> Json_ {
@@ -152,6 +197,15 @@ fn summary(api: &Api, at: usize, runtime: &Runtime) -> Json_ {
     })
 }
 
+/// The site's name, uptime and devices; the devices whose programs have faulted; and the world:
+/// whether it runs, its scans and how late they start.
+#[utoipa::path(get, path = "/api/health", tag = "site", responses(
+    (status = 200, body = Object, example = json!({
+        "site": "pumping", "uptime_s": 12.5, "devices": 5, "faults": [],
+        "world": {"running": true, "fault": null, "scans": 125, "late_us": 40,
+                  "max_late_us": 900, "mean_late_us": 55, "overruns": 0}
+    }))
+))]
 async fn health(State(api): State<Arc<Api>>) -> Reply {
     let runtime = api.runtime();
     let faults: Vec<&str> = runtime
@@ -177,6 +231,12 @@ async fn health(State(api): State<Arc<Api>>) -> Reply {
     })))
 }
 
+/// Every device: its address, personality, scan, state and counters, the time of its last scan
+/// on the emulator and on the hardware, and how late its scans start (`late_us`, `max_late_us`,
+/// `mean_late_us`, and `overruns`: the scans so late that a cycle was left out).
+#[utoipa::path(get, path = "/api/devices", tag = "devices", responses(
+    (status = 200, body = [Object])
+))]
 async fn devices(State(api): State<Arc<Api>>) -> Reply {
     let runtime = api.runtime();
     Ok(Json(Json_::Array(
@@ -186,6 +246,12 @@ async fn devices(State(api): State<Arc<Api>>) -> Reply {
     )))
 }
 
+/// One device, as `/api/devices` gives it, with its programs, the notes on its maps, its timing,
+/// clock and hardware, and the instructions of its last scan.
+#[utoipa::path(get, path = "/api/devices/{name}", tag = "devices", params(("name" = String, Path, description = "The device's name, in any case")), responses(
+    (status = 200, body = Object),
+    (status = 404, description = "There is no such device"),
+))]
 async fn device(State(api): State<Arc<Api>>, Path(name): Path<String>) -> Reply {
     let at = api.find(&name)?;
     let runtime = api.runtime();
@@ -214,11 +280,28 @@ async fn device(State(api): State<Arc<Api>>, Path(name): Path<String>) -> Reply 
     Ok(Json(answer))
 }
 
+/// The values of its maps, in engineering units; a string's, its text; an array's, each element
+/// as `name[3]`.
+#[utoipa::path(get, path = "/api/devices/{name}/points", tag = "devices", params(("name" = String, Path, description = "The device's name, in any case")), responses(
+    (status = 200, body = [Object]),
+    (status = 404, description = "There is no such device"),
+))]
 async fn points(State(api): State<Arc<Api>>, Path(name): Path<String>) -> Reply {
     let at = api.find(&name)?;
     Ok(Json(json!(api.devices[at].device.snapshot())))
 }
 
+/// Sets a value as its program would, `{{"value": 12.5}}` (`{{"value": "text"}}` for a
+/// string), or forces it, `{{"force": 12.5}}`, until `{{"force": null}}` releases it.
+#[utoipa::path(put, path = "/api/devices/{name}/points/{point}", tag = "devices",
+    params(("name" = String, Path, description = "The device's name, in any case"), ("point" = String, Path, description = "A value of its maps: `flow`, `cellVolts[3]`")),
+    request_body(content = Object, example = json!({"value": 12.5})),
+    responses(
+        (status = 200, body = Object, example = json!({"name": "flowSet", "value": 12.5})),
+        (status = 400, description = "Not a value this point takes"),
+        (status = 404, description = "There is no such device or value"),
+    )
+)]
 async fn set_point(
     State(api): State<Arc<Api>>,
     Path((name, point)): Path<(String, String)>,
@@ -262,8 +345,10 @@ async fn set_point(
     ))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 struct Filter {
+    /// Only the variables whose path contains this, in any case.
     filter: Option<String>,
 }
 
@@ -281,6 +366,13 @@ fn listed(variables: Vec<(String, Value)>, filter: Option<&str>) -> Json_ {
     Json_::Object(map)
 }
 
+/// Its programs' variables, each element and field by its path.
+#[utoipa::path(get, path = "/api/devices/{name}/variables", tag = "devices", params(("name" = String, Path, description = "The device's name, in any case"), Filter),
+    responses(
+        (status = 200, body = Object, example = json!({"Main.mode": 2, "Main.delay.ET": "T#1500ms"})),
+        (status = 404, description = "There is no such device"),
+    )
+)]
 async fn variables(
     State(api): State<Arc<Api>>,
     Path(name): Path<String>,
@@ -293,6 +385,10 @@ async fn variables(
     )))
 }
 
+/// The world's variables, each element and field by its path.
+#[utoipa::path(get, path = "/api/world/variables", tag = "world", params(Filter), responses(
+    (status = 200, body = Object, example = json!({"Tank.level": 42.5}))
+))]
 async fn world_variables(State(api): State<Arc<Api>>, Query(filter): Query<Filter>) -> Reply {
     Ok(Json(listed(
         api.runtime().variables(None),
@@ -300,9 +396,14 @@ async fn world_variables(State(api): State<Arc<Api>>, Query(filter): Query<Filte
     )))
 }
 
-#[derive(Debug, Deserialize)]
+/// A variable to set.
+#[derive(Debug, Deserialize, ToSchema)]
+#[schema(example = json!({"path": "Main.mode", "value": 2}))]
 struct Poke {
+    /// Its path, as the list of variables gives it.
     path: String,
+    /// Its value: a number, `true`, `false`, text, a duration such as `"T#5s"`, or an array.
+    #[schema(value_type = serde_json::Value)]
     value: Json_,
 }
 
@@ -314,6 +415,15 @@ fn do_poke(api: &Api, at: Option<usize>, poke: &Poke) -> Reply {
     Ok(Json(json!({ "path": poke.path, "value": now })))
 }
 
+/// Sets a variable of its programs.
+#[utoipa::path(put, path = "/api/devices/{name}/variables", tag = "devices", params(("name" = String, Path, description = "The device's name, in any case")),
+    request_body = Poke,
+    responses(
+        (status = 200, body = Object, example = json!({"path": "Main.mode", "value": 2})),
+        (status = 400, description = "There is no such variable, or it does not take the value"),
+        (status = 404, description = "There is no such device"),
+    )
+)]
 async fn poke(
     State(api): State<Arc<Api>>,
     Path(name): Path<String>,
@@ -323,10 +433,25 @@ async fn poke(
     do_poke(&api, Some(at), &body)
 }
 
+/// Sets a variable of the world's programs.
+#[utoipa::path(put, path = "/api/world/variables", tag = "world", request_body = Poke, responses(
+    (status = 200, body = Object, example = json!({"path": "Tank.inflow", "value": 12.5})),
+    (status = 400, description = "There is no such variable, or it does not take the value"),
+))]
 async fn world_poke(State(api): State<Arc<Api>>, Json(body): Json<Poke>) -> Reply {
     do_poke(&api, None, &body)
 }
 
+/// Disturbs its communication: no answer, an exception to every request, slow answers, or
+/// normal again; for a while, or until it is changed.
+#[utoipa::path(post, path = "/api/devices/{name}/comm", tag = "devices", params(("name" = String, Path, description = "The device's name, in any case")),
+    request_body = CommChange,
+    responses(
+        (status = 200, body = Object, example = json!({"comm": "exception 06"})),
+        (status = 400, description = "Not a mode"),
+        (status = 404, description = "There is no such device"),
+    )
+)]
 async fn comm(
     State(api): State<Arc<Api>>,
     Path(name): Path<String>,
@@ -337,6 +462,18 @@ async fn comm(
     Ok(Json(json!({ "comm": comm.to_string() })))
 }
 
+/// `stop` its programs; `run` them; `restart` them warm, the `RETAIN` variables and the device's
+/// memory keeping their values; `reset` them, a cold restart from the initial values; `reload`
+/// their files, keeping what is still `RETAIN`. Gives the device as `/api/devices` does, and
+/// the warnings of a reload.
+#[utoipa::path(post, path = "/api/devices/{name}/{action}", tag = "devices",
+    params(("name" = String, Path, description = "The device's name, in any case"), ("action" = String, Path, pattern = "^(stop|run|restart|reset|reload)$")),
+    responses(
+        (status = 200, body = Object),
+        (status = 400, description = "The files do not load"),
+        (status = 404, description = "There is no such device or action"),
+    )
+)]
 async fn action(
     State(api): State<Arc<Api>>,
     Path((name, action)): Path<(String, String)>,
@@ -360,12 +497,19 @@ async fn action(
     Ok(Json(json!({ "device": answer, "warnings": warnings })))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 struct Since {
+    /// The events after this one, by its `seq`; 0 when left out.
     since: Option<u64>,
+    /// How many at most; 100 when left out, 10 000 at most.
     limit: Option<usize>,
 }
 
+/// What happened, oldest first: writes, faults, program logs, connections.
+#[utoipa::path(get, path = "/api/events", tag = "site", params(Since), responses(
+    (status = 200, body = [Object])
+))]
 async fn events(State(api): State<Arc<Api>>, Query(since): Query<Since>) -> Reply {
     let runtime = api.runtime();
     let events = runtime.events.since(
