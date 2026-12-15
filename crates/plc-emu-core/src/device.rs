@@ -62,6 +62,8 @@ pub struct Tag {
     pub max: Option<f64>,
     /// An alarm: active while its value is not 0.
     pub alarm: bool,
+    /// Whether its value outlives the emulator, where the site keeps such values.
+    pub retain: bool,
 }
 
 impl Tag {
@@ -328,6 +330,7 @@ impl Device {
                         min: point.min,
                         max: point.max,
                         alarm: point.alarm,
+                        retain: point.retain,
                     };
                     add(&mut tags, &mut by_name, &point.name, array.as_ref(), tag)?;
                 }
@@ -364,6 +367,8 @@ impl Device {
                         min: None,
                         max: None,
                         alarm: field.alarm,
+                        // Its point's to keep, not its own.
+                        retain: false,
                         ..tags[source].clone()
                     };
                     add(&mut tags, &mut by_name, &field.name, array.as_ref(), tag)?;

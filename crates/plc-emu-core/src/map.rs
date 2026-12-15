@@ -41,7 +41,9 @@
 //!
 //! A `string` is text, two characters a register: `length` says how many characters it holds.
 //! `initial` is what a value holds when the device starts, 0 or no text when left out: a number,
-//! `true` or `false`, or the text of a string.
+//! `true` or `false`, or the text of a string. `retain = true` makes a value outlive the
+//! emulator, where the site names a file to keep such values in: a setpoint a device stores, a
+//! counter that goes on from where it was.
 //!
 //! `count` makes a point an array: so many values of its type, one after another from its
 //! address, each a value of its own for a master, `arr[1]` to `arr[16]`, and together
@@ -236,6 +238,8 @@ pub struct Point {
     pub alarm: bool,
     /// What it holds when the device starts, if not 0 or no text.
     pub initial: Option<Scalar>,
+    /// Whether its value outlives the emulator, where the site keeps such values.
+    pub retain: bool,
     /// For an array of values, its dimensions, the outermost first; none for one value.
     pub dims: Vec<Dim>,
     /// The index of the first value of each dimension of an array.
@@ -484,6 +488,7 @@ struct RawPoint {
     min: Option<f64>,
     max: Option<f64>,
     alarm: Option<RawAlarm>,
+    retain: Option<bool>,
     count: Option<RawDims>,
     stride: Option<RawDims>,
     first: Option<i64>,
@@ -682,6 +687,7 @@ fn point(place: &str, name: String, raw: RawPoint, base: u8) -> Result<Point, Ma
         max: raw.max,
         alarm: raw.alarm.is_some_and(|a| a.is_alarm()),
         initial: None,
+        retain: raw.retain.unwrap_or(false),
         dims,
         first: raw.first.unwrap_or(1),
     };

@@ -246,7 +246,7 @@ pub fn encode_text(order: ByteOrder, text: &str, registers: u16) -> Vec<u16> {
 
 /// A value by name: a number in engineering units, a bool being 0 or 1, or the text of a
 /// string.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Scalar {
     /// A number.
