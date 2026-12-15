@@ -90,6 +90,46 @@ impl Tag {
     }
 }
 
+/// An array of values: the tags of a point with a `count`, or of a bit field of one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagArray {
+    /// The tag of its first element; the others follow it, the last dimension running fastest.
+    pub first: TagId,
+    /// How many elements lie along each dimension, the outermost first.
+    pub dims: Vec<usize>,
+    /// The index of the first element of each dimension.
+    pub low: i64,
+}
+
+impl TagArray {
+    /// How many elements it has.
+    pub fn len(&self) -> usize {
+        self.dims.iter().product()
+    }
+
+    /// Whether it has no element: never, as a map's count is 1 or more.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Its tags, in order.
+    pub fn tags(&self) -> std::ops::Range<TagId> {
+        self.first..self.first + self.len()
+    }
+
+    /// The name of its element number `at`, counted from 0 in the order of the tags: `name[2,5]`.
+    fn element(&self, name: &str, at: usize) -> String {
+        let mut left = at;
+        let mut indices: Vec<String> = Vec::with_capacity(self.dims.len());
+        for len in self.dims.iter().rev() {
+            indices.push((self.low + (left % len) as i64).to_string());
+            left /= len;
+        }
+        indices.reverse();
+        format!("{name}[{}]", indices.join(","))
+    }
+}
+
 /// Why a device refuses a request: the Modbus exception it answers with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -187,6 +227,7 @@ pub struct Device {
     tags: Vec<Tag>,
     by_name: HashMap<String, TagId>,
     by_folded_name: HashMap<String, TagId>,
+    arrays: HashMap<String, TagArray>,
     /// The points of each area, as (first register, last register, tag), by first register.
     cover: [Vec<(u16, u16, TagId)>; 4],
     /// The most registers a point takes.
@@ -216,16 +257,24 @@ impl Device {
         };
         let mut tags: Vec<Tag> = Vec::new();
         let mut by_name: HashMap<String, TagId> = HashMap::new();
+        let mut arrays: HashMap<String, TagArray> = HashMap::new();
         let mut notes = Vec::new();
         for map in maps {
             notes.extend(map.notes.iter().cloned());
-            for point in &map.points {
-                if by_name.contains_key(&point.name) {
-                    return Err(format!(
-                        "{}: the name {} is used in two maps",
-                        map.name, point.name
-                    ));
+            let twice = |name: &str| format!("{}: the name {name} is used in two maps", map.name);
+            // Puts a value among the tags: under `name`, or as the next element of `array`.
+            let mut add = |tags: &mut Vec<Tag>, name: &str, array: Option<&TagArray>, tag: Tag| {
+                let name = match array {
+                    Some(array) => array.element(name, tags.len() - array.first),
+                    None => name.to_owned(),
+                };
+                if by_name.insert(name.clone(), tags.len()).is_some() {
+                    return Err(twice(&name));
                 }
+                tags.push(Tag { name, ..tag });
+                Ok(())
+            };
+            for point in &map.points {
                 let point_access = access.get(&point.name).copied().unwrap_or(point.access);
                 if point_access.writable() && !storage(point.area).writable() {
                     return Err(format!(
@@ -233,53 +282,86 @@ impl Device {
                         point.name, point.area
                     ));
                 }
-                by_name.insert(point.name.clone(), tags.len());
-                tags.push(Tag {
-                    name: point.name.clone(),
-                    area: point.area,
-                    register: point.register,
-                    data_type: point.data_type,
-                    byte_order: point
-                        .byte_order
-                        .or(map.byte_order)
-                        .unwrap_or(personality.byte_order),
-                    scale: point.scale,
-                    offset: point.offset,
-                    bits: None,
-                    labels: Vec::new(),
-                    access: point_access,
-                    unit: point.unit.clone(),
-                    description: point.description.clone(),
-                    min: point.min,
-                    max: point.max,
-                    alarm: point.alarm,
+                let array = (!point.dims.is_empty()).then(|| TagArray {
+                    first: tags.len(),
+                    dims: point.dims.iter().map(|dim| dim.count as usize).collect(),
+                    low: point.first,
                 });
+                if arrays.contains_key(&point.name) {
+                    return Err(twice(&point.name));
+                }
+                for register in point.starts() {
+                    let tag = Tag {
+                        name: String::new(),
+                        area: point.area,
+                        register,
+                        data_type: point.data_type,
+                        byte_order: point
+                            .byte_order
+                            .or(map.byte_order)
+                            .unwrap_or(personality.byte_order),
+                        scale: point.scale,
+                        offset: point.offset,
+                        bits: None,
+                        labels: Vec::new(),
+                        access: point_access,
+                        unit: point.unit.clone(),
+                        description: point.description.clone(),
+                        min: point.min,
+                        max: point.max,
+                        alarm: point.alarm,
+                    };
+                    add(&mut tags, &point.name, array.as_ref(), tag)?;
+                }
+                if let Some(array) = array {
+                    arrays.insert(point.name.clone(), array);
+                }
             }
             for field in &map.bits {
-                if by_name.contains_key(&field.name) {
-                    return Err(format!(
-                        "{}: the name {} is used in two maps",
-                        map.name, field.name
-                    ));
+                if arrays.contains_key(&field.name) {
+                    return Err(twice(&field.name));
                 }
-                let source = tags[by_name[&field.source]].clone();
-                by_name.insert(field.name.clone(), tags.len());
-                tags.push(Tag {
-                    name: field.name.clone(),
-                    scale: 1.0,
-                    offset: 0.0,
-                    bits: Some((field.first_bit, field.last_bit)),
-                    labels: field.labels.clone(),
-                    unit: None,
-                    description: field.description.clone(),
-                    min: None,
-                    max: None,
-                    alarm: field.alarm,
-                    ..source
-                });
+                // The bits of an array are an array: a field of each of its elements.
+                let (sources, array) = match arrays.get(&field.source) {
+                    Some(source) => (
+                        source.tags(),
+                        Some(TagArray {
+                            first: tags.len(),
+                            ..source.clone()
+                        }),
+                    ),
+                    None => {
+                        let source = tags
+                            .iter()
+                            .position(|tag| tag.name == field.source)
+                            .ok_or_else(|| format!("{}: no point {}", map.name, field.source))?;
+                        (source..source + 1, None)
+                    }
+                };
+                for source in sources {
+                    let tag = Tag {
+                        scale: 1.0,
+                        offset: 0.0,
+                        bits: Some((field.first_bit, field.last_bit)),
+                        labels: field.labels.clone(),
+                        unit: None,
+                        description: field.description.clone(),
+                        min: None,
+                        max: None,
+                        alarm: field.alarm,
+                        ..tags[source].clone()
+                    };
+                    add(&mut tags, &field.name, array.as_ref(), tag)?;
+                }
+                if let Some(array) = array {
+                    arrays.insert(field.name.clone(), array);
+                }
             }
         }
-        if let Some(unknown) = access.keys().find(|name| !by_name.contains_key(*name)) {
+        if let Some(unknown) = access
+            .keys()
+            .find(|name| !by_name.contains_key(*name) && !arrays.contains_key(*name))
+        {
             return Err(format!("access: there is no value named {unknown}"));
         }
         let mut by_folded_name = HashMap::new();
