@@ -6,7 +6,7 @@
 //!
 //! - the values of its device's register maps, by their names: `flow`, `level` (in any case, with
 //!   anything but letters and digits written `_`), in engineering units; an array of the map
-//!   (a point with a `count`) is an array, `cellVolts[3]`, with the map's indices;
+//!   (a point with a `count`) is an array, `arr[3]`, with the map's indices;
 //! - its device's memory, by direct address: `%MW100`, `x AT %MD10 : REAL`, where the
 //!   personality says; an array there, `log AT %MW200 : ARRAY[0..9] OF INT`, takes one value of
 //!   the address's size after another, and an array of `BOOL` at `%MX200.0` one bit after

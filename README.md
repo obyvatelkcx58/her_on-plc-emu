@@ -26,16 +26,19 @@ on the wire.
 
 ## Contents
 
-- [Quick start](#quick-start)
-- [Sites](#sites)
-- [Register maps](#register-maps)
-- [Programs](#programs)
-- [Personalities](#personalities)
-- [Timing and the probe](#timing-and-the-probe)
-- [Scenario tests](#scenario-tests)
-- [REST API](#rest-api)
-- [The example](#the-example)
-- [Development](#development)
+- [her\_on-plc-emu](#her_on-plc-emu)
+  - [Contents](#contents)
+  - [Quick start](#quick-start)
+  - [Sites](#sites)
+  - [Register maps](#register-maps)
+  - [Programs](#programs)
+  - [Personalities](#personalities)
+  - [Timing and the probe](#timing-and-the-probe)
+  - [Scenario tests](#scenario-tests)
+  - [REST API](#rest-api)
+  - [The example](#the-example)
+  - [Development](#development)
+  - [License](#license)
 
 ## Quick start
 
@@ -92,7 +95,7 @@ scan = "50ms"                     # left out, the tasks' interval or the persona
                                   # 0: cyclic, the next scan as soon as the last one ends
 params = { FLOW_MAX = 400.0 }     # global variables of the programs, set from here
 initial = { level = 55.0 }        # values of the map at start; an array's name sets every
-                                  # element, "cellVolts[3]" one
+                                  # element, "arr[3]" one
 access = { flow = "read-write" }  # what a master may do, against the map
 overrides = { timing = { delay = "5ms" }, clock = { offset = -2.5 } }   # of the personality
 replicate = 3                     # plc-1, plc-2, plc-3, at unit ids 1, 2 and 3
@@ -122,7 +125,7 @@ runCmd     = { address = 17, type = "bool", access = "read-write" }        # coi
 doorOpen   = { area = "discrete-input", register = 3, type = "bool" }     # the area by name
 version    = { address = 41200, type = "uint16", initial = 3 }             # held from the start
 serial     = { address = 41201, type = "string", length = 16, initial = "PS-0001" }
-cellVolts  = { address = 42001, type = "uint16", scale = 0.001, unit = "V", count = 16 }   # an array
+arr  = { address = 42001, type = "uint16", scale = 0.001, unit = "V", count = 16 }   # an array
 moduleTemp = { address = 43001, type = "int16", count = [4, 8], stride = [100, 2] }  # of two dimensions
 
 [bits]
@@ -142,8 +145,8 @@ levelBand = { source = "alarms", bits = "6-7", labels = ["Normal", "Low", "Very 
 - `access`: `read` (the default), `read-write` or `write`; `min` and `max` bound what a master may
   write, and the personality says what a value out of range gets.
 - `count` makes a point an array: so many values of its type, one after another from its address.
-  Each is a value of its own for a master, a test and the REST API, `cellVolts[1]` to
-  `cellVolts[16]`, and together they are an `ARRAY[1..16]` for a program. `stride` says how many
+  Each is a value of its own for a master, a test and the REST API, `arr[1]` to
+  `arr[16]`, and together they are an `ARRAY[1..16]` for a program. `stride` says how many
   registers lie from one value to the next where others lie in between; left out, the values are
   packed. More dimensions take a list each, the outermost first: `moduleTemp[2,5]` is the fifth
   module of the second rack, the racks 100 registers apart and the modules 2. `first` is the
@@ -160,7 +163,7 @@ A device runs its programs once a scan, holding its memory for the length of the
 master never reads half of one. A program reaches outside itself by name:
 
 - the values of its device's maps, by their names (in any case; anything but letters and digits
-  written `_`), in engineering units; an array of the map is an array, `cellVolts[i]`;
+  written `_`), in engineering units; an array of the map is an array, `arr[i]`;
 - its device's memory, by direct address (`%MW100`, `x AT %MD10 : REAL`), where the personality
   says; an array there takes one value of the address's size after another
   (`log AT %MW200 : ARRAY[0..9] OF INT`), and an array of `BOOL` at a bit one bit after another
@@ -346,8 +349,8 @@ expect = ["speed == no-answer", "var:Main.limit == 80"]
 
 An expectation is `NAME OP VALUE`, `OP` one of `==`, `!=`, `<`, `<=`, `>`, `>=`, with `± TOLERANCE`
 (or `+- TOLERANCE`) after the value. `NAME` is a value of the device's maps, read through Modbus,
-an element of an array with its indices (`cellVolts[3]`; as a key of `write` or `set` in quotes,
-`"cellVolts[3]" = 3.3`); a raw address such as `40120`, the register as it goes on the wire;
+an element of an array with its indices (`arr[3]`; as a key of `write` or `set` in quotes,
+`"arr[3]" = 3.3`); a raw address such as `40120`, the register as it goes on the wire;
 `var:PATH`, a variable of the device's programs; or `world:PATH`, one of the world's. Text compares with `==` or `!=` to text in
 quotes, `serial == 'PS-0001'`, and `write` and `set` give a string text. The values of a step's
 `write` go out in the order of their names.

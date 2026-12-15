@@ -17,7 +17,7 @@
 //! doorOpen   = { area = "discrete-input", register = 3, type = "bool" }     # the area by name
 //! version    = { address = 41200, type = "uint16", initial = 3 }
 //! serial     = { address = 41201, type = "string", length = 16, initial = "PS-0001" }
-//! cellVolts  = { address = 42001, type = "uint16", scale = 0.001, unit = "V", count = 16 }
+//! arr  = { address = 42001, type = "uint16", scale = 0.001, unit = "V", count = 16 }
 //! moduleTemp = { address = 43001, type = "int16", count = [4, 8], stride = [100, 2] }
 //!
 //! [bits]
@@ -39,7 +39,7 @@
 //! `true` or `false`, or the text of a string.
 //!
 //! `count` makes a point an array: so many values of its type, one after another from its
-//! address, each a value of its own for a master, `cellVolts[1]` to `cellVolts[16]`, and together
+//! address, each a value of its own for a master, `arr[1]` to `arr[16]`, and together
 //! an `ARRAY[1..16]` for a program. `stride` says how many registers lie from one value to the
 //! next, where other values lie in between; left out, the values are packed. More dimensions take
 //! a list each, the outermost first: `moduleTemp[2,5]` is the fifth module of the second rack,

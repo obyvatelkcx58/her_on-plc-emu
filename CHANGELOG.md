@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Simulated time for scenario tests: with `time = "simulated"` in `[scenario]`, or `plc-emu test --time simulated`, the steps move the site's time and every scan runs at its own moment of it. A scenario takes as long as its scans take to compute, and goes the same way every run. Most scenarios of the example run so: the tests of the examples take 3 seconds instead of 20.
 
-- Arrays in register maps: `count` makes a point so many values of its type one after another, `stride` says how far apart they lie, and lists of both give more dimensions (`count = [4, 8]`). A master, a test and the REST API see each element as a value (`cellVolts[3]`), a program sees an array. A bit field of an array is an array.
+- Arrays in register maps: `count` makes a point so many values of its type one after another, `stride` says how far apart they lie, and lists of both give more dimensions (`count = [4, 8]`). A master, a test and the REST API see each element as a value, a program sees an array. A bit field of an array is an array.
 - Arrays at direct addresses: `log AT %MW200 : ARRAY[0..9] OF INT`, and arrays of `BOOL` at a bit address.
 - The example's station controller shows the speed of each pump as an array.
 - Communication faults in scenarios: `comm = { mode = "silent", seconds = "1m" }` in a step disturbs the device's communication as the REST API does.
