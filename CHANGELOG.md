@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Durations in microseconds and nanoseconds (`0.08us`, `60ns`).
 - The REST API shows the instructions of a device's last scan and how long it takes on the hardware.
 - `plc_emu::cli`: the command line as a library, and `main_as`, which runs it under the name and version of another binary.
+- Register maps: the `string` type, text of a given `length`, two characters a register, which programs see as a `STRING`; and `initial`, what a value holds when the device starts. Scenarios, the REST API and a site's `initial` take text for a string.
+- The example's drives show their model and their status in words.
 
 ### Changed
 

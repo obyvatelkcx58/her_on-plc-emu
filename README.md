@@ -118,6 +118,8 @@ speedLimit = { address = 41100, type = "float32", unit = "%", access = "read-wri
 alarms     = { address = 41060, type = "uint16", alarm = true }
 runCmd     = { address = 17, type = "bool", access = "read-write" }        # coil 17
 doorOpen   = { area = "discrete-input", register = 3, type = "bool" }     # the area by name
+version    = { address = 41200, type = "uint16", initial = 3 }             # held from the start
+serial     = { address = 41201, type = "string", length = 16, initial = "PS-0001" }
 
 [bits]
 pumpFault = { source = "alarms", bits = 0, alarm = true }
@@ -127,8 +129,12 @@ levelBand = { source = "alarms", bits = "6-7", labels = ["Normal", "Low", "Very 
 - Addresses follow the Modicon convention: `4xxxx` holding registers, `3xxxx` input registers,
   `1xxxx` discrete inputs, below 10000 coils; six digits above 9999 (`410000`). Or name the area
   and give the register as it goes on the wire.
-- Types: `bool`, `int16`, `uint16`, `int32`, `uint32`, `int64`, `uint64`, `float32`, `float64`.
-  The engineering value is `raw * scale + offset`.
+- Types: `bool`, `int16`, `uint16`, `int32`, `uint32`, `int64`, `uint64`, `float32`, `float64`,
+  `string`. The engineering value is `raw * scale + offset`.
+- A `string` is text, two characters a register, the first in the high byte, padded with NUL:
+  `length` says how many characters it holds. A program sees it as a `STRING`.
+- `initial`: what a value holds when the device starts, 0 or no text when left out. A number,
+  `true` or `false`, or the text of a string; a site's `initial` overrides it.
 - `access`: `read` (the default), `read-write` or `write`; `min` and `max` bound what a master may
   write, and the personality says what a value out of range gets.
 - Bit fields are values of their own, written by programs and read by masters.
@@ -318,8 +324,9 @@ expect = ["var:Main.state == 4", "world:Tank.inflow == 12.5"]
 An expectation is `NAME OP VALUE`, `OP` one of `==`, `!=`, `<`, `<=`, `>`, `>=`, with `± TOLERANCE`
 (or `+- TOLERANCE`) after the value. `NAME` is a value of the device's maps, read through Modbus; a
 raw address such as `40120`, the register as it goes on the wire; `var:PATH`, a variable of the
-device's programs; or `world:PATH`, one of the world's. The values of a step's `write` go out in
-the order of their names.
+device's programs; or `world:PATH`, one of the world's. Text compares with `==` or `!=` to text in
+quotes, `serial == 'PS-0001'`, and `write` and `set` give a string text. The values of a step's
+`write` go out in the order of their names.
 
 ## REST API
 
@@ -328,8 +335,8 @@ the order of their names.
 | `GET /api/health` | The site's name, uptime and devices |
 | `GET /api/devices` | Every device: address, personality, scan, state, counters, the time of its last scan on the emulator and on the hardware |
 | `GET /api/devices/{name}` | One device, with its programs, the notes on its maps, its timing, clock and hardware, and the instructions of its last scan |
-| `GET /api/devices/{name}/points` | The values of its maps, in engineering units |
-| `PUT /api/devices/{name}/points/{point}` | `{"value": 12.5}` sets a value as its program would; `{"force": 12.5}` forces it, `{"force": null}` releases it |
+| `GET /api/devices/{name}/points` | The values of its maps, in engineering units; a string's, its text |
+| `PUT /api/devices/{name}/points/{point}` | `{"value": 12.5}`, or a string's `{"value": "text"}`, sets a value as its program would; `{"force": 12.5}` forces it, `{"force": null}` releases it |
 | `GET /api/devices/{name}/variables?filter=x` | Its programs' variables |
 | `PUT /api/devices/{name}/variables` | `{"path": "Main.mode", "value": 2}` |
 | `POST /api/devices/{name}/comm` | `{"mode": "silent" \| "exception" \| "slow" \| "normal", "code": 6, "delay": 0.5, "seconds": 10}` |
