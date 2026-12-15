@@ -65,7 +65,7 @@ use tokio_modbus::{
 };
 
 use crate::{
-    launch::{Bind, Running},
+    launch::{Bind, CommChange, Running},
     site::{self, Site},
 };
 
@@ -98,6 +98,7 @@ struct Header {
     device: Option<String>,
     #[serde(default)]
     time: Time,
+    timeout: Option<Seconds>,
 }
 
 /// One step of a scenario.
@@ -106,6 +107,7 @@ struct Header {
 struct Step {
     name: Option<String>,
     device: Option<String>,
+    comm: Option<CommChange>,
     #[serde(default)]
     set: toml::Table,
     #[serde(default)]
@@ -136,7 +138,91 @@ pub struct Outcome {
     pub passed: usize,
     /// The ones that did not, with why.
     pub failed: Vec<String>,
+    /// The scenario's name.
+    pub name: String,
+    /// Every step, in order.
+    pub steps: Vec<StepOutcome>,
 }
+
+/// How a step went.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StepOutcome {
+    /// Its name, or its number.
+    pub name: String,
+    /// What did not hold; nothing when the step passed.
+    pub failures: Vec<String>,
+    /// How long it took, of the host's time.
+    pub took: Duration,
+}
+
+/// How a device turns a request down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// With this exception.
+    Exception(u8),
+    /// With no answer within the scenario's timeout.
+    NoAnswer,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Refused::Exception(1) => "illegal-function",
+            Refused::Exception(2) => "illegal-address",
+            Refused::Exception(3) => "illegal-value",
+            Refused::Exception(4) => "device-failure",
+            Refused::Exception(6) => "busy",
+            Refused::Exception(code) => return write!(f, "exception {code:02X}"),
+            Refused::NoAnswer => "no-answer",
+        })
+    }
+}
+
+/// How a request is turned down, by the name a scenario gives it.
+fn refusal(name: &str) -> Option<Refused> {
+    Some(
+        match name.trim().to_lowercase().replace(['_', ' '], "-").as_str() {
+            "illegal-function" => Refused::Exception(1),
+            "illegal-address" | "illegal-data-address" => Refused::Exception(2),
+            "illegal-value" | "illegal-data-value" => Refused::Exception(3),
+            "device-failure" | "server-device-failure" => Refused::Exception(4),
+            "busy" | "server-device-busy" => Refused::Exception(6),
+            "no-answer" => Refused::NoAnswer,
+            _ => return None,
+        },
+    )
+}
+
+/// What `refused` asks for: a name, or the number of an exception.
+fn wanted_refusal(text: &str) -> Result<Refused> {
+    let code = || text.trim().parse().ok().filter(|code| *code > 0);
+    refusal(text)
+        .or_else(|| code().map(Refused::Exception))
+        .ok_or_else(|| {
+            anyhow!(
+                "refused = {text:?}: give illegal-function, illegal-address, illegal-value, device-failure, busy, no-answer or the number of an exception"
+            )
+        })
+}
+
+/// What an expectation compares with.
+#[derive(Debug, Clone, PartialEq)]
+enum Wanted {
+    Value(Scalar),
+    /// The read must be turned down so.
+    Refused(Refused),
+}
+
+/// What reading a target gets: its value, or how the device turned the read down, with what a
+/// step that did not expect it says.
+#[derive(Debug, Clone, PartialEq)]
+enum Got {
+    Value(Scalar),
+    Refused(Refused, String),
+}
+
+/// Cells read through Modbus, or how the device turned the read down.
+type Cells = std::result::Result<Vec<u16>, (Refused, String)>;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Op {
@@ -161,7 +247,7 @@ struct Expect {
     text: String,
     target: Target,
     op: Op,
-    value: Scalar,
+    value: Wanted,
     tolerance: f64,
 }
 
@@ -194,7 +280,12 @@ fn expectation(text: &str) -> Result<Expect> {
         if !matches!(op, Op::Eq | Op::Ne) {
             bail!("{text:?}: text compares with == or != only");
         }
-        (Scalar::Text(quoted.to_owned()), 0.0)
+        (Wanted::Value(Scalar::Text(quoted.to_owned())), 0.0)
+    } else if let Some(refused) = refusal(rest) {
+        if op != Op::Eq {
+            bail!("{text:?}: how a read is turned down compares with == only");
+        }
+        (Wanted::Refused(refused), 0.0)
     } else {
         let (value, tolerance) = match rest.split_once('±').or_else(|| rest.split_once("+-")) {
             Some((value, tolerance)) => (
@@ -206,11 +297,11 @@ fn expectation(text: &str) -> Result<Expect> {
         };
         let value = number(value).ok_or_else(|| {
             anyhow!(
-                "{text:?}: {} is not a number, TRUE, FALSE or text in quotes",
+                "{text:?}: {} is not a number, TRUE, FALSE, text in quotes, or how a read is turned down (illegal-address, busy, no-answer, ...)",
                 value.trim()
             )
         })?;
-        (Scalar::Number(value), tolerance)
+        (Wanted::Value(Scalar::Number(value)), tolerance)
     };
     let target = if let Some(path) = name.strip_prefix("var:") {
         Target::Variable(path.trim().to_owned())
@@ -224,6 +315,10 @@ fn expectation(text: &str) -> Result<Expect> {
     } else {
         Target::Point(name.to_owned())
     };
+    if matches!(value, Wanted::Refused(_)) && matches!(target, Target::Variable(_) | Target::World(_))
+    {
+        bail!("{text:?}: a variable is not read through Modbus, and nothing turns that down");
+    }
     Ok(Expect {
         text: text.trim().to_owned(),
         target,
@@ -242,10 +337,13 @@ fn quoted(text: &str) -> Option<&str> {
 }
 
 impl Expect {
-    fn holds(&self, actual: &Scalar) -> bool {
-        let (value, actual) = match (&self.value, actual) {
-            (Scalar::Number(value), Scalar::Number(actual)) => (*value, *actual),
-            (Scalar::Text(value), Scalar::Text(actual)) => {
+    fn holds(&self, got: &Got) -> bool {
+        let (value, actual) = match (&self.value, got) {
+            (Wanted::Refused(wanted), Got::Refused(refused, _)) => return wanted == refused,
+            (Wanted::Value(Scalar::Number(value)), Got::Value(Scalar::Number(actual))) => {
+                (*value, *actual)
+            }
+            (Wanted::Value(Scalar::Text(value)), Got::Value(Scalar::Text(actual))) => {
                 return (value == actual) == (self.op == Op::Eq);
             }
             _ => return false,
@@ -320,42 +418,18 @@ fn encode(tag: &Tag, value: f64, old: &[u16]) -> Vec<u16> {
     }
 }
 
-/// An error of a Modbus call, as a step says it.
-fn exception_name(code: ExceptionCode) -> String {
-    let code = u8::from(code);
-    let name = match code {
-        1 => "illegal-function",
-        2 => "illegal-address",
-        3 => "illegal-value",
-        4 => "device-failure",
-        6 => "busy",
-        _ => return format!("exception {code:02X}"),
-    };
-    name.to_owned()
-}
-
-fn wanted_exception(text: &str) -> Result<u8> {
-    Ok(
-        match text.trim().to_lowercase().replace(['_', ' '], "-").as_str() {
-            "illegal-function" | "1" | "01" => 1,
-            "illegal-address" | "illegal-data-address" | "2" | "02" => 2,
-            "illegal-value" | "illegal-data-value" | "3" | "03" => 3,
-            "device-failure" | "server-device-failure" | "4" | "04" => 4,
-            "busy" | "server-device-busy" | "6" | "06" => 6,
-            other => bail!(
-                "refused = {other:?}: give illegal-function, illegal-address, illegal-value, device-failure or busy"
-            ),
-        },
-    )
-}
-
 /// How often the expectations of `within` are checked.
 const POLL: Duration = Duration::from_millis(50);
+
+/// How long a scenario waits for an answer when it does not say.
+const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A scenario, with its site running.
 struct Run<'a> {
     running: &'a Running,
     clients: HashMap<String, Context>,
+    /// How long it waits for an answer.
+    timeout: Duration,
 }
 
 impl Run<'_> {
