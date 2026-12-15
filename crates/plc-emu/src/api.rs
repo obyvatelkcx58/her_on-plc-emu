@@ -518,3 +518,49 @@ async fn events(State(api): State<Arc<Api>>, Query(since): Query<Since>) -> Repl
     );
     Ok(Json(json!(events)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_route_is_described() {
+        let (_, doc) = described();
+        let doc = serde_json::to_value(&doc).unwrap();
+        let mut paths: Vec<String> = doc["paths"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .flat_map(|(path, item)| {
+                item.as_object()
+                    .unwrap()
+                    .keys()
+                    .map(move |method| format!("{} {path}", method.to_uppercase()))
+            })
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "GET /api/devices",
+                "GET /api/devices/{name}",
+                "GET /api/devices/{name}/points",
+                "GET /api/devices/{name}/variables",
+                "GET /api/events",
+                "GET /api/health",
+                "GET /api/world/variables",
+                "POST /api/devices/{name}/comm",
+                "POST /api/devices/{name}/{action}",
+                "PUT /api/devices/{name}/points/{point}",
+                "PUT /api/devices/{name}/variables",
+                "PUT /api/world/variables",
+            ]
+        );
+        assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
+        let comm = &doc["components"]["schemas"]["CommChange"];
+        assert_eq!(comm["required"], json!(["mode"]), "{comm:#}");
+        assert!(comm["properties"]["seconds"]["oneOf"].is_array(), "{comm:#}");
+        let summary = &doc["paths"]["/api/events"]["get"]["summary"];
+        assert!(summary.as_str().unwrap().starts_with("What happened"), "{summary}");
+    }
+}
