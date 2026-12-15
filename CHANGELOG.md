@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `plc-emu test --report FILE` writes how the scenarios went as JSON: every scenario and every step, with what did not hold and how long it took.
 - `POST /api/devices/{name}/comm` takes `delay` and `seconds` as text such as `"500ms"` too.
 - The example's `link.toml`: a station off the network, whose watchdog stops the pumps.
+- How late scans start: `GET /api/devices` shows `late_us`, `max_late_us`, `mean_late_us` and `overruns` (scans so late that a cycle was left out) for each device, and `GET /api/health` for the world.
+- `plc-emu run --cpu N --priority N --spin DURATION --lock-memory` (Linux): the thread that scans runs on a CPU of its own, under the real-time policy `SCHED_FIFO`, spins the last moment before each scan, with the process's memory kept in RAM. A setting that cannot be made stops the emulator with what it needs. The README's "Real time" section shows what each setting gives, and how to set them in Docker.
+- The crate `plc-emu-rt`: these settings, the only unsafe code of the emulator, on the `libc` crate.
 
 ### Fixed
 

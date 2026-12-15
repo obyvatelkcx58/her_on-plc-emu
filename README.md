@@ -34,6 +34,7 @@ on the wire.
   - [Programs](#programs)
   - [Personalities](#personalities)
   - [Timing and the probe](#timing-and-the-probe)
+- [Real time](#real-time)
   - [Scenario tests](#scenario-tests)
   - [REST API](#rest-api)
   - [The example](#the-example)
@@ -59,7 +60,7 @@ The commands:
 
 | Command | What it does |
 | --- | --- |
-| `plc-emu run SITE` | Runs a site: its devices on the network, their programs, the world, the REST API |
+| `plc-emu run SITE` | Runs a site: its devices on the network, their programs, the world, the REST API; `--cpu`, `--priority`, `--spin` and `--lock-memory` set its scans for [real time](#real-time) |
 | `plc-emu check FILE...` | Reads a site, or program files (`.st`, PLCopen `.xml`), and says what is wrong; runs nothing |
 | `plc-emu test SCENARIO...` | Runs scenario tests, each against its site on free ports; `--time simulated` or `--time real` runs them all so; `--report FILE` writes how it went as JSON |
 | `plc-emu probe ADDRESS` | Measures a real controller with reads only (functions 1, 2, 3, 4, 17 and 43) |
@@ -309,6 +310,81 @@ plc-emu probe 192.168.1.10 --unit 1 --register 100 --watch 200 --draft my-plc.to
 `--connections N` opens N connections at once to find the limit; on a controller in service that
 may lock another master out for a moment, so it is off unless asked.
 
+## Real time
+
+The scans of a site run on one thread, against absolute moments: a scan that starts late does not
+move the next one, and a site does not drift from the clock. How late a scan starts is up to the
+host. `GET /api/devices` shows it for each device: `late_us` for the last scan, `max_late_us`,
+`mean_late_us`, and `overruns`, the scans that started so late that a whole cycle was left out.
+`GET /api/health` shows the same for the world.
+
+On a busy host an ordinary thread waits its turn. `plc-emu run` can set the thread that scans
+for real time (Linux):
+
+| Option | What it does |
+| --- | --- |
+| `--cpu N` | Runs the thread on CPU N alone |
+| `--priority N` | Gives it the real-time policy `SCHED_FIFO` at priority N, 1 to 99: it runs before every ordinary thread as soon as it wakes. Needs `CAP_SYS_NICE` or a real-time priority limit as high (`ulimit -r 99`) |
+| `--spin DURATION` | Stops sleeping this long before each scan, such as `100us`, and spins until the scan is due: the scan starts within microseconds of it, whatever the kernel takes to wake a thread. A CPU stays busy for that long every scan |
+| `--lock-memory` | Keeps the process's memory in RAM. Needs no limit on locked memory (`ulimit -l unlimited`) or `CAP_IPC_LOCK` |
+
+The emulator stops with an error when a setting cannot be made. It never runs without one that
+was asked for. In a container, the same settings take limits, and no other privilege:
+
+```bash
+docker run --ulimit rtprio=99 --ulimit memlock=-1 --cpuset-cpus 2,3 IMAGE \
+  run /app/site.toml --cpu 3 --priority 80 --spin 100us --lock-memory
+```
+
+```yaml
+services:
+  plc:
+    image: IMAGE
+    command: ["run", "/app/site.toml", "--cpu", "3", "--priority", "80", "--spin", "100us", "--lock-memory"]
+    cpuset: "2,3"
+    ulimits:
+      rtprio: 99
+      memlock: -1
+```
+
+The table shows how late a 1 ms scan started over 20 s on a desktop with 16 CPUs and a stock
+Ubuntu kernel (`PREEMPT_DYNAMIC`). The loaded runs had 32 processes spinning on the CPUs:
+
+| Settings | Idle: mean, worst | 32 busy: mean, worst | Cycles left out, busy |
+| --- | --- | --- | --- |
+| none | 56 us, 5.7 ms | 123 us, 17.7 ms | 472 of 21 000 |
+| `--cpu` | 69 us, 4.1 ms | 94 us, 28.8 ms | 233 |
+| `--spin 200us` | 0 us, 3.0 ms | 355 us, 22.0 ms | 1 879 |
+| `--cpu --priority 80` | 5 us, 3.0 ms | 6 us, 4.6 ms | 4 |
+| `--cpu --priority 80 --lock-memory` | 5 us, 91 us | 7 us, 3.6 ms | 6 |
+| `--cpu --priority 80 --spin 100us` | 0 us, 20 us | 0 us, 152 us | 0 |
+
+Pinning and spinning without a real-time priority help an idle host, and make a busy one worse:
+the thread is held to a busy CPU, or uses up its turn spinning. With the priority, the worst case
+falls from tens of milliseconds to a few. With the spin as well, it falls to tens or hundreds of
+microseconds.
+
+**Is it hard real time?** No. Hard real time means a bound that holds on every scan, and that is
+the kernel's to give, not a program's. It takes a `PREEMPT_RT` kernel and CPUs that the kernel
+keeps for the emulator (`isolcpus`, `nohz_full`, `rcu_nocbs`, interrupts moved elsewhere with
+`irqaffinity`). A container shares the host's kernel, so it can be no more real-time than the
+host. Even then, part of the emulator is not real-time:
+
+- the REST API locks the runtime while it lists devices or variables, or pokes one, and a scan
+  that is due meanwhile waits;
+- programs allocate memory as they run;
+- each Modbus request locks the memory of its device, briefly.
+
+The settings above make the emulator start a scan within microseconds of its moment, and keep the
+worst case in the hundreds of microseconds on a busy host. That is enough to test a master's
+timing against a controller.
+
+The scans of every device of a site, and of its world, run one after another on the one thread,
+in the same order every time. That keeps the values that devices read of each other consistent,
+and a scenario in simulated time identical from run to run. A site whose scans take longer in
+total than its shortest cycle shows overruns. Split it into sites of their own, each in its own
+process and on its own CPU.
+
 ## Scenario tests
 
 A scenario starts its site on free ports and runs steps that write, wait and check through Modbus:
@@ -412,7 +488,7 @@ not start has an `error` in place of its steps and counts as one that failed.
 | Method and path | What it does |
 | --- | --- |
 | `GET /api/health` | The site's name, uptime and devices |
-| `GET /api/devices` | Every device: address, personality, scan, state, counters, the time of its last scan on the emulator and on the hardware |
+| `GET /api/devices` | Every device: address, personality, scan, state, counters, the time of its last scan on the emulator and on the hardware, how late its scans start (`late_us`, `max_late_us`, `mean_late_us`, `overruns`) |
 | `GET /api/devices/{name}` | One device, with its programs, the notes on its maps, its timing, clock and hardware, and the instructions of its last scan |
 | `GET /api/devices/{name}/points` | The values of its maps, in engineering units; a string's, its text; an array's, each element as `name[3]` |
 | `PUT /api/devices/{name}/points/{point}` | `{"value": 12.5}`, or a string's `{"value": "text"}`, sets a value as its program would; `{"force": 12.5}` forces it, `{"force": null}` releases it |
@@ -456,10 +532,11 @@ clone, `make pre-commit-install` installs the hooks of `.pre-commit-config.yaml`
 | `plc-emu-st` | Structured Text: the parser and the interpreter |
 | `plc-emu-plcopen` | PLCopen XML (ladder, FBD, ST) to Structured Text |
 | `plc-emu-modbus` | The Modbus TCP server and the probe |
+| `plc-emu-rt` | The real-time settings of the thread that scans; the only crate with unsafe code |
 | `plc-emu` | Sites, the runtime, scenario tests, the REST API and the command line |
 
 The dependencies: tokio, tokio-modbus, axum, clap, serde, serde_json, toml, thiserror, anyhow,
-tracing, tracing-subscriber and roxmltree.
+tracing, tracing-subscriber, roxmltree and libc.
 
 A project that keeps its own sites in a repository of its own can ship the emulator under its own
 name. It needs a binary crate with `plc-emu` as a dependency (by path, or git) whose `main` runs
