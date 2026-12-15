@@ -3,13 +3,31 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
 CARGO ?= cargo
+TRIVY ?= trivy
 # The site of run and check, and the scenarios of scenarios.
 SITE ?= examples/pumping/site.toml
 SCENARIOS ?= examples/pumping/tests/*.toml
 
 PLC_EMU = $(CARGO) run -q -p plc-emu --
 
-.PHONY: help build b release test t run check scenarios fmt fmt-check clippy lint pre-commit-install clean
+.PHONY: help \
+	build \
+	b \
+	release \
+	test \
+	t \
+	trivy-install \
+	scan \
+	trivy \
+	run \
+	check \
+	scenarios \
+	fmt \
+	fmt-check \
+	clippy \
+	lint \
+	pre-commit-install \
+	clean
 
 help: ## Show available targets
 	@grep -hE '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "} {printf "  %-20s %s\n", $$1, $$2}'
@@ -26,6 +44,14 @@ test: ## Run the unit tests, the doc tests and the scenarios of the examples
 	$(CARGO) test --workspace
 
 t: test ## Short for test
+
+trivy-install: ## Install Trivy
+	curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin v0.76.0
+
+scan: ## Run Trivy and fail on HIGH/CRITICAL vulnerabilities
+	$(TRIVY) fs --scanners vuln --severity HIGH,CRITICAL --exit-code 1 $(TRIVY_SKIP_DIRS) .
+
+trivy: scan ## Alias for scan
 
 run: ## Run a site and its REST API (SITE=..., the example pump station by default)
 	$(PLC_EMU) run $(SITE)
