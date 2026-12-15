@@ -31,6 +31,8 @@
 //! `± TOLERANCE` (or `+- TOLERANCE`) after the value where `==` should allow some. `NAME` is a
 //! value of the device's maps, read through Modbus; a Modicon address such as `40120` (the raw
 //! word); `var:PATH`, a variable of the device's programs; or `world:PATH`, one of the world's.
+//! Text, of a string or a `STRING`, compares with `==` or `!=` to text in quotes:
+//! `serial == 'PS-0001'`; `write` and `set` give a string text as well.
 //! Within a step, the values of `write` go out in the order of their names: to write in another
 //! order, use a step each.
 
@@ -41,7 +43,8 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use plc_emu_core::{Area, DataType, Seconds, Tag, codec, map::parse_address};
+use plc_emu_core::{Area, DataType, Scalar, Seconds, Tag, codec, map::parse_address};
+use plc_emu_st::Value;
 use serde::Deserialize;
 use tokio_modbus::{
     ExceptionCode, Slave,
@@ -122,7 +125,7 @@ struct Expect {
     text: String,
     target: Target,
     op: Op,
-    value: f64,
+    value: Scalar,
     tolerance: f64,
 }
 
@@ -151,15 +154,28 @@ fn expectation(text: &str) -> Result<Expect> {
         .ok_or_else(|| anyhow!("{text:?} is not NAME OP VALUE, OP one of == != < <= > >="))?;
     let name = text[..at].trim();
     let rest = &text[at + symbol.len()..];
-    let (value, tolerance) = match rest.split_once('±').or_else(|| rest.split_once("+-")) {
-        Some((value, tolerance)) => (
-            value,
-            number(tolerance).ok_or_else(|| anyhow!("{text:?}: the tolerance is not a number"))?,
-        ),
-        None => (rest, 0.0),
+    let (value, tolerance) = if let Some(quoted) = quoted(rest) {
+        if !matches!(op, Op::Eq | Op::Ne) {
+            bail!("{text:?}: text compares with == or != only");
+        }
+        (Scalar::Text(quoted.to_owned()), 0.0)
+    } else {
+        let (value, tolerance) = match rest.split_once('±').or_else(|| rest.split_once("+-")) {
+            Some((value, tolerance)) => (
+                value,
+                number(tolerance)
+                    .ok_or_else(|| anyhow!("{text:?}: the tolerance is not a number"))?,
+            ),
+            None => (rest, 0.0),
+        };
+        let value = number(value).ok_or_else(|| {
+            anyhow!(
+                "{text:?}: {} is not a number, TRUE, FALSE or text in quotes",
+                value.trim()
+            )
+        })?;
+        (Scalar::Number(value), tolerance)
     };
-    let value = number(value)
-        .ok_or_else(|| anyhow!("{text:?}: {} is not a number, TRUE or FALSE", value.trim()))?;
     let target = if let Some(path) = name.strip_prefix("var:") {
         Target::Variable(path.trim().to_owned())
     } else if let Some(path) = name.strip_prefix("world:") {
@@ -181,17 +197,43 @@ fn expectation(text: &str) -> Result<Expect> {
     })
 }
 
+/// The text between the quotes of `text`, `'...'` or `"..."`.
+fn quoted(text: &str) -> Option<&str> {
+    let text = text.trim();
+    ['\'', '"']
+        .into_iter()
+        .find_map(|quote| text.strip_prefix(quote)?.strip_suffix(quote))
+}
+
 impl Expect {
-    fn holds(&self, actual: f64) -> bool {
-        let near = (actual - self.value).abs() <= self.tolerance;
+    fn holds(&self, actual: &Scalar) -> bool {
+        let (value, actual) = match (&self.value, actual) {
+            (Scalar::Number(value), Scalar::Number(actual)) => (*value, *actual),
+            (Scalar::Text(value), Scalar::Text(actual)) => {
+                return (value == actual) == (self.op == Op::Eq);
+            }
+            _ => return false,
+        };
+        let near = (actual - value).abs() <= self.tolerance;
         match self.op {
             Op::Eq => near,
             Op::Ne => !near,
-            Op::Lt => actual < self.value,
-            Op::Le => actual <= self.value + self.tolerance,
-            Op::Gt => actual > self.value,
-            Op::Ge => actual >= self.value - self.tolerance,
+            Op::Lt => actual < value,
+            Op::Le => actual <= value + self.tolerance,
+            Op::Gt => actual > value,
+            Op::Ge => actual >= value - self.tolerance,
         }
+    }
+}
+
+/// A program's variable as an expectation takes it: a number, or the text of a `STRING`.
+fn variable(path: &str, value: Value) -> Result<Scalar> {
+    match value {
+        Value::Str(text) => Ok(Scalar::Text(text)),
+        other => other
+            .as_f64()
+            .map(Scalar::Number)
+            .ok_or_else(|| anyhow!("{path} is {}, not a number or text", other.kind())),
     }
 }
 
@@ -406,7 +448,7 @@ impl Run<'_> {
         }
     }
 
-    async fn read_point(&mut self, device: &str, name: &str) -> Result<f64> {
+    async fn read_point(&mut self, device: &str, name: &str) -> Result<Scalar> {
         let tag = self.tag(device, name)?;
         let count = if tag.area.is_bits() {
             1
@@ -414,20 +456,37 @@ impl Run<'_> {
             tag.registers()
         };
         let words = self.read(device, tag.area, tag.register, count).await?;
-        Ok(if tag.area.is_bits() {
-            f64::from(words[0])
-        } else {
-            decode(&tag, &words)
+        Ok(match tag.data_type {
+            _ if tag.area.is_bits() => Scalar::Number(f64::from(words[0])),
+            DataType::String(_) => Scalar::Text(codec::decode_text(tag.byte_order, &words)),
+            _ => Scalar::Number(decode(&tag, &words)),
         })
     }
 
     /// Writes a value of the map, or a raw word at a Modicon address.
-    async fn write_point(&mut self, device: &str, name: &str, value: f64) -> Result<Option<u8>> {
+    async fn write_point(
+        &mut self,
+        device: &str,
+        name: &str,
+        value: &Scalar,
+    ) -> Result<Option<u8>> {
         if let Ok(address) = name.parse::<u32>() {
+            let Scalar::Number(value) = value else {
+                bail!("{name} is a register: it takes a number");
+            };
             let (area, register) = parse_address(address, 0).map_err(|e| anyhow!(e))?;
-            return self.write(device, area, register, &[value as u16]).await;
+            return self.write(device, area, register, &[*value as u16]).await;
         }
         let tag = self.tag(device, name)?;
+        let value = match (tag.data_type, value) {
+            (DataType::String(registers), Scalar::Text(text)) => {
+                let words = codec::encode_text(tag.byte_order, text, registers);
+                return self.write(device, tag.area, tag.register, &words).await;
+            }
+            (DataType::String(_), Scalar::Number(_)) => bail!("{name} is a string: it takes text"),
+            (_, Scalar::Text(_)) => bail!("{name} is a number: it takes a number"),
+            (_, Scalar::Number(value)) => *value,
+        };
         if tag.area.is_bits() {
             return self
                 .write(device, tag.area, tag.register, &[u16::from(value != 0.0)])
@@ -443,13 +502,13 @@ impl Run<'_> {
         self.write(device, tag.area, tag.register, &words).await
     }
 
-    async fn actual(&mut self, device: &str, target: &Target) -> Result<f64> {
+    async fn actual(&mut self, device: &str, target: &Target) -> Result<Scalar> {
         let at = |runtime: &crate::runtime::Runtime| runtime.station(device);
         match target {
             Target::Point(name) => self.read_point(device, name).await,
-            Target::Register(area, register) => {
-                Ok(f64::from(self.read(device, *area, *register, 1).await?[0]))
-            }
+            Target::Register(area, register) => Ok(Scalar::Number(f64::from(
+                self.read(device, *area, *register, 1).await?[0],
+            ))),
             Target::Variable(path) => {
                 let runtime = self
                     .running
@@ -459,9 +518,7 @@ impl Run<'_> {
                 let value = runtime
                     .watch(at(&runtime), path)
                     .ok_or_else(|| anyhow!("{device} has no variable {path}"))?;
-                value
-                    .as_f64()
-                    .ok_or_else(|| anyhow!("{path} is {}, not a number", value.kind()))
+                variable(path, value)
             }
             Target::World(path) => {
                 let runtime = self
@@ -472,9 +529,7 @@ impl Run<'_> {
                 let value = runtime
                     .watch(None, path)
                     .ok_or_else(|| anyhow!("the world has no variable {path}"))?;
-                value
-                    .as_f64()
-                    .ok_or_else(|| anyhow!("{path} is {}, not a number", value.kind()))
+                variable(path, value)
             }
         }
     }
@@ -483,12 +538,15 @@ impl Run<'_> {
     async fn step(&mut self, step: &Step, device: &str) -> Result<Vec<String>> {
         let mut failures = Vec::new();
         for (name, value) in &step.set {
-            let value = number(&value.to_string())
-                .ok_or_else(|| anyhow!("set {name}: {value} is not a number"))?;
+            let value = site::scalar(value).with_context(|| format!("set {name}"))?;
             let tag = self.tag(device, name)?;
             let reach = self.running.device(device).expect("tag found it");
             let id = reach.device.tag(&tag.name).expect("the same device");
-            reach.device.image().set(id, value);
+            reach
+                .device
+                .image()
+                .set_scalar(id, &value)
+                .map_err(|e| anyhow!("set {name}: {e}"))?;
         }
         for (table, at) in [(&step.world, None), (&step.poke, Some(device))] {
             for (path, value) in table {
@@ -512,9 +570,8 @@ impl Run<'_> {
         }
         let wanted = step.refused.as_deref().map(wanted_exception).transpose()?;
         for (name, value) in &step.write {
-            let value = number(&value.to_string())
-                .ok_or_else(|| anyhow!("write {name}: {value} is not a number"))?;
-            let refused = self.write_point(device, name, value).await?;
+            let value = site::scalar(value).with_context(|| format!("write {name}"))?;
+            let refused = self.write_point(device, name, &value).await?;
             match (refused, wanted) {
                 (None, None) => {}
                 (Some(code), Some(want)) if code == want => {}
@@ -543,7 +600,7 @@ impl Run<'_> {
             let mut misses = Vec::new();
             for expect in &expectations {
                 match self.actual(device, &expect.target).await {
-                    Ok(actual) if expect.holds(actual) => {}
+                    Ok(actual) if expect.holds(&actual) => {}
                     Ok(actual) => misses.push(format!("{}: it is {actual}", expect.text)),
                     Err(error) => misses.push(format!("{}: {error:#}", expect.text)),
                 }
@@ -639,21 +696,29 @@ mod tests {
 
     #[test]
     fn expectations() {
+        let n = Scalar::Number;
         let e = expectation("speed <= 2500 ± 1").unwrap();
         assert_eq!(
-            (e.target.clone(), e.op, e.value, e.tolerance),
-            (Target::Point("speed".into()), Op::Le, 2500.0, 1.0)
+            (e.target.clone(), e.op, e.value.clone(), e.tolerance),
+            (Target::Point("speed".into()), Op::Le, n(2500.0), 1.0)
         );
-        assert!(e.holds(2501.0) && !e.holds(2501.5));
+        assert!(e.holds(&n(2501.0)) && !e.holds(&n(2501.5)));
         let e = expectation("var:Main.state == 4").unwrap();
         assert_eq!(e.target, Target::Variable("Main.state".into()));
         let e = expectation("40120 != 0").unwrap();
         assert_eq!(e.target, Target::Register(Area::HoldingRegister, 120));
-        assert!(e.holds(3.0) && !e.holds(0.0));
+        assert!(e.holds(&n(3.0)) && !e.holds(&n(0.0)));
         let e = expectation("running = TRUE").unwrap();
-        assert_eq!((e.op, e.value), (Op::Eq, 1.0));
+        assert_eq!((e.op, e.value), (Op::Eq, n(1.0)));
         let e = expectation("world:Tank.inflow == 50 +- 0.01").unwrap();
-        assert!(e.holds(49.995) && !e.holds(49.98));
+        assert!(e.holds(&n(49.995)) && !e.holds(&n(49.98)));
+        let text = |t: &str| Scalar::Text(t.into());
+        let e = expectation("serial == 'PS-0001'").unwrap();
+        assert_eq!(e.value, text("PS-0001"));
+        assert!(e.holds(&text("PS-0001")) && !e.holds(&text("PS-0002")) && !e.holds(&n(0.0)));
+        let e = expectation(r#"var:Main.msg != "a +- b""#).unwrap();
+        assert!(e.holds(&text("ab")) && !e.holds(&text("a +- b")));
+        assert!(expectation("serial < 'B'").is_err());
         assert!(expectation("speed is big").is_err());
         assert!(expectation("== 3").is_err());
         assert_eq!(wanted_exception("Illegal value").unwrap(), 3);

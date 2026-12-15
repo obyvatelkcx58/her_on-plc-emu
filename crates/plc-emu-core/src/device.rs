@@ -17,7 +17,7 @@ use std::{
 use serde::Serialize;
 
 use crate::{
-    codec::{self, ByteOrder, DataType},
+    codec::{self, ByteOrder, DataType, Scalar},
     events::EventLog,
     map::{Access, Area, RegisterMap},
     memory::Memory,
@@ -124,8 +124,8 @@ pub struct TagValue {
     /// Its type, such as `float32`, or `bits 6-7`.
     #[serde(rename = "type")]
     pub kind: String,
-    /// Its engineering value.
-    pub value: f64,
+    /// Its engineering value, or its text.
+    pub value: Scalar,
     /// Its unit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
@@ -186,6 +186,8 @@ pub struct Device {
     by_folded_name: HashMap<String, TagId>,
     /// The points of each area, as (first register, last register, tag), by first register.
     cover: [Vec<(u16, u16, TagId)>; 4],
+    /// The most registers a point takes.
+    span: u16,
     state: Mutex<State>,
     events: Arc<EventLog>,
     stats: Stats,
@@ -311,7 +313,13 @@ impl Device {
                 }
             }
         }
-        let memory = Memory::new(&extents, shared.shared_registers, shared.shared_bits);
+        let span = extents.iter().map(|(_, _, n)| *n).max().unwrap_or(1);
+        let mut memory = Memory::new(&extents, shared.shared_registers, shared.shared_bits);
+        for point in maps.iter().flat_map(|map| &map.points) {
+            if let Some(initial) = &point.initial {
+                store(&tags[by_name[&point.name]], &mut memory, initial);
+            }
+        }
         Ok(Device {
             name: name.to_owned(),
             personality,
@@ -319,6 +327,7 @@ impl Device {
             by_name,
             by_folded_name,
             cover,
+            span,
             state: Mutex::new(State {
                 memory,
                 forces: BTreeMap::new(),
@@ -404,7 +413,7 @@ impl Device {
         list[..after]
             .iter()
             .rev()
-            .take_while(|(first, _, _)| address - *first < 4)
+            .take_while(|(first, _, _)| address - *first < self.span)
             .find(|(_, last, _)| *last >= address)
             .map(|(_, _, tag)| *tag)
     }
@@ -574,8 +583,14 @@ impl Device {
                 Some(id) => {
                     let tag = &self.tags[id];
                     let words = &values[offset..offset + usize::from(tag.registers())];
-                    let value = codec::decode(tag.data_type, tag.byte_order, words) * tag.scale
-                        + tag.offset;
+                    let value = match tag.data_type {
+                        DataType::String(_) => {
+                            Scalar::Text(codec::decode_text(tag.byte_order, words))
+                        }
+                        data => Scalar::Number(
+                            codec::decode(data, tag.byte_order, words) * tag.scale + tag.offset,
+                        ),
+                    };
                     let unit = tag
                         .unit
                         .as_deref()
@@ -639,7 +654,7 @@ impl Device {
                     Some((first, last)) => format!("bits {first}-{last}"),
                     None => tag.data_type.name().to_owned(),
                 },
-                value: image.get(id),
+                value: image.scalar(id),
                 unit: tag.unit.clone(),
                 access: tag.access,
                 forced: image.state.forces.contains_key(&id),
@@ -702,8 +717,12 @@ fn take(tag: &Tag, memory: &Memory) -> f64 {
     }
 }
 
-/// Sets `tag` in `memory` to the engineering value `value`.
+/// Sets `tag` in `memory` to the engineering value `value`; a string, which holds no number,
+/// stays as it is.
 fn put(tag: &Tag, memory: &mut Memory, value: f64) {
+    if let DataType::String(_) = tag.data_type {
+        return;
+    }
     let words = match tag.bits {
         Some((first, last)) => {
             let kind = unsigned(tag.data_type);
@@ -720,6 +739,17 @@ fn put(tag: &Tag, memory: &mut Memory, value: f64) {
         ),
     };
     memory.write(tag.area, tag.register, &words);
+}
+
+/// Sets `tag` in `memory` to `value`: a string to its text, any other to its number.
+fn store(tag: &Tag, memory: &mut Memory, value: &Scalar) {
+    match value {
+        Scalar::Number(x) => put(tag, memory, *x),
+        Scalar::Text(text) => {
+            let words = codec::encode_text(tag.byte_order, text, tag.registers());
+            memory.write(tag.area, tag.register, &words);
+        }
+    }
 }
 
 /// A device held for a program's scan: its values by tag, in engineering units.
@@ -745,6 +775,37 @@ impl Image<'_> {
         if !self.state.forces.contains_key(&tag) {
             put(&self.device.tags[tag], &mut self.state.memory, value);
         }
+    }
+
+    /// The text of `tag` if it is a string, else its engineering value.
+    pub fn scalar(&self, tag: TagId) -> Scalar {
+        let tag = &self.device.tags[tag];
+        match tag.data_type {
+            DataType::String(registers) => {
+                let words = self.state.memory.read(tag.area, tag.register, registers);
+                Scalar::Text(codec::decode_text(tag.byte_order, &words))
+            }
+            _ => Scalar::Number(take(tag, &self.state.memory)),
+        }
+    }
+
+    /// Sets `tag` to `value`, unless it is forced: a string to text, any other to a number.
+    pub fn set_scalar(&mut self, tag: TagId, value: &Scalar) -> Result<(), String> {
+        let data = &self.device.tags[tag];
+        match (data.data_type, value) {
+            (DataType::String(_), Scalar::Number(x)) => {
+                return Err(format!("{} is a string, and {x} is not text", data.name));
+            }
+            (DataType::String(_), Scalar::Text(_)) => {}
+            (_, Scalar::Text(text)) => {
+                return Err(format!("{} is a number, and {text:?} is text", data.name));
+            }
+            _ => {}
+        }
+        if !self.state.forces.contains_key(&tag) {
+            store(data, &mut self.state.memory, value);
+        }
+        Ok(())
     }
 
     /// `count` raw cells of `area` from `register`.
@@ -1043,5 +1104,66 @@ mod tests {
         device.set_comm(Comm::Silent, Some(0.001));
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert_eq!(device.comm(), Comm::Normal);
+    }
+
+    #[test]
+    fn strings_and_initial_values() {
+        let map = RegisterMap::parse(
+            r#"
+            [points]
+            serial = { address = 40200, type = "string", length = 12, initial = "PS-0001" }
+            label = { address = 40210, type = "string", length = 8, access = "read-write" }
+            version = { address = 40220, type = "uint16", initial = 3 }
+            "#,
+            "test",
+            "test",
+        )
+        .unwrap();
+        let events = Arc::new(EventLog::new(4));
+        let device = Device::new(
+            "dev",
+            Personality::default(),
+            &[map],
+            &BTreeMap::new(),
+            events,
+        )
+        .unwrap();
+        let holding = Area::HoldingRegister;
+        let (serial, label) = (device.tag("serial").unwrap(), device.tag("label").unwrap());
+        assert_eq!(
+            device.read(holding, 200, 6),
+            Ok(vec![0x5053, 0x2D30, 0x3030, 0x3100, 0, 0])
+        );
+        assert_eq!(
+            device.image().scalar(serial),
+            Scalar::Text("PS-0001".into())
+        );
+        let version = device.tag("version").unwrap();
+        assert_eq!(device.image().scalar(version), Scalar::Number(3.0));
+        // The sixth register of a read-only string is as read-only as its first.
+        assert_eq!(
+            device.write(holding, 205, &[0x4141]),
+            Err(Refusal::IllegalAddress)
+        );
+        assert_eq!(device.write(holding, 210, &[0x4142, 0x4300, 0, 0]), Ok(()));
+        assert_eq!(device.image().scalar(label), Scalar::Text("ABC".into()));
+        assert_eq!(device.events().since(0, 10)[0].text, "label = \"ABC\"");
+        let mut image = device.image();
+        image
+            .set_scalar(label, &Scalar::Text("longer than 8".into()))
+            .unwrap();
+        assert_eq!(image.scalar(label), Scalar::Text("longer t".into()));
+        image.set(label, 5.0);
+        assert_eq!(
+            image.scalar(label),
+            Scalar::Text("longer t".into()),
+            "a number leaves it"
+        );
+        assert!(image.set_scalar(label, &Scalar::Number(1.0)).is_err());
+        assert!(
+            image
+                .set_scalar(version, &Scalar::Text("4".into()))
+                .is_err()
+        );
     }
 }

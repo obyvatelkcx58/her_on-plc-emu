@@ -23,7 +23,7 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use plc_emu_core::{
-    Area, ByteOrder, DataType, Device, EventLog, Image, Rng, Tag, TagId, codec,
+    Area, ByteOrder, DataType, Device, EventLog, Image, Rng, Scalar, Tag, TagId, codec,
     personality::DirectAddress,
 };
 use plc_emu_st::{Direct, Host, Instructions, Machine, ProgramInfo, Resolver, Type, Unit, Value};
@@ -81,6 +81,7 @@ fn tag_type(tag: &Tag) -> Type {
         DataType::Uint64 => Type::ULINT,
         DataType::Float32 => Type::Real,
         DataType::Float64 => Type::LReal,
+        DataType::String(_) => Type::Str,
     }
 }
 
@@ -341,8 +342,10 @@ impl Host for ScanHost<'_> {
         };
         match binding {
             Binding::Tag { device, tag, ty } => {
-                let x = self.with_image(*device, |image| image.get(*tag));
-                to_value(ty, x)
+                match self.with_image(*device, |image| image.scalar(*tag)) {
+                    Scalar::Number(x) => to_value(ty, x),
+                    Scalar::Text(text) => Value::Str(text),
+                }
             }
             Binding::World { index } => self
                 .world
@@ -375,10 +378,17 @@ impl Host for ScanHost<'_> {
             return;
         };
         match binding {
-            Binding::Tag { device, tag, .. } => {
-                let x = number(&value);
-                self.with_image(*device, |image| image.set(*tag, x));
-            }
+            Binding::Tag { device, tag, .. } => match value {
+                // A program assigns a STRING only to a string: the types are checked.
+                Value::Str(text) => {
+                    let text = Scalar::Text(text);
+                    let _ = self.with_image(*device, |image| image.set_scalar(*tag, &text));
+                }
+                other => {
+                    let x = number(&other);
+                    self.with_image(*device, |image| image.set(*tag, x));
+                }
+            },
             Binding::World { index } => {
                 if let Some(world) = self.world.as_mut() {
                     world.store_global(*index, path, value);
@@ -614,7 +624,10 @@ impl Runtime {
                         config.name
                     )
                 })?;
-                device.image().set(tag, *value);
+                device
+                    .image()
+                    .set_scalar(tag, value)
+                    .map_err(|e| anyhow!("device {}: initial: {e}", config.name))?;
             }
             devices.push(Arc::new(device));
         }

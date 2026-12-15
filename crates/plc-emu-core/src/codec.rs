@@ -6,8 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 /// How a value is held in registers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DataType {
     /// One register (or one coil), true when it is not 0.
     Bool,
@@ -27,6 +26,8 @@ pub enum DataType {
     Uint64,
     /// Four registers, IEEE 754 double precision.
     Float64,
+    /// Text in this many registers, two bytes a register: see [`decode_text`].
+    String(u16),
 }
 
 impl DataType {
@@ -36,12 +37,16 @@ impl DataType {
             DataType::Bool | DataType::Int16 | DataType::Uint16 => 1,
             DataType::Int32 | DataType::Uint32 | DataType::Float32 => 2,
             DataType::Int64 | DataType::Uint64 | DataType::Float64 => 4,
+            DataType::String(registers) => registers,
         }
     }
 
     /// Whether the value is an integer: bit fields can be taken from it.
     pub fn is_integer(self) -> bool {
-        !matches!(self, DataType::Bool | DataType::Float32 | DataType::Float64)
+        !matches!(
+            self,
+            DataType::Bool | DataType::Float32 | DataType::Float64 | DataType::String(_)
+        )
     }
 
     /// Its name in a register map.
@@ -56,6 +61,7 @@ impl DataType {
             DataType::Int64 => "int64",
             DataType::Uint64 => "uint64",
             DataType::Float64 => "float64",
+            DataType::String(_) => "string",
         }
     }
 }
@@ -124,11 +130,12 @@ fn array<const N: usize>(bytes: &[u8]) -> [u8; N] {
     out
 }
 
-/// The raw number in `words`, before any scaling: a bool is 0 or 1. Words missing at the end
-/// count as 0.
+/// The raw number in `words`, before any scaling: a bool is 0 or 1, a string is not a number.
+/// Words missing at the end count as 0.
 pub fn decode(data_type: DataType, order: ByteOrder, words: &[u16]) -> f64 {
     let bytes = reorder(words, order);
     match data_type {
+        DataType::String(_) => f64::NAN,
         DataType::Bool => f64::from(u8::from(words.first().is_some_and(|w| *w != 0))),
         DataType::Int16 => f64::from(i16::from_be_bytes(array(&bytes))),
         DataType::Uint16 => f64::from(u16::from_be_bytes(array(&bytes))),
@@ -142,11 +149,13 @@ pub fn decode(data_type: DataType, order: ByteOrder, words: &[u16]) -> f64 {
 }
 
 /// The words that hold the raw number `raw`. An integer is rounded and saturates at the ends of
-/// its type, as a controller's conversion block does; not-a-number is 0.
+/// its type, as a controller's conversion block does; not-a-number is 0. A string holds no
+/// number: its words are NUL.
 pub fn encode(data_type: DataType, order: ByteOrder, raw: f64) -> Vec<u16> {
     let raw = if raw.is_nan() { 0.0 } else { raw };
     let rounded = raw.round();
     let bytes: Vec<u8> = match data_type {
+        DataType::String(registers) => vec![0; usize::from(registers) * 2],
         DataType::Bool => vec![0, u8::from(raw != 0.0)],
         DataType::Int16 => (rounded as i16).to_be_bytes().to_vec(),
         DataType::Uint16 => (rounded as u16).to_be_bytes().to_vec(),
@@ -168,6 +177,68 @@ pub fn encode(data_type: DataType, order: ByteOrder, raw: f64) -> Vec<u16> {
         .chunks(2)
         .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
         .collect()
+}
+
+/// The text in `words`: two bytes a register, the first in the high byte, up to the first NUL;
+/// bytes that are not UTF-8 are replaced. Of `order`, text takes only the swap of the bytes of
+/// each register (`BADC`, `DCBA`): its registers are in order, whatever the word order of a
+/// number.
+pub fn decode_text(order: ByteOrder, words: &[u16]) -> String {
+    let bytes: Vec<u8> = words
+        .iter()
+        .flat_map(|word| {
+            let [high, low] = word.to_be_bytes();
+            if order.bytes_swapped() {
+                [low, high]
+            } else {
+                [high, low]
+            }
+        })
+        .collect();
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// The `registers` words that hold `text`, padded with NUL; a text too long is cut at the end
+/// of the last character that fits.
+pub fn encode_text(order: ByteOrder, text: &str, registers: u16) -> Vec<u16> {
+    let room = usize::from(registers) * 2;
+    let mut end = text.len().min(room);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bytes = text.as_bytes()[..end].to_vec();
+    bytes.resize(room, 0);
+    bytes
+        .chunks(2)
+        .map(|pair| {
+            if order.bytes_swapped() {
+                u16::from_be_bytes([pair[1], pair[0]])
+            } else {
+                u16::from_be_bytes([pair[0], pair[1]])
+            }
+        })
+        .collect()
+}
+
+/// A value by name: a number in engineering units, a bool being 0 or 1, or the text of a
+/// string.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Scalar {
+    /// A number.
+    Number(f64),
+    /// A text.
+    Text(String),
+}
+
+impl std::fmt::Display for Scalar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Scalar::Number(x) => write!(f, "{x}"),
+            Scalar::Text(text) => write!(f, "{text:?}"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +338,28 @@ mod tests {
             decode(DataType::Float32, ByteOrder::ABCD, &huge),
             f64::from(f32::MAX)
         );
+    }
+
+    #[test]
+    fn text() {
+        let words = encode_text(ByteOrder::ABCD, "ABC", 3);
+        assert_eq!(words, [0x4142, 0x4300, 0x0000]);
+        assert_eq!(decode_text(ByteOrder::ABCD, &words), "ABC");
+        // The word order of a number does not move text; a byte swap does.
+        assert_eq!(encode_text(ByteOrder::CDAB, "ABC", 2), [0x4142, 0x4300]);
+        assert_eq!(encode_text(ByteOrder::DCBA, "ABC", 2), [0x4241, 0x0043]);
+        assert_eq!(decode_text(ByteOrder::BADC, &[0x4241, 0x0043]), "ABC");
+        // Cut where it does not fit, never in a character.
+        assert_eq!(
+            decode_text(ByteOrder::ABCD, &encode_text(ByteOrder::ABCD, "ABCDE", 2)),
+            "ABCD"
+        );
+        assert_eq!(
+            decode_text(ByteOrder::ABCD, &encode_text(ByteOrder::ABCD, "AÄ", 1)),
+            "A"
+        );
+        assert_eq!(encode(DataType::String(2), ByteOrder::ABCD, 7.0), [0, 0]);
+        assert!(decode(DataType::String(2), ByteOrder::ABCD, &[0x4142, 0]).is_nan());
     }
 
     #[test]

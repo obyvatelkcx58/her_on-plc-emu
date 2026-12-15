@@ -5,8 +5,8 @@
 //! | `GET /api/health` | The site's name, uptime and devices |
 //! | `GET /api/devices` | Every device: address, personality, scan, state, counters |
 //! | `GET /api/devices/{name}` | One device, with its programs and the notes on its maps |
-//! | `GET /api/devices/{name}/points` | The values of its maps, in engineering units |
-//! | `PUT /api/devices/{name}/points/{point}` | `{"value": 12.5}` sets a value as its program would; `{"force": 12.5}` forces it, `{"force": null}` releases it |
+//! | `GET /api/devices/{name}/points` | The values of its maps, in engineering units; a string's, its text |
+//! | `PUT /api/devices/{name}/points/{point}` | `{"value": 12.5}` (`{"value": "text"}` for a string) sets a value as its program would; `{"force": 12.5}` forces it, `{"force": null}` releases it |
 //! | `GET /api/devices/{name}/variables?filter=x` | Its programs' variables |
 //! | `PUT /api/devices/{name}/variables` | `{"path": "Main.mode", "value": 2}` |
 //! | `POST /api/devices/{name}/comm` | `{"mode": "silent" \| "exception" \| "slow" \| "normal", "code": 6, "delay": 0.5, "seconds": 10}` |
@@ -22,7 +22,7 @@ use axum::{
     http::StatusCode,
     routing::{get, post, put},
 };
-use plc_emu_core::Comm;
+use plc_emu_core::{Comm, DataType, Scalar};
 use plc_emu_st::Value;
 use serde::Deserialize;
 use serde_json::{Value as Json_, json};
@@ -228,6 +228,9 @@ async fn set_point(
             .or_else(|| v.as_bool().map(|b| f64::from(u8::from(b))))
     };
     if let Some(force) = body.get("force") {
+        if let DataType::String(_) = device.tags()[tag].data_type {
+            return Err(bad("a string cannot be forced"));
+        }
         match force {
             Json_::Null => device.force(tag, None),
             other => device.force(
@@ -236,12 +239,17 @@ async fn set_point(
             ),
         }
     } else if let Some(value) = body.get("value") {
-        let value = number(value).ok_or_else(|| bad("value is a number, true or false"))?;
-        device.image().set(tag, value);
+        let value = match value {
+            Json_::String(text) => Scalar::Text(text.clone()),
+            other => Scalar::Number(
+                number(other).ok_or_else(|| bad("value is a number, true, false or text"))?,
+            ),
+        };
+        device.image().set_scalar(tag, &value).map_err(bad)?;
     } else {
         return Err(bad("give {\"value\": ...} or {\"force\": ...}"));
     }
-    let value = device.image().get(tag);
+    let value = device.image().scalar(tag);
     Ok(Json(
         json!({ "name": device.tags()[tag].name, "value": value }),
     ))

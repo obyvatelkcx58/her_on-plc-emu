@@ -38,7 +38,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use plc_emu_core::{Access, Personality, RegisterMap, Seconds};
+use plc_emu_core::{Access, Personality, RegisterMap, Scalar, Seconds};
 use plc_emu_st::Value;
 use serde::Deserialize;
 
@@ -162,7 +162,7 @@ pub struct DeviceConfig {
     /// Its programs' global variables, set from the site.
     pub params: Vec<(String, Value)>,
     /// Values of its map at start, by name.
-    pub initial: Vec<(String, f64)>,
+    pub initial: Vec<(String, Scalar)>,
     /// What a master may do, against the map.
     pub access: BTreeMap<String, Access>,
     /// What a program error does.
@@ -430,19 +430,22 @@ fn params(table: &toml::Table) -> Result<Vec<(String, Value)>> {
         .collect()
 }
 
-fn initial(table: &toml::Table) -> Result<Vec<(String, f64)>> {
+fn initial(table: &toml::Table) -> Result<Vec<(String, Scalar)>> {
     table
         .iter()
-        .map(|(name, v)| {
-            let number = match v {
-                toml::Value::Boolean(b) => f64::from(u8::from(*b)),
-                toml::Value::Integer(n) => *n as f64,
-                toml::Value::Float(x) => *x,
-                other => bail!("{name}: {other} is not a number"),
-            };
-            Ok((name.clone(), number))
-        })
+        .map(|(name, v)| Ok((name.clone(), scalar(v).with_context(|| name.clone())?)))
         .collect()
+}
+
+/// A value of a map as a site or a scenario gives it: a number, `true` or `false`, or text.
+pub(crate) fn scalar(value: &toml::Value) -> Result<Scalar> {
+    Ok(match value {
+        toml::Value::Boolean(b) => Scalar::Number(f64::from(u8::from(*b))),
+        toml::Value::Integer(n) => Scalar::Number(*n as f64),
+        toml::Value::Float(x) => Scalar::Number(*x),
+        toml::Value::String(text) => Scalar::Text(text.clone()),
+        other => bail!("{other} is not a number, true, false or text"),
+    })
 }
 
 #[cfg(test)]
@@ -510,7 +513,7 @@ mod tests {
             pump.params
                 .contains(&("NAME".into(), Value::Str("x".into())))
         );
-        assert_eq!(pump.initial, [("level".to_owned(), 55.5)]);
+        assert_eq!(pump.initial, [("level".to_owned(), Scalar::Number(55.5))]);
     }
 
     #[test]

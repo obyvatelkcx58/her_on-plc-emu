@@ -23,7 +23,7 @@ pub mod memory;
 pub mod personality;
 pub mod random;
 
-pub use codec::{ByteOrder, DataType};
+pub use codec::{ByteOrder, DataType, Scalar};
 pub use device::{Comm, Device, Image, Refusal, Tag, TagId};
 pub use duration::Seconds;
 pub use events::{Event, EventLog};

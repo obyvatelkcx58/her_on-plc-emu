@@ -15,6 +15,8 @@
 //! alarms     = { address = 41060, type = "uint16", alarm = true }
 //! runCmd     = { address = 17, type = "bool", access = "read-write" }        # coil 17
 //! doorOpen   = { area = "discrete-input", register = 3, type = "bool" }     # the area by name
+//! version    = { address = 41200, type = "uint16", initial = 3 }
+//! serial     = { address = 41201, type = "string", length = 16, initial = "PS-0001" }
 //!
 //! [bits]
 //! pumpFault = { source = "alarms", bits = 0, alarm = true }
@@ -30,6 +32,10 @@
 //! `read-write` or `write`: what a master may do with the value. `alarm = true`, or the name of
 //! the alarm, makes a value an alarm: active while it is not 0.
 //!
+//! A `string` is text, two characters a register: `length` says how many characters it holds.
+//! `initial` is what a value holds when the device starts, 0 or no text when left out: a number,
+//! `true` or `false`, or the text of a string.
+//!
 //! Keys that only a client of the device has a use for (`deadband`, `refresh`) are accepted, so
 //! that one file can describe the device to both sides; any other key is unknown, and each
 //! unknown key is a note that [`RegisterMap::notes`] returns, for `plc-emu check`.
@@ -41,7 +47,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::codec::{ByteOrder, DataType};
+use crate::codec::{self, ByteOrder, DataType, Scalar};
 
 /// What is wrong with a register map, and where.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -212,6 +218,8 @@ pub struct Point {
     pub max: Option<f64>,
     /// An alarm: active while its value is not 0.
     pub alarm: bool,
+    /// What it holds when the device starts, if not 0 or no text.
+    pub initial: Option<Scalar>,
 }
 
 impl Point {
@@ -421,7 +429,9 @@ struct RawPoint {
     area: Option<Area>,
     register: Option<u16>,
     #[serde(rename = "type")]
-    data_type: DataType,
+    data_type: TypeName,
+    length: Option<u16>,
+    initial: Option<RawInitial>,
     byte_order: Option<ByteOrder>,
     scale: Option<f64>,
     offset: Option<f64>,
@@ -433,6 +443,31 @@ struct RawPoint {
     alarm: Option<RawAlarm>,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
+}
+
+/// A type as a map names it; a string's length is a key of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum TypeName {
+    Bool,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float32,
+    Int64,
+    Uint64,
+    Float64,
+    String,
+}
+
+/// `initial = 3`, `true`, or the text of a string.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawInitial {
+    Flag(bool),
+    Number(f64),
+    Text(String),
 }
 
 /// `alarm = true`, or the kind of alarm.
@@ -483,15 +518,49 @@ fn point(place: &str, name: String, raw: RawPoint, base: u8) -> Result<Point, Ma
             ));
         }
     };
-    let data_type = raw.data_type;
+    let data_type = match (raw.data_type, raw.length) {
+        (TypeName::String, Some(length @ 1..)) => DataType::String(length.div_ceil(2)),
+        (TypeName::String, _) => {
+            return Err(MapError::new(
+                place,
+                "a string needs its length: how many characters it holds, two a register",
+            ));
+        }
+        (_, Some(_)) => {
+            return Err(MapError::new(
+                format!("{place} length"),
+                "is the length of a string, and the type is not string",
+            ));
+        }
+        (TypeName::Bool, None) => DataType::Bool,
+        (TypeName::Int16, None) => DataType::Int16,
+        (TypeName::Uint16, None) => DataType::Uint16,
+        (TypeName::Int32, None) => DataType::Int32,
+        (TypeName::Uint32, None) => DataType::Uint32,
+        (TypeName::Float32, None) => DataType::Float32,
+        (TypeName::Int64, None) => DataType::Int64,
+        (TypeName::Uint64, None) => DataType::Uint64,
+        (TypeName::Float64, None) => DataType::Float64,
+    };
+    let text = matches!(data_type, DataType::String(_));
     if area.is_bits() && data_type != DataType::Bool {
         return Err(MapError::new(
             format!("{place} type"),
             format!("a {area} holds one bit: the type must be bool"),
         ));
     }
-    if data_type == DataType::Bool && (raw.scale.is_some() || raw.offset.is_some()) {
-        return Err(MapError::new(place, "a bool cannot be scaled"));
+    if (text || data_type == DataType::Bool) && (raw.scale.is_some() || raw.offset.is_some()) {
+        return Err(MapError::new(
+            place,
+            format!("a {} cannot be scaled", data_type.name()),
+        ));
+    }
+    if text
+        && (raw.min.is_some()
+            || raw.max.is_some()
+            || raw.alarm.as_ref().is_some_and(RawAlarm::is_alarm))
+    {
+        return Err(MapError::new(place, "a string has no min, max or alarm"));
     }
     if u32::from(register) + u32::from(data_type.registers()) > 0x1_0000 {
         return Err(MapError::new(
@@ -521,7 +590,7 @@ fn point(place: &str, name: String, raw: RawPoint, base: u8) -> Result<Point, Ma
             format!("a {area} cannot be written: only coils and holding registers can"),
         ));
     }
-    Ok(Point {
+    let mut point = Point {
         name,
         area,
         register,
@@ -535,7 +604,68 @@ fn point(place: &str, name: String, raw: RawPoint, base: u8) -> Result<Point, Ma
         min: raw.min,
         max: raw.max,
         alarm: raw.alarm.is_some_and(|a| a.is_alarm()),
-    })
+        initial: None,
+    };
+    if let Some(initial) = raw.initial {
+        let place = format!("{place} initial");
+        point.initial = Some(starting_value(&place, initial, &point, raw.length)?);
+    }
+    Ok(point)
+}
+
+/// What `point` holds at start, as `raw` says: text for a string, which must fit its `length`;
+/// a number for any other type, within its min and max and the range of its type.
+fn starting_value(
+    place: &str,
+    raw: RawInitial,
+    point: &Point,
+    length: Option<u16>,
+) -> Result<Scalar, MapError> {
+    let value = match (raw, point.data_type) {
+        (RawInitial::Text(text), DataType::String(_)) => {
+            let length = length.unwrap_or_default();
+            if text.len() > usize::from(length) {
+                return Err(MapError::new(
+                    place,
+                    format!("{text:?} is longer than the {length} characters of the string"),
+                ));
+            }
+            return Ok(Scalar::Text(text));
+        }
+        (RawInitial::Text(text), other) => {
+            return Err(MapError::new(
+                place,
+                format!("{text:?} is text, and a {} holds a number", other.name()),
+            ));
+        }
+        (_, DataType::String(_)) => {
+            return Err(MapError::new(place, "a string holds text, in quotes"));
+        }
+        (RawInitial::Flag(flag), _) => f64::from(u8::from(flag)),
+        (RawInitial::Number(x), _) => x,
+    };
+    if let Some(min) = point.min.filter(|min| value < *min) {
+        return Err(MapError::new(place, format!("{value} is below min {min}")));
+    }
+    if let Some(max) = point.max.filter(|max| value > *max) {
+        return Err(MapError::new(place, format!("{value} is above max {max}")));
+    }
+    if point.data_type.is_integer() {
+        let raw = ((value - point.offset) / point.scale).round();
+        let order = ByteOrder::ABCD;
+        let held = codec::decode(
+            point.data_type,
+            order,
+            &codec::encode(point.data_type, order, raw),
+        );
+        if held != raw {
+            return Err(MapError::new(
+                place,
+                format!("{value} does not fit a {}", point.data_type.name()),
+            ));
+        }
+    }
+    Ok(Scalar::Number(value))
 }
 
 fn bit_field(
@@ -687,5 +817,71 @@ mod tests {
         );
         assert!(bits.unwrap_err().to_string().contains("not an integer"));
         assert!(RegisterMap::parse("[map]\nname = \"x\"", "t", "t").is_err());
+    }
+
+    #[test]
+    fn strings_and_initial_values() {
+        let map = RegisterMap::parse(
+            r#"
+            [points]
+            serial = { address = 40010, type = "string", length = 7, initial = "PS-0001" }
+            version = { address = 40020, type = "uint16", initial = 3 }
+            limit = { address = 40021, type = "int16", scale = 0.1, initial = -12.5 }
+            enabled = { address = 5, type = "bool", initial = true }
+            spare = { address = 40022, type = "string", length = 4 }
+            "#,
+            "t",
+            "t",
+        )
+        .unwrap();
+        let serial = map.point("serial").unwrap();
+        assert_eq!(serial.data_type, DataType::String(4));
+        assert_eq!(serial.registers(), 4);
+        assert_eq!(serial.initial, Some(Scalar::Text("PS-0001".into())));
+        assert_eq!(
+            map.point("version").unwrap().initial,
+            Some(Scalar::Number(3.0))
+        );
+        assert_eq!(
+            map.point("limit").unwrap().initial,
+            Some(Scalar::Number(-12.5))
+        );
+        assert_eq!(
+            map.point("enabled").unwrap().initial,
+            Some(Scalar::Number(1.0))
+        );
+        assert_eq!(map.point("spare").unwrap().initial, None);
+        assert!(map.notes.is_empty(), "{:?}", map.notes);
+
+        let bad = |point: &str| {
+            RegisterMap::parse(&format!("[points]\na = {{ {point} }}"), "t", "t")
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(bad(r#"address = 40001, type = "string""#).contains("needs its length"));
+        assert!(bad(r#"address = 40001, type = "uint16", length = 2"#).contains("not string"));
+        assert!(
+            bad(r#"address = 40001, type = "string", length = 2, scale = 2"#).contains("scaled")
+        );
+        assert!(bad(r#"address = 40001, type = "string", length = 2, max = 2"#).contains("no min"));
+        assert!(
+            bad(r#"address = 40001, type = "string", length = 2, initial = "ABC""#)
+                .contains("longer")
+        );
+        assert!(
+            bad(r#"address = 40001, type = "string", length = 2, initial = 1"#).contains("text")
+        );
+        assert!(
+            bad(r#"address = 40001, type = "uint16", initial = "1""#).contains("holds a number")
+        );
+        assert!(
+            bad(r#"address = 40001, type = "uint16", initial = 70000"#).contains("does not fit")
+        );
+        assert!(bad(r#"address = 40001, type = "uint16", initial = -1"#).contains("does not fit"));
+        assert!(
+            bad(r#"address = 40001, type = "uint16", max = 10, initial = 11"#)
+                .contains("above max")
+        );
+        assert!(bad(r#"address = 465530, type = "string", length = 14"#).contains("65536"));
     }
 }
