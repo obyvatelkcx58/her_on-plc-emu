@@ -5,7 +5,7 @@ name = "generic"
 description = "A strict Modbus TCP server: what the map does not name does not exist."
 references = []              # the documents the values come from; the rest is an assumption
 byte_order = "ABCD"          # of the values whose map does not say: ABCD, CDAB, BADC, DCBA
-scan = "100ms"               # the scan cycle, unless the site sets one
+scan = "100ms"               # the scan cycle, unless the site sets one; 0: cyclic, as soon as the last ends
 functions = [1, 2, 3, 4, 5, 6, 15, 16, 17, 22, 23, 43]   # any other code: exception 01
 unit_id = "any"              # any: every unit id is answered; strict: the device's own only
 unknown_unit = "silent"      # silent, gateway-target-failed (0B), gateway-path-unavailable (0A)
@@ -44,6 +44,14 @@ scan_jitter = "0s"           # a scan takes up to this much longer than `scan`
 [clock]                      # the controller's own clock, which stamps what it measures
 offset = 0.0                 # seconds ahead of the host's clock; negative is behind
 drift_ppm = 0.0              # how fast it runs away, in parts per million
+
+[hardware]                   # what it is, and how fast its processor runs a program
+description = "A Modbus TCP server of no particular make: no processor times, so a scan takes what it takes the emulator."
+cpu = ""                     # the processor the times are of
+bit = "0s"                   # one instruction on bits: a contact, a coil, a logic operation
+word = "0s"                  # one instruction on words: a move, a comparison, integer arithmetic
+float = "0s"                 # one instruction in floating point
+overhead = "0s"              # what the system takes of each scan besides the program
 
 [identity]                   # function 43/14; with no vendor name it answers exception 01
 vendor_name = ""

@@ -28,5 +28,5 @@ pub use device::{Comm, Device, Image, Refusal, Tag, TagId};
 pub use duration::Seconds;
 pub use events::{Event, EventLog};
 pub use map::{Access, Area, RegisterMap};
-pub use personality::{Answer, Clock, Personality, Timing};
+pub use personality::{Answer, Clock, Hardware, Personality, Timing};
 pub use random::Rng;

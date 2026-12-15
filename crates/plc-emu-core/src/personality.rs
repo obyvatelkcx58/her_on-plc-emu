@@ -23,6 +23,14 @@
 //! answer = "end-of-scan"         # requests are served between scans
 //! per_scan = 8                   # and no more than this many of them a scan
 //!
+//! [hardware]                     # what makes a scan take as long as on the real processor
+//! description = "BMX P34 2020: the processor of a Modicon M340 rack"
+//! cpu = "BMX P34 2020"
+//! bit = "0.123us"                # one instruction on bits, on words, in floating point
+//! word = "0.217us"
+//! float = "1us"
+//! overhead = "0.7ms"             # the system's share of each scan
+//!
 //! [iec."%MW"]                    # where a program's %MW100 lives
 //! area = "holding-register"
 //! ```
@@ -256,6 +264,60 @@ pub struct Clock {
     pub drift_ppm: f64,
 }
 
+/// What the device is, and how fast its processor runs a program: what makes a scan take on the
+/// emulator as long as it takes on the real thing. The emulator counts the instructions of each
+/// scan as a data sheet counts them, on bits, on words and in floating point; the scan then ends,
+/// and the requests that wait for its end are served, after `overhead` and the time of those
+/// instructions. With no times the emulator's own time is the scan's, a few microseconds.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Hardware {
+    /// What the device is and what it does.
+    pub description: String,
+    /// The processor the times are of: a CPU module, one model of the family.
+    pub cpu: String,
+    /// One instruction on bits: a contact, a coil, a logic operation, a conditional jump.
+    pub bit: Seconds,
+    /// One instruction on words: a move, a comparison, integer arithmetic, a call.
+    pub word: Seconds,
+    /// One instruction in floating point.
+    pub float: Seconds,
+    /// What the system takes of each scan besides the program: inputs and outputs, diagnostics,
+    /// communication.
+    pub overhead: Seconds,
+}
+
+impl Default for Hardware {
+    fn default() -> Self {
+        Hardware {
+            description: "A Modbus TCP server of no particular make: no processor times, so a scan takes what it takes the emulator.".into(),
+            cpu: String::new(),
+            bit: Seconds(0.0),
+            word: Seconds(0.0),
+            float: Seconds(0.0),
+            overhead: Seconds(0.0),
+        }
+    }
+}
+
+impl Hardware {
+    /// Whether it gives any time; with none, a scan takes what it takes the emulator.
+    pub fn timed(&self) -> bool {
+        [self.bit, self.word, self.float, self.overhead]
+            .iter()
+            .any(|time| time.0 > 0.0)
+    }
+
+    /// The seconds a scan of so many instructions on bits, on words and in floating point takes
+    /// on it, its overhead included.
+    pub fn scan_time(&self, bit: u64, word: u64, float: u64) -> f64 {
+        self.overhead.0
+            + bit as f64 * self.bit.0
+            + word as f64 * self.word.0
+            + float as f64 * self.float.0
+    }
+}
+
 /// What the device says it is: function 43/14 (read device identification) and 17 (report
 /// server id). With no vendor name, function 43 answers exception 01.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
@@ -354,7 +416,8 @@ pub struct Personality {
     pub references: Vec<String>,
     /// The byte order of the values whose map does not say.
     pub byte_order: ByteOrder,
-    /// The scan cycle, unless the site sets one.
+    /// The scan cycle, unless the site sets one; 0 is a cyclic task, whose scan starts again as
+    /// soon as it ends.
     pub scan: Seconds,
     /// The function codes it answers; any other gets exception 01.
     pub functions: Vec<u8>,
@@ -368,6 +431,8 @@ pub struct Personality {
     pub timing: Timing,
     /// The controller's own clock.
     pub clock: Clock,
+    /// What it is, and how fast its processor is.
+    pub hardware: Hardware,
     /// Whether the unit id matters.
     pub unit_id: UnitIdPolicy,
     /// What a request for a unit id nobody has gets.
@@ -410,6 +475,7 @@ impl Default for Personality {
             connections: Connections::default(),
             timing: Timing::default(),
             clock: Clock::default(),
+            hardware: Hardware::default(),
             unit_id: UnitIdPolicy::Any,
             unknown_unit: UnknownUnit::Silent,
             identity: Identity::default(),

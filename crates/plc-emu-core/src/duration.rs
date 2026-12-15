@@ -1,5 +1,5 @@
-//! Durations as the configuration writes them: `"500ms"`, `"2s"`, `"15m"`, `"1h"`, `"1d"`, or a
-//! plain number of seconds.
+//! Durations as the configuration writes them: `"0.08us"`, `"500ms"`, `"2s"`, `"15m"`, `"1h"`,
+//! `"1d"`, or a plain number of seconds.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
@@ -14,17 +14,19 @@ impl Seconds {
     }
 }
 
-/// The seconds in a duration such as `500ms`, `1s`, `15m`, `2h` or `1d`.
+/// The seconds in a duration such as `60ns`, `0.08us`, `500ms`, `1s`, `15m`, `2h` or `1d`.
 pub fn parse_duration(text: &str) -> Result<f64, String> {
     let text = text.trim();
     let split = text
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .ok_or_else(|| format!("duration {text:?} has no unit (ms, s, m, h or d)"))?;
+        .ok_or_else(|| format!("duration {text:?} has no unit (ns, us, ms, s, m, h or d)"))?;
     let (number, unit) = text.split_at(split);
     let number: f64 = number
         .parse()
-        .map_err(|_| format!("duration {text:?} is not a number followed by ms, s, m, h or d"))?;
+        .map_err(|_| format!("duration {text:?} is not a number followed by ns, us, ms, s, m, h or d"))?;
     let seconds = match unit.trim() {
+        "ns" => number / 1e9,
+        "us" | "\u{b5}s" => number / 1e6,
         "ms" => number / 1000.0,
         "s" => number,
         "m" | "min" => number * 60.0,
@@ -32,7 +34,7 @@ pub fn parse_duration(text: &str) -> Result<f64, String> {
         "d" => number * 86_400.0,
         _ => {
             return Err(format!(
-                "duration {text:?}: the unit is not ms, s, m, h or d"
+                "duration {text:?}: the unit is not ns, us, ms, s, m, h or d"
             ));
         }
     };
@@ -68,6 +70,8 @@ mod tests {
     #[test]
     fn durations() {
         assert_eq!(parse_duration("500ms"), Ok(0.5));
+        assert_eq!(parse_duration("0.5us"), Ok(0.5e-6));
+        assert_eq!(parse_duration("60ns"), Ok(60e-9));
         assert_eq!(parse_duration("2s"), Ok(2.0));
         assert_eq!(parse_duration("15m"), Ok(900.0));
         assert_eq!(parse_duration("1.5h"), Ok(5400.0));

@@ -40,7 +40,7 @@ pub mod parser;
 pub mod value;
 
 pub use ast::Unit;
-pub use machine::{Host, Machine, NoHost, ProgramInfo, Resolver};
+pub use machine::{Host, Instructions, Machine, NoHost, ProgramInfo, Resolver};
 pub use parser::parse;
 pub use value::{Type, Value};
 

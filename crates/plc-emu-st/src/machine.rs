@@ -16,6 +16,8 @@ use crate::{
 const DEPTH_LIMIT: u32 = 64;
 /// How many loop turns and calls one scan may take before it counts as stuck.
 const DEFAULT_BUDGET: u64 = 5_000_000;
+/// The instructions a standard function block's body counts for.
+const STD_FB_INSTRUCTIONS: u64 = 4;
 /// How many variables [`Machine::variables`] lists at most.
 const WATCH_LIMIT: usize = 50_000;
 
@@ -1546,6 +1548,43 @@ fn random(state: &mut u64) -> f64 {
     (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
 }
 
+/// The instructions of a scan, counted as a controller's data sheet counts them: each load,
+/// store, operation, call and jump of the program, by what it works on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Instructions {
+    /// On bits: loads and stores of `BOOL` values, logic on them, conditional jumps.
+    pub bit: u64,
+    /// On words: loads and stores of other values, integer arithmetic and comparisons, calls,
+    /// the steps of loops.
+    pub word: u64,
+    /// In floating point: arithmetic, comparisons and conversions of `REAL` and `LREAL` values.
+    pub float: u64,
+}
+
+impl Instructions {
+    /// A load or a store of `value`: a move of a bit or of a word, whatever the word holds.
+    fn moved(&mut self, value: &Value) {
+        match value {
+            Value::Bool(_) => self.bit += 1,
+            _ => self.word += 1,
+        }
+    }
+
+    /// An operation on `value`.
+    fn worked(&mut self, value: &Value) {
+        match value {
+            Value::Bool(_) => self.bit += 1,
+            Value::Real(_) => self.float += 1,
+            _ => self.word += 1,
+        }
+    }
+
+    /// All of them.
+    pub fn total(&self) -> u64 {
+        self.bit + self.word + self.float
+    }
+}
+
 struct Exec<'a> {
     code: &'a Code,
     globals: &'a mut Vec<Value>,
@@ -1557,6 +1596,7 @@ struct Exec<'a> {
     dt: f64,
     budget: u64,
     depth: u32,
+    count: &'a mut Instructions,
 }
 
 impl Exec<'_> {
@@ -1617,6 +1657,7 @@ impl Exec<'_> {
     fn load(&mut self, place: &Place, frame: &mut [Value]) -> Result<Value, Fault> {
         let path = self.path(place, frame)?;
         let value = self.peek(place, &path, frame)?;
+        self.count.moved(&value);
         match (place.bit, value) {
             (None, value) => Ok(value),
             (Some(bit), Value::Int(word)) => Ok(Value::Bool(word >> bit & 1 == 1)),
@@ -1650,6 +1691,7 @@ impl Exec<'_> {
             .ty
             .coerce(value)
             .map_err(|message| Fault::new(place.pos, message))?;
+        self.count.moved(&value);
         match place.base {
             Base::Ext(id) => self.host.store(id, &path, value),
             base => {
@@ -1673,10 +1715,12 @@ impl Exec<'_> {
             Ir::Load(place) => self.load(place, frame),
             Ir::Unary(op, operand, width, pos) => {
                 let operand = self.eval(operand, frame)?;
+                self.count.worked(&operand);
                 value::unary(*op, operand, *width).map_err(|message| Fault::new(*pos, message))
             }
             Ir::Binary(op, left, right, pos) => {
                 let left = self.eval(left, frame)?;
+                self.count.worked(&left);
                 // What the left side settles, the right side is not asked.
                 match (op, &left) {
                     (BinOp::And, Value::Bool(false)) => return Ok(Value::Bool(false)),
@@ -1684,10 +1728,19 @@ impl Exec<'_> {
                     _ => {}
                 }
                 let right = self.eval(right, frame)?;
+                if matches!(right, Value::Real(_)) && !matches!(left, Value::Real(_) | Value::Bool(_)) {
+                    // Integer and floating point meet in floating point.
+                    self.count.word = self.count.word.saturating_sub(1);
+                    self.count.float += 1;
+                }
                 value::binary(*op, left, right).map_err(|message| Fault::new(*pos, message))
             }
             Ir::Convert(to, operand, pos) => {
                 let operand = self.eval(operand, frame)?;
+                match (to, &operand) {
+                    (Type::Real | Type::LReal, _) | (_, Value::Real(_)) => self.count.float += 1,
+                    _ => self.count.word += 1,
+                }
                 value::convert(to, operand).map_err(|message| Fault::new(*pos, message))
             }
             Ir::Builtin(call) => self.builtin(call, frame),
@@ -1721,6 +1774,12 @@ impl Exec<'_> {
         for arg in &call.args {
             args.push(self.eval(arg, frame)?);
         }
+        let result = self.builtin_value(call, &args)?;
+        self.count.worked(&result);
+        Ok(result)
+    }
+
+    fn builtin_value(&mut self, call: &BuiltinCall, args: &[Value]) -> Result<Value, Fault> {
         Ok(match call.function {
             Builtin::EmuDt => Value::Real(self.dt),
             Builtin::EmuTime => Value::Time(self.now_ms),
@@ -1732,7 +1791,7 @@ impl Exec<'_> {
                 self.host.log(&text.join(" "));
                 Value::Bool(true)
             }
-            function => builtins::pure(function, &args, call.width)
+            function => builtins::pure(function, args, call.width)
                 .map_err(|message| Fault::new(call.pos, message))?,
         })
     }
@@ -1749,6 +1808,11 @@ impl Exec<'_> {
         }
         for (slot, place) in &call.in_outs {
             arguments.push((*slot, self.load(place, frame)?));
+        }
+        // The call, and each argument stored in the callee.
+        self.count.word += 1;
+        for (_, value) in &arguments {
+            self.count.moved(value);
         }
         let home = match &call.instance {
             Some(place) => Some((place.base, self.path(place, frame)?)),
@@ -1790,6 +1854,8 @@ impl Exec<'_> {
         }
         result?;
         for ((_, place), value) in call.outputs.iter().chain(&call.in_outs).zip(outputs) {
+            // Loaded from the callee, then stored where the caller wants it.
+            self.count.moved(&value);
             self.store(place, value, frame)?;
         }
         Ok(returned)
@@ -1825,6 +1891,8 @@ impl Exec<'_> {
                         .map_err(|message| bad(field.name, message))?;
                 }
                 builtins::step(kind, vars, self.now_ms);
+                // The body of a timer, a counter, an edge or a flip-flop: a few instructions.
+                self.count.word += STD_FB_INSTRUCTIONS;
                 Ok(())
             }
         }
@@ -1879,6 +1947,7 @@ impl Exec<'_> {
             }
             Stmt::If(arms, otherwise) => {
                 for (condition, body) in arms {
+                    self.count.bit += 1;
                     if self.truth(condition, frame, Pos::default())? {
                         return self.block(body, frame);
                     }
@@ -1890,6 +1959,7 @@ impl Exec<'_> {
                     return Err(Fault::new(*pos, "CASE chooses by an integer"));
                 };
                 for (labels, body) in arms {
+                    self.count.word += 1;
                     if labels
                         .iter()
                         .any(|(low, high)| (*low..=*high).contains(&selector))
@@ -1924,6 +1994,9 @@ impl Exec<'_> {
                 self.store(var, from, frame)?;
                 loop {
                     let at = integer(self.load(var, frame)?)?;
+                    // The comparison with the end, the jump, the step.
+                    self.count.word += 2;
+                    self.count.bit += 1;
                     if (by > 0 && at > to) || (by < 0 && at < to) {
                         break;
                     }
@@ -1939,6 +2012,7 @@ impl Exec<'_> {
             }
             Stmt::While(condition, body, pos) => {
                 while self.truth(condition, frame, *pos)? {
+                    self.count.bit += 1;
                     self.tick(*pos)?;
                     match self.block(body, frame)? {
                         Flow::Exit => break,
@@ -1948,6 +2022,7 @@ impl Exec<'_> {
                 }
             }
             Stmt::Repeat(body, condition, pos) => loop {
+                self.count.bit += 1;
                 self.tick(*pos)?;
                 match self.block(body, frame)? {
                     Flow::Exit => break,
@@ -1987,6 +2062,7 @@ pub struct Machine {
     programs: Vec<Program>,
     rng: u64,
     budget: u64,
+    count: Instructions,
 }
 
 impl Machine {
@@ -2209,6 +2285,7 @@ impl Machine {
             programs,
             rng: 0x9E37_79B9_7F4A_7C15,
             budget: DEFAULT_BUDGET,
+            count: Instructions::default(),
         })
     }
 
@@ -2237,6 +2314,7 @@ impl Machine {
             programs,
             rng,
             budget,
+            count,
             ..
         } = self;
         let Some(program) = programs.get_mut(index) else {
@@ -2260,7 +2338,10 @@ impl Machine {
             dt,
             budget: *budget,
             depth: 0,
+            count,
         };
+        // The program's own call by its task.
+        exec.count.word += 1;
         let result = exec.run_pou(program.pou, &mut frame);
         program.frame = frame;
         result.map_err(|fault| {
@@ -2292,6 +2373,11 @@ impl Machine {
     /// The state `EMU_RANDOM()` starts from; machines with the same one draw the same numbers.
     pub fn seed(&mut self, seed: u64) {
         self.rng = seed | 1;
+    }
+
+    /// The instructions the programs have run since this was last asked, and a new count.
+    pub fn take_instructions(&mut self) -> Instructions {
+        std::mem::take(&mut self.count)
     }
 
     /// How many loop turns and calls a scan may take before it is stopped as stuck.
