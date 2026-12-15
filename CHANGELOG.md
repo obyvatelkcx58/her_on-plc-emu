@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `lib:control` has `Pid`, a controller with limits of its output, no wind-up at them and a hand mode it leaves without a bump; `Integrator`, what a value a second adds up to, between two limits; and `Hysteresis`, a switch that goes on at one value and off at another.
 - Structured Text: `INSERT`, `DELETE` and `REPLACE` on strings; `BCD_TO_INT`, `INT_TO_BCD`, `WORD_BCD_TO_INT`, `INT_TO_BCD_WORD` and the like; and a value of an enumeration named with its type, `Mode#RUN`, which a variable of the same name does not hide.
 
+### Changed
+
+- A task's `PRIORITY` counts: of the programs due in the same scan, those of the task with the lowest number run first (0 is the highest); those of the same priority, and after them those whose task states none, run in the order of the configuration. Before, the priority was read and not used. A configuration whose tasks state different priorities, as every PLCopen XML project does, may now run its programs in another order; one that states none, or the same for all, runs as before. `GET /api/devices/{name}` shows the priority of each program.
+
 ### Fixed
 
 - `HeartbeatCounter` of `lib:control` keeps its period: a count no longer comes up to a scan later than the one before, which made the counter slow by a few percent.

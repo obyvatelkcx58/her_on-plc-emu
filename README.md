@@ -180,10 +180,13 @@ their type (`Mode#RUN`); every statement; the standard functions, with those on 
 `LEFT`, `RIGHT`, `MID`, `FIND`, `CONCAT`, `INSERT`, `DELETE`, `REPLACE`) and on binary coded
 decimal (`BCD_TO_INT`, `INT_TO_BCD`, `WORD_BCD_TO_INT` and the like), and the standard function
 blocks (`TON`, `TOF`, `TP`, `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`, `RS`); and
-`CONFIGURATION` blocks for the tasks and their intervals. Not supported: pointers and references,
-methods and interfaces, the date and time-of-day types, and `ULINT` arithmetic above 2^63 (a
-64-bit value is computed with a sign; `16#` literals give any pattern of bits). A program without
-a configuration runs each `PROGRAM` in the order of its files.
+`CONFIGURATION` blocks for the tasks, their intervals and their priorities. Not supported:
+pointers and references, methods and interfaces, the date and time-of-day types, and `ULINT`
+arithmetic above 2^63 (a 64-bit value is computed with a sign; `16#` literals give any pattern of
+bits). A program without a configuration runs each `PROGRAM` in the order of its files. With one,
+of the programs due in the same scan those of the task with the lowest `PRIORITY` run first (0 is
+the highest); those of the same priority, and after them those whose task states none, run in the
+order of the configuration.
 
 **RETAIN.** The variables of a `VAR RETAIN` or `VAR PERSISTENT` block, of a program or global,
 keep their values through a warm restart (`POST /api/devices/{name}/restart`), as the device's

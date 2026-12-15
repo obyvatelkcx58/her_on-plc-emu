@@ -143,13 +143,15 @@ pub enum TypeDecl {
     },
 }
 
-/// `TASK name(INTERVAL := T#20ms);` of a configuration.
+/// `TASK name(INTERVAL := T#20ms, PRIORITY := 1);` of a configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Task {
     /// Its name.
     pub name: String,
     /// How often it runs, in milliseconds.
     pub interval_ms: Option<i64>,
+    /// Its priority, if it states one: 0 is the highest.
+    pub priority: Option<i64>,
 }
 
 /// `PROGRAM instance WITH task : type;` of a configuration.

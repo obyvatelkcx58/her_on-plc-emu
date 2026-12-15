@@ -618,6 +618,7 @@ impl Parser<'_> {
                     self.next();
                     let (name, _, _) = self.name()?;
                     let mut interval_ms = None;
+                    let mut priority = None;
                     if self.eat(&Tok::LParen) {
                         loop {
                             let (key, _, _) = self.name()?;
@@ -625,6 +626,10 @@ impl Parser<'_> {
                             match (key.as_str(), self.peek()) {
                                 ("INTERVAL", Tok::Time(ms)) => {
                                     interval_ms = Some(*ms);
+                                    self.next();
+                                }
+                                ("PRIORITY", Tok::Int(value)) => {
+                                    priority = Some(*value);
                                     self.next();
                                 }
                                 _ => {
@@ -638,7 +643,11 @@ impl Parser<'_> {
                         self.expect(Tok::RParen)?;
                     }
                     self.expect(Tok::Semi)?;
-                    unit.tasks.push(Task { name, interval_ms });
+                    unit.tasks.push(Task {
+                        name,
+                        interval_ms,
+                        priority,
+                    });
                 }
                 "PROGRAM" => {
                     self.next();
@@ -1234,7 +1243,8 @@ mod tests {
              END_PROGRAM
              CONFIGURATION Config0
                RESOURCE Res0 ON PLC
-                 TASK fast(INTERVAL := T#20ms, PRIORITY := 0);
+                 TASK fast(INTERVAL := T#20ms, PRIORITY := 2);
+                 TASK slow(INTERVAL := T#1s);
                  PROGRAM inst0 WITH fast : Main;
                END_RESOURCE
              END_CONFIGURATION",
@@ -1260,10 +1270,18 @@ mod tests {
         assert_eq!(main.blocks[1].class, VarClass::External);
         assert_eq!(
             unit.tasks,
-            [Task {
-                name: "FAST".into(),
-                interval_ms: Some(20)
-            }]
+            [
+                Task {
+                    name: "FAST".into(),
+                    interval_ms: Some(20),
+                    priority: Some(2)
+                },
+                Task {
+                    name: "SLOW".into(),
+                    interval_ms: Some(1000),
+                    priority: None
+                }
+            ]
         );
         assert_eq!(unit.instances[0].name, "inst0");
         assert_eq!(unit.instances[0].program, "MAIN");

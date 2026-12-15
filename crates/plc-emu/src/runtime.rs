@@ -1396,11 +1396,13 @@ mod tests {
                 name: "a".into(),
                 program: "A".into(),
                 interval_ms: None,
+                priority: None,
             },
             ProgramInfo {
                 name: "b".into(),
                 program: "B".into(),
                 interval_ms: Some(100),
+                priority: None,
             },
         ];
         assert_eq!(period(None, &programs, 0.02), 20.0);

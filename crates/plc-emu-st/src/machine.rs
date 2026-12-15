@@ -109,6 +109,8 @@ pub struct ProgramInfo {
     pub program: String,
     /// How often its task runs, if a configuration says.
     pub interval_ms: Option<i64>,
+    /// The priority of its task, if the task states one: 0 is the highest.
+    pub priority: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -2265,14 +2267,14 @@ impl Machine {
                         format!("there is no program {}", instance.program),
                     ));
                 };
-                let interval_ms = match &instance.task {
-                    None => None,
+                let (interval_ms, priority) = match &instance.task {
+                    None => (None, None),
                     Some(task) => match units
                         .iter()
                         .flat_map(|unit| &unit.tasks)
                         .find(|known| known.name == *task)
                     {
-                        Some(task) => task.interval_ms,
+                        Some(task) => (task.interval_ms, task.priority),
                         None => {
                             return Err(c.error(instance.pos, format!("there is no task {task}")));
                         }
@@ -2283,6 +2285,7 @@ impl Machine {
                         name: instance.name.clone(),
                         program: c.code.pous[pou].label.clone(),
                         interval_ms,
+                        priority,
                     },
                     pou,
                     frame: c.code.pous[pou].frame.clone(),
@@ -2298,6 +2301,7 @@ impl Machine {
                             name: code.label.clone(),
                             program: code.label.clone(),
                             interval_ms: None,
+                            priority: None,
                         },
                         pou,
                         frame: code.frame.clone(),
@@ -2306,6 +2310,9 @@ impl Machine {
                 }
             }
         }
+        // Of the programs due in a scan, the one of the highest priority runs first; those of
+        // the same priority, and after them those of none, in the order they are declared.
+        programs.sort_by_key(|program| program.info.priority.unwrap_or(i64::MAX));
 
         Ok(Machine {
             code: compiler.code,

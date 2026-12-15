@@ -578,8 +578,8 @@ fn a_configuration_names_what_runs_and_how_often() {
         PROGRAM Unused VAR n : INT; END_VAR n := n + 1; END_PROGRAM
         CONFIGURATION Config0
           RESOURCE Res0 ON PLC
-            TASK quick(INTERVAL := T#20ms, PRIORITY := 0);
-            TASK lazy(INTERVAL := T#1s, PRIORITY := 1);
+            TASK quick(INTERVAL := T#20ms);
+            TASK lazy(INTERVAL := T#1s);
             PROGRAM a WITH quick : Fast;
             PROGRAM b WITH lazy : Slow;
             PROGRAM c WITH quick : Fast;
@@ -607,6 +607,47 @@ fn a_configuration_names_what_runs_and_how_often() {
     m.run(2, &mut NoHost::default()).unwrap();
     assert_eq!((int(&m, "a.n"), int(&m, "b.n"), int(&m, "c.n")), (2, 0, 1));
     assert!(m.run(3, &mut NoHost::default()).is_err());
+}
+
+#[test]
+fn the_programs_of_a_scan_run_by_priority() {
+    let m = run("VAR_GLOBAL trace : STRING; END_VAR
+        PROGRAM A trace := CONCAT(trace, 'a'); END_PROGRAM
+        PROGRAM B trace := CONCAT(trace, 'b'); END_PROGRAM
+        PROGRAM C trace := CONCAT(trace, 'c'); END_PROGRAM
+        PROGRAM D trace := CONCAT(trace, 'd'); END_PROGRAM
+        PROGRAM E trace := CONCAT(trace, 'e'); END_PROGRAM
+        CONFIGURATION Config0
+          RESOURCE Res0 ON PLC
+            TASK low(INTERVAL := T#20ms, PRIORITY := 5);
+            TASK high(INTERVAL := T#20ms, PRIORITY := 0);
+            TASK plain(INTERVAL := T#20ms);
+            PROGRAM first : A;
+            PROGRAM second WITH low : B;
+            PROGRAM third WITH plain : C;
+            PROGRAM fourth WITH high : D;
+            PROGRAM fifth WITH high : E;
+          END_RESOURCE
+        END_CONFIGURATION");
+    // The highest priority first, its two programs as they are declared; then the lower one;
+    // then those that state none, as they are declared.
+    let order: Vec<(String, Option<i64>)> = m
+        .programs()
+        .into_iter()
+        .map(|program| (program.name, program.priority))
+        .collect();
+    let named = |name: &str, priority| (name.to_owned(), priority);
+    assert_eq!(
+        order,
+        [
+            named("fourth", Some(0)),
+            named("fifth", Some(0)),
+            named("second", Some(5)),
+            named("first", None),
+            named("third", None)
+        ]
+    );
+    assert_eq!(m.watch("trace"), Some(Value::Str("debac".into())));
 }
 
 #[test]

@@ -25,7 +25,8 @@
 //! values named as `Mode#RUN`; every statement of the language; the standard functions, with
 //! those on strings and on binary coded decimal, and function blocks (`TON`, `TOF`, `TP`,
 //! `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`, `RS`); and `CONFIGURATION` blocks, for the
-//! tasks and their intervals. What it does not: pointers and references, methods and
+//! tasks, their intervals and their priorities: the programs of the task with the lowest
+//! `PRIORITY` come first. What it does not: pointers and references, methods and
 //! interfaces, date and time-of-day types, `ULINT` arithmetic above 2^63. `RETAIN` and
 //! `PERSISTENT` variables keep their values through [`Machine::warm_reset`].
 //!

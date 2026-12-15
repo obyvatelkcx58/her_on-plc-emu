@@ -268,7 +268,14 @@ async fn device(State(api): State<Arc<Api>>, Path(name): Path<String>) -> Reply 
     let programs: Vec<Json_> = station
         .programs()
         .iter()
-        .map(|p| json!({ "name": p.name, "program": p.program, "interval_ms": p.interval_ms }))
+        .map(|p| {
+            json!({
+                "name": p.name,
+                "program": p.program,
+                "interval_ms": p.interval_ms,
+                "priority": p.priority,
+            })
+        })
         .collect();
     answer["programs"] = json!(programs);
     answer["program_files"] = json!(
