@@ -1,9 +1,13 @@
 # The station from rest to a flow and back, read and written through Modbus as a master would.
+# Its time is simulated, as in most scenarios here: the steps move the site's time, and half a
+# minute of the station takes a moment. setpoints, personalities and ventilation run in real time,
+# as `plc-emu run` runs the site.
 
 [scenario]
 name = "start, run at a flow, stop"
 site = "../site.toml"
 device = "station"
+time = "simulated"
 
 [[step]]
 name = "at rest the station is off, its heartbeat counts and it shows the tank"

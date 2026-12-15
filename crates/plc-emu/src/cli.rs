@@ -105,6 +105,10 @@ enum Command {
         /// The scenario files.
         #[arg(required = true)]
         scenarios: Vec<PathBuf>,
+        /// The time every scenario runs in, whatever it says itself: the host's, or one the
+        /// steps move, which takes as long as the scans take to compute.
+        #[arg(long, value_enum)]
+        time: Option<scenario::Time>,
     },
 }
 
@@ -269,11 +273,11 @@ async fn run(command: Command) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Test { scenarios } => {
+        Command::Test { scenarios, time } => {
             let mut passed = 0;
             let mut failed = Vec::new();
             for path in &scenarios {
-                match scenario::run(path).await {
+                match scenario::run_in(path, time).await {
                     Ok(outcome) => {
                         passed += outcome.passed;
                         failed.extend(outcome.failed);

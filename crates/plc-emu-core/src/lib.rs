@@ -22,6 +22,7 @@ pub mod map;
 pub mod memory;
 pub mod personality;
 pub mod random;
+pub mod time;
 
 pub use codec::{ByteOrder, DataType, Scalar};
 pub use device::{Comm, Device, Image, Refusal, Tag, TagId};
@@ -30,3 +31,4 @@ pub use events::{Event, EventLog};
 pub use map::{Access, Area, RegisterMap};
 pub use personality::{Answer, Clock, Hardware, Personality, Timing};
 pub use random::Rng;
+pub use time::SiteTime;

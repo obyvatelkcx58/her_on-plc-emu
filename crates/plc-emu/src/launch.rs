@@ -1,5 +1,8 @@
 //! A site, running: the thread that scans, a Modbus TCP server for each address its devices
 //! listen at, and the REST API.
+//!
+//! A site started in simulated time has no thread that scans: its time stands still, and its
+//! devices answer with what they hold, until [`Running::advance`] moves it.
 
 use std::{
     collections::BTreeMap,
@@ -52,6 +55,7 @@ pub struct Running {
     pub http: Option<SocketAddr>,
     /// How much faster than real time the site runs.
     pub time_scale: f64,
+    simulated: bool,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -60,7 +64,17 @@ pub struct Running {
 impl Running {
     /// Builds the machines of `site` and starts them, its servers and its REST API.
     pub async fn start(site: &Site, bind: Bind) -> Result<Running> {
-        let runtime = Runtime::build(site)?;
+        Running::launch(Runtime::build(site)?, site, bind).await
+    }
+
+    /// The same in simulated time: the servers and the REST API start, and nothing scans until
+    /// [`Running::advance`] moves the time.
+    pub async fn start_simulated(site: &Site, bind: Bind) -> Result<Running> {
+        Running::launch(Runtime::simulated(site)?, site, bind).await
+    }
+
+    async fn launch(runtime: Runtime, site: &Site, bind: Bind) -> Result<Running> {
+        let simulated = runtime.is_simulated();
         let mut groups: BTreeMap<SocketAddr, Vec<usize>> = BTreeMap::new();
         for (at, station) in runtime.stations.iter().enumerate() {
             if let Some(listen) = station.config.listen {
@@ -95,7 +109,7 @@ impl Running {
                     Endpoint {
                         unit_id: station.config.unit_id,
                         device: station.device.clone(),
-                        scans: Some(station.scans()),
+                        scans: (!simulated).then(|| station.scans()),
                     }
                 })
                 .collect();
@@ -108,16 +122,20 @@ impl Running {
 
         let runtime = Arc::new(Mutex::new(runtime));
         let stop = Arc::new(AtomicBool::new(false));
-        let thread = {
+        let thread = if simulated {
+            None
+        } else {
             let (runtime, stop) = (runtime.clone(), stop.clone());
-            std::thread::Builder::new()
-                .name("plc-emu-scan".into())
-                .spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        let wait = runtime.lock().unwrap_or_else(|e| e.into_inner()).step();
-                        std::thread::sleep(wait.min(Duration::from_millis(20)));
-                    }
-                })?
+            Some(
+                std::thread::Builder::new()
+                    .name("plc-emu-scan".into())
+                    .spawn(move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            let wait = runtime.lock().unwrap_or_else(|e| e.into_inner()).step();
+                            std::thread::sleep(wait.min(Duration::from_millis(20)));
+                        }
+                    })?,
+            )
         };
 
         let mut http = None;
@@ -146,10 +164,25 @@ impl Running {
             devices,
             http,
             time_scale: site.time_scale,
+            simulated,
             stop,
-            thread: Some(thread),
+            thread,
             tasks,
         })
+    }
+
+    /// Whether the site's time passes only when [`Running::advance`] moves it.
+    pub fn is_simulated(&self) -> bool {
+        self.simulated
+    }
+
+    /// Moves the time of a site in simulated time `seconds` on, with every scan that falls due
+    /// on the way.
+    pub fn advance(&self, seconds: f64) {
+        self.runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .advance(seconds * 1000.0);
     }
 
     /// The device named `name`.

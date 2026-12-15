@@ -4,6 +4,7 @@
 name = "drive fault"
 site = "../site.toml"
 device = "station"
+time = "simulated"
 
 [[step]]
 name = "running at 300 m3/h on both pumps"

@@ -23,7 +23,7 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use plc_emu_core::{
-    Area, ByteOrder, DataType, Device, EventLog, Image, Rng, Scalar, Tag, TagId, codec,
+    Area, ByteOrder, DataType, Device, EventLog, Image, Rng, Scalar, SiteTime, Tag, TagId, codec,
     personality::DirectAddress,
 };
 use plc_emu_st::{Direct, Host, Instructions, Machine, ProgramInfo, Resolver, Type, Unit, Value};
@@ -297,14 +297,15 @@ impl Resolver for Names<'_> {
 /// The time of the site: milliseconds since it started, faster than real time if it says.
 #[derive(Debug, Clone)]
 struct Clock {
-    start: Instant,
+    time: SiteTime,
     start_unix_ms: f64,
+    /// How much faster than the host's time; 1 in simulated time, which has no pace.
     scale: f64,
 }
 
 impl Clock {
     fn sim_ms(&self) -> f64 {
-        self.start.elapsed().as_secs_f64() * 1000.0 * self.scale
+        self.time.ms() * self.scale
     }
 
     /// What a device's own clock shows at `sim_ms`, in milliseconds since 1970.
@@ -601,10 +602,21 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    /// The machines of `site`, ready to run.
+    /// The machines of `site`, ready to run in the host's time.
     pub fn build(site: &Site) -> Result<Runtime> {
+        Runtime::build_in(site, SiteTime::real())
+    }
+
+    /// The machines of `site` in a time that stands still until [`Runtime::advance`] moves it:
+    /// for tests, which then go the same way every run. A site without a seed takes 1.
+    pub fn simulated(site: &Site) -> Result<Runtime> {
+        Runtime::build_in(site, SiteTime::simulated())
+    }
+
+    fn build_in(site: &Site, time: SiteTime) -> Result<Runtime> {
         let events = Arc::new(EventLog::new(site.events));
-        let mut rng = site.seed.map_or_else(Rng::new, Rng::seeded);
+        let seed = site.seed.or(time.is_simulated().then_some(1));
+        let mut rng = seed.map_or_else(Rng::new, Rng::seeded);
         let mut sources = Sources::default();
 
         let mut devices = Vec::new();
@@ -616,7 +628,8 @@ impl Runtime {
                 &config.access,
                 events.clone(),
             )
-            .map_err(|e| anyhow!("device {}: {e}", config.name))?;
+            .map_err(|e| anyhow!("device {}: {e}", config.name))?
+            .with_time(time.clone());
             for (name, value) in &config.initial {
                 let tag = device.tag(name).ok_or_else(|| {
                     anyhow!(
@@ -707,11 +720,15 @@ impl Runtime {
         }
 
         let clock = Clock {
-            start: Instant::now(),
+            scale: if time.is_simulated() {
+                1.0
+            } else {
+                site.time_scale
+            },
+            time,
             start_unix_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0.0, |d| d.as_secs_f64() * 1000.0),
-            scale: site.time_scale,
         };
         let mut runtime = Runtime {
             name: site.name.clone(),
@@ -736,6 +753,44 @@ impl Runtime {
     /// The time of the site, in milliseconds since it started.
     pub fn sim_ms(&self) -> f64 {
         self.clock.sim_ms()
+    }
+
+    /// Whether the site's time passes only when [`Runtime::advance`] moves it.
+    pub fn is_simulated(&self) -> bool {
+        self.clock.time.is_simulated()
+    }
+
+    /// The moment the next scan, or the end of one on its hardware, is due.
+    fn due(&self) -> f64 {
+        self.stations
+            .iter()
+            .map(|s| s.next_ms)
+            .chain(self.stations.iter().filter_map(|s| s.end_ms))
+            .chain(self.world.iter().map(|w| w.next_ms))
+            .fold(f64::MAX, f64::min)
+    }
+
+    /// Moves a simulated time `ms` milliseconds on, and runs every scan that falls due on the
+    /// way, each at its own moment. Does nothing to a site in the host's time.
+    pub fn advance(&mut self, ms: f64) {
+        if !self.is_simulated() {
+            return;
+        }
+        let target = self.clock.time.ms() + ms.max(0.0);
+        let mut done = f64::NEG_INFINITY;
+        loop {
+            let next = self.due();
+            // What is still due after its scan has a cycle too short to add to the time: the
+            // time moves on all the same.
+            let at = if next > done { next } else { done + 0.001 };
+            if at > target {
+                break;
+            }
+            done = at;
+            self.clock.time.move_to(at);
+            self.step();
+        }
+        self.clock.time.move_to(target);
     }
 
     /// The device named `name`, by its place.
@@ -797,13 +852,7 @@ impl Runtime {
                 self.scan_device(at, now);
             }
         }
-        let next = self
-            .stations
-            .iter()
-            .map(|s| s.next_ms)
-            .chain(self.stations.iter().filter_map(|s| s.end_ms))
-            .chain(self.world.iter().map(|w| w.next_ms))
-            .fold(f64::MAX, f64::min);
+        let next = self.due();
         if next == f64::MAX {
             return Duration::from_millis(100);
         }
@@ -1092,23 +1141,29 @@ mod tests {
         assert_eq!(later(100.0, 50.0, 400.0), 400.0);
     }
 
+    const COUNT: &str = "PROGRAM Count VAR n : DINT; END_VAR n := n + 1; END_PROGRAM";
+
+    /// A site in a directory of its own, with the program files it names.
+    fn site(name: &str, programs: &[(&str, &str)], text: &str) -> Site {
+        let dir = std::env::temp_dir().join(format!("plc-emu-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, program) in programs {
+            std::fs::write(dir.join(file), program).unwrap();
+        }
+        Site::parse(text, &dir.join("site.toml"), &dir).unwrap()
+    }
+
+    const SLOW: &str = r#"
+        [[devices]]
+        name = "slow"
+        programs = ["count.st"]
+        scan = 0
+        overrides = { hardware = { overhead = "50ms", word = "1ms" } }
+    "#;
+
     #[test]
     fn a_scan_takes_as_long_as_on_its_hardware() {
-        let dir = std::env::temp_dir().join(format!("plc-emu-hardware-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("count.st"),
-            "PROGRAM Count VAR n : DINT; END_VAR n := n + 1; END_PROGRAM",
-        )
-        .unwrap();
-        let text = r#"
-            [[devices]]
-            name = "slow"
-            programs = ["count.st"]
-            scan = 0
-            overrides = { hardware = { overhead = "50ms", word = "1ms" } }
-        "#;
-        let site = Site::parse(text, &dir.join("site.toml"), &dir).unwrap();
+        let site = site("hardware", &[("count.st", COUNT)], SLOW);
         let mut runtime = Runtime::build(&site).unwrap();
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(600) {
@@ -1129,5 +1184,64 @@ mod tests {
         assert_eq!(station.hardware_scan_us, 54_000);
         // A cyclic task: a scan as soon as the last one ends, 54 ms each, not thousands of them.
         assert!((9..=12).contains(&station.scans), "{} scans", station.scans);
+    }
+
+    #[test]
+    fn simulated_time_scans_when_it_is_moved() {
+        let text = r#"
+            [[devices]]
+            name = "plc"
+            programs = ["count.st"]
+            scan = "100ms"
+        "#;
+        let site = site("simulated", &[("count.st", COUNT)], text);
+        let mut runtime = Runtime::simulated(&site).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        runtime.step();
+        assert_eq!((runtime.sim_ms(), runtime.stations[0].scans), (0.0, 0));
+        runtime.advance(1000.0);
+        assert_eq!((runtime.sim_ms(), runtime.stations[0].scans), (1000.0, 10));
+        // However the time is cut, a scan runs at its own moment.
+        for _ in 0..1000 {
+            runtime.advance(1.0);
+        }
+        assert_eq!((runtime.sim_ms(), runtime.stations[0].scans), (2000.0, 20));
+        assert_eq!(runtime.watch(Some(0), "Count.n"), Some(Value::Int(20)));
+
+        let mut real = Runtime::build(&site).unwrap();
+        real.advance(1000.0);
+        assert_eq!(real.stations[0].scans, 0, "the host's time takes no orders");
+    }
+
+    #[test]
+    fn simulated_time_keeps_the_time_of_the_hardware() {
+        let site = site("simulated-hardware", &[("count.st", COUNT)], SLOW);
+        let mut runtime = Runtime::simulated(&site).unwrap();
+        let ticks = runtime.stations[0].scans();
+        runtime.advance(600.0);
+        // Scans of 54 ms from 0: the twelfth starts at 594 ms and has not ended.
+        assert_eq!(runtime.stations[0].scans, 12);
+        assert_eq!(*ticks.borrow(), 11);
+    }
+
+    #[test]
+    fn a_heartbeat_keeps_its_period_whatever_the_scans_do() {
+        let program = "PROGRAM Main VAR beat : HeartbeatCounter; END_VAR beat(); END_PROGRAM";
+        let text = r#"
+            [[devices]]
+            name = "plc"
+            programs = ["lib:control", "main.st"]
+            scan = "100ms"
+            overrides = { timing = { scan_jitter = "7ms" } }
+        "#;
+        let site = site("heartbeat", &[("main.st", program)], text);
+        let mut runtime = Runtime::simulated(&site).unwrap();
+        runtime.advance(500_500.0);
+        // One a second from the first scan on. A timer restarted at each count is up to a scan
+        // late every time: 17 counts short by now.
+        assert_eq!(
+            runtime.watch(Some(0), "Main.beat.COUNT"),
+            Some(Value::Int(500))
+        );
     }
 }

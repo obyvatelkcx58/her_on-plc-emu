@@ -9,8 +9,9 @@
    HeartbeatWatchdog  whether a master's counter has stopped changing
    StartStopSequencer start, stop and trip of a process: OFF, STARTING, RUNNING, STOPPING, TRIPPED
 
-   Time comes from the timers and from EMU_DT(), the seconds since the program's previous scan:
-   on a controller, put its own cycle time there. *)
+   Time comes from the timers, from EMU_DT(), the seconds since the program's previous scan, and
+   from EMU_TIME(), the time since the start: on a controller, put its own cycle time and its own
+   clock there. *)
 
 TYPE
     SequenceState : (SEQ_OFF := 0, SEQ_STARTING := 1, SEQ_RUNNING := 2, SEQ_STOPPING := 3, SEQ_TRIPPED := 4);
@@ -131,16 +132,25 @@ VAR_OUTPUT
     COUNT : INT;
 END_VAR
 VAR
-    timer : TON;
+    now : TIME;
+    due : TIME;             (* when COUNT goes up next *)
+    started : BOOL;
 END_VAR
-timer(IN := TRUE, PT := PERIOD);
-IF timer.Q THEN
+now := EMU_TIME();
+IF NOT started THEN
+    started := TRUE;
+    due := now + PERIOD;
+ELSIF now >= due THEN
     COUNT := COUNT + 1;
     IF COUNT > TOP THEN
         COUNT := 1;
     END_IF;
-    timer(IN := FALSE);
-    timer(IN := TRUE);
+    (* From when it was due, not from this scan, which is a little late every time: the counts
+       keep their period. After a pause of more than a period, from now. *)
+    due := due + PERIOD;
+    IF due <= now THEN
+        due := now + PERIOD;
+    END_IF;
 END_IF;
 END_FUNCTION_BLOCK
 

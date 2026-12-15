@@ -5,6 +5,7 @@
 name = "dry run and emergency stop"
 site = "../site.toml"
 device = "station"
+time = "simulated"
 
 [[step]]
 name = "running at 200 m3/h"

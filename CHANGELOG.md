@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-15
+
+### Added
+
+- Simulated time for scenario tests: with `time = "simulated"` in `[scenario]`, or `plc-emu test --time simulated`, the steps move the site's time and every scan runs at its own moment of it. A scenario takes as long as its scans take to compute, and goes the same way every run. Most scenarios of the example run so: the tests of the examples take 3 seconds instead of 20.
+
+### Fixed
+
+- `HeartbeatCounter` of `lib:control` keeps its period: a count no longer comes up to a scan later than the one before, which made the counter slow by a few percent.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added

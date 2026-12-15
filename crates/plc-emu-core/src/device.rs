@@ -11,7 +11,6 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
 };
 
 use serde::Serialize;
@@ -24,6 +23,7 @@ use crate::{
     personality::{
         PartialValue, Personality, RangeWrite, ReadOnlyWrite, UnmappedRead, UnmappedWrite,
     },
+    time::SiteTime,
 };
 
 /// A tag's place in [`Device::tags`].
@@ -151,20 +151,22 @@ pub struct Stats {
     pub connections: AtomicU64,
     /// Connections refused or dropped for the limit.
     pub refused: AtomicU64,
-    last_request: Mutex<Option<Instant>>,
+    time: SiteTime,
+    /// When the last request came, in milliseconds of the site's time.
+    last_request: Mutex<Option<f64>>,
 }
 
 impl Stats {
     /// Counts a request, now.
     pub fn request(&self) {
         self.requests.fetch_add(1, Ordering::Relaxed);
-        *self.last_request.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        *self.last_request.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.time.ms());
     }
 
     /// Seconds since the last request; `None` if there never was one.
     pub fn idle(&self) -> Option<f64> {
         let last = *self.last_request.lock().unwrap_or_else(|e| e.into_inner());
-        last.map(|at| at.elapsed().as_secs_f64())
+        last.map(|at| (self.time.ms() - at) / 1000.0)
     }
 }
 
@@ -173,7 +175,8 @@ struct State {
     memory: Memory,
     forces: BTreeMap<TagId, f64>,
     comm: Comm,
-    comm_until: Option<Instant>,
+    /// When the disturbance ends, in milliseconds of the site's time.
+    comm_until: Option<f64>,
 }
 
 /// One emulated controller.
@@ -339,6 +342,19 @@ impl Device {
             notes,
             running: AtomicBool::new(true),
         })
+    }
+
+    /// The same device in the time of its site. Without it a device lives in the host's time;
+    /// in a simulated one, how long it was idle and how long its communication is disturbed
+    /// are counted in the time a test moves.
+    pub fn with_time(mut self, time: SiteTime) -> Device {
+        self.stats.time = time;
+        self
+    }
+
+    /// The time it lives in.
+    pub fn time(&self) -> &SiteTime {
+        &self.stats.time
     }
 
     /// Whether its programs run: a controller in STOP still answers, with the values it
@@ -669,7 +685,7 @@ impl Device {
         state.comm = comm;
         state.comm_until = seconds
             .filter(|s| s.is_finite() && *s > 0.0)
-            .map(|s| Instant::now() + std::time::Duration::from_secs_f64(s));
+            .map(|s| self.stats.time.ms() + s * 1000.0);
     }
 
     /// How the device's communication is disturbed now.
@@ -677,7 +693,7 @@ impl Device {
         let mut state = self.lock();
         if state
             .comm_until
-            .is_some_and(|until| Instant::now() >= until)
+            .is_some_and(|until| self.stats.time.ms() >= until)
         {
             state.comm = Comm::Normal;
             state.comm_until = None;
@@ -1103,6 +1119,23 @@ mod tests {
         assert_eq!(device.comm(), Comm::Exception(4));
         device.set_comm(Comm::Silent, Some(0.001));
         std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(device.comm(), Comm::Normal);
+    }
+
+    #[test]
+    fn a_device_in_simulated_time_waits_for_the_time_to_be_moved() {
+        let time = SiteTime::simulated();
+        let device = device(Personality::default()).with_time(time.clone());
+        assert_eq!(device.stats().idle(), None);
+        device.stats().request();
+        device.set_comm(Comm::Silent, Some(10.0));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(device.stats().idle(), Some(0.0));
+        assert_eq!(device.comm(), Comm::Silent);
+        time.move_to(9_999.0);
+        assert_eq!(device.stats().idle(), Some(9.999));
+        assert_eq!(device.comm(), Comm::Silent);
+        time.move_to(10_000.0);
         assert_eq!(device.comm(), Comm::Normal);
     }
 

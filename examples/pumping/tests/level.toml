@@ -5,6 +5,7 @@
 name = "level control"
 site = "../site.toml"
 device = "station"
+time = "simulated"
 
 [[step]]
 name = "running in level mode, the tank above levelStart: the pumps stand"

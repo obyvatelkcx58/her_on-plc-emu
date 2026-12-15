@@ -19,7 +19,8 @@ on the wire.
   range gets, connections, when a request is served, timing, and the processor: a scan takes as
   long as it would on the real one.
 - **A world**: programs that simulate the process the devices control, and that tests move.
-- **Scenario tests** in TOML, run through Modbus as a master would.
+- **Scenario tests** in TOML, run through Modbus as a master would, in real time or in a
+  simulated one, in which minutes of a process take a moment and every run goes the same way.
 - **A REST API** to read the devices, set and force values, poke variables and inject faults.
 - **A probe** that measures a real controller with reads only, to calibrate a personality.
 
@@ -57,7 +58,7 @@ The commands:
 | --- | --- |
 | `plc-emu run SITE` | Runs a site: its devices on the network, their programs, the world, the REST API |
 | `plc-emu check FILE...` | Reads a site, or program files (`.st`, PLCopen `.xml`), and says what is wrong; runs nothing |
-| `plc-emu test SCENARIO...` | Runs scenario tests, each against its site on free ports |
+| `plc-emu test SCENARIO...` | Runs scenario tests, each against its site on free ports; `--time simulated` or `--time real` runs them all so |
 | `plc-emu probe ADDRESS` | Measures a real controller with reads only (functions 1, 2, 3, 4, 17 and 43) |
 | `plc-emu personalities [NAME]` | Lists the built-in personalities, or prints one |
 | `plc-emu libraries [NAME]` | Lists the built-in libraries of function blocks, or prints one |
@@ -301,6 +302,7 @@ A scenario starts its site on free ports and runs steps that write, wait and che
 name = "speed limit"
 site = "../site.toml"            # relative to this file
 device = "plc"                   # the device of the steps that do not name one
+time = "simulated"               # the steps move the site's time; "real", the default: the host's
 
 [[step]]
 name = "a limit is taken and held"
@@ -327,6 +329,17 @@ raw address such as `40120`, the register as it goes on the wire; `var:PATH`, a 
 device's programs; or `world:PATH`, one of the world's. Text compares with `==` or `!=` to text in
 quotes, `serial == 'PS-0001'`, and `write` and `set` give a string text. The values of a step's
 `write` go out in the order of their names.
+
+**Real and simulated time.** In real time, the default, a scenario runs its site as `plc-emu run`
+does: `wait = "2s"` takes two seconds, and a host too busy to scan on time can fail a step. With
+`time = "simulated"` nothing scans by itself: `wait` and `within` move the site's time, every scan
+runs at its own moment of it, and the scenario takes as long as the host needs to compute it, the
+same way every run. The example's `watchdog.toml` goes through half a minute of the station in
+well under a second. What belongs to the host's time is left out: a device answers at once,
+whatever the `delay`, `jitter` and `answer` of its personality, `time_scale` says nothing, and a
+site without a `seed` takes 1. So test the logic of the programs in simulated time, and how a
+device answers in real time. `plc-emu test --time simulated` (or `--time real`) runs every
+scenario so, whatever it says.
 
 ## REST API
 

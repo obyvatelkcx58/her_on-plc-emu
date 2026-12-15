@@ -5,6 +5,7 @@
 name = "watchdog"
 site = "../site.toml"
 device = "station"
+time = "simulated"
 
 [[step]]
 name = "running at 150 m3/h"

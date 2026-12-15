@@ -8,6 +8,9 @@
 //!
 //! The connection limit, the idle timeout and what a request for an unknown unit gets are
 //! those of the first device of the address.
+//!
+//! A device in simulated time ([`plc_emu_core::SiteTime`]) answers at once: how long an answer
+//! takes is the host's time, which a test that moves the time itself does not wait for.
 
 use std::{
     future::Future,
@@ -222,7 +225,9 @@ impl Shared {
         };
         let jitter = timing.jitter.0 * self.rng.lock().unwrap_or_else(|e| e.into_inner()).unit();
         let wait = timing.delay.0 + jitter + slow;
-        if wait > 0.0 {
+        // In simulated time the test that asks is the one that moves the time: it would wait
+        // for itself.
+        if wait > 0.0 && !device.time().is_simulated() {
             tokio::time::sleep(Duration::from_secs_f64(wait)).await;
         }
         result.map(Some).map_err(exception)

@@ -7,6 +7,7 @@
 //! name = "speed limit"
 //! site = "../site.toml"          # relative to this file
 //! device = "plc"                 # the device of the steps that do not name one
+//! time = "simulated"             # or "real", the default: see below
 //!
 //! [[step]]
 //! name = "a limit is taken and held"
@@ -35,6 +36,16 @@
 //! `serial == 'PS-0001'`; `write` and `set` give a string text as well.
 //! Within a step, the values of `write` go out in the order of their names: to write in another
 //! order, use a step each.
+//!
+//! **Time.** In real time (`time = "real"`, the default) the site runs as `plc-emu run` runs it:
+//! `wait = "2s"` takes two seconds, and a step can fail on a host too busy to scan on time. In
+//! simulated time (`time = "simulated"`) nothing scans by itself: `wait` and `within` move the
+//! site's time on, every scan runs at its own moment of it, and the scenario takes as long as the
+//! host needs to compute it, the same way every run. The expectations of `within` are checked
+//! every 50 ms, of the host in real time and of the site in simulated time. Simulated time leaves
+//! out what belongs to the host's: a device answers at once, whatever the `delay`, `jitter` and
+//! `answer` of its personality, `time_scale` says nothing, and a site without a `seed` takes 1.
+//! `plc-emu test --time real` or `--time simulated` runs every scenario so, whatever it says.
 
 use std::{
     collections::HashMap,
@@ -56,12 +67,35 @@ use crate::{
     site::{self, Site},
 };
 
+/// How the time of a scenario passes.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Deserialize,
+    clap::ValueEnum
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Time {
+    /// As the host's: a step that waits two seconds takes two seconds.
+    #[default]
+    Real,
+    /// As the steps move it: a step that waits takes as long as its scans take to compute, and
+    /// the scenario goes the same way every run.
+    Simulated,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
     name: Option<String>,
     site: String,
     device: Option<String>,
+    #[serde(default)]
+    time: Time,
 }
 
 /// One step of a scenario.
@@ -312,6 +346,9 @@ fn wanted_exception(text: &str) -> Result<u8> {
         },
     )
 }
+
+/// How often the expectations of `within` are checked.
+const POLL: Duration = Duration::from_millis(50);
 
 /// A scenario, with its site running.
 struct Run<'a> {
@@ -585,17 +622,23 @@ impl Run<'_> {
                 )),
             }
         }
-        let scale = self.running.time_scale;
+        let (simulated, scale) = (self.running.is_simulated(), self.running.time_scale);
         if let Some(wait) = step.wait {
-            tokio::time::sleep(Duration::from_secs_f64(wait.0 / scale)).await;
+            if simulated {
+                self.running.advance(wait.0);
+            } else {
+                tokio::time::sleep(Duration::from_secs_f64(wait.0 / scale)).await;
+            }
         }
         let expectations: Vec<Expect> = step
             .expect
             .iter()
             .map(|e| expectation(e))
             .collect::<Result<_>>()?;
-        let deadline =
-            Instant::now() + Duration::from_secs_f64(step.within.map_or(0.0, |w| w.0) / scale);
+        // How long the expectations may still take: of the site's time when it is simulated,
+        // up to a moment of the host's when it is not.
+        let mut left = step.within.map_or(0.0, |w| w.0);
+        let deadline = Instant::now() + Duration::from_secs_f64(left / scale);
         loop {
             let mut misses = Vec::new();
             for expect in &expectations {
@@ -608,7 +651,12 @@ impl Run<'_> {
             if misses.is_empty() {
                 break;
             }
-            if Instant::now() >= deadline {
+            let over = if simulated {
+                left <= 0.0
+            } else {
+                Instant::now() >= deadline
+            };
+            if over {
                 let within = step
                     .within
                     .map(|w| format!(" (waited {} s)", w.0))
@@ -616,7 +664,13 @@ impl Run<'_> {
                 failures.extend(misses.into_iter().map(|m| format!("{m}{within}")));
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if simulated {
+                let pause = left.min(POLL.as_secs_f64());
+                self.running.advance(pause);
+                left -= pause;
+            } else {
+                tokio::time::sleep(POLL).await;
+            }
         }
         Ok(failures)
     }
@@ -628,6 +682,11 @@ fn bits(cells: Vec<bool>) -> Vec<u16> {
 
 /// Runs the scenario in `path`, printing each step, and says how it went.
 pub async fn run(path: &Path) -> Result<Outcome> {
+    run_in(path, None).await
+}
+
+/// Runs the scenario in `path` in the time `time`, or in the one it names itself.
+pub async fn run_in(path: &Path, time: Option<Time>) -> Result<Outcome> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let file: File = toml::from_str(&text).map_err(|e| anyhow!("{}: {e}", path.display()))?;
@@ -645,8 +704,16 @@ pub async fn run(path: &Path) -> Result<Outcome> {
         .name
         .clone()
         .unwrap_or_else(|| path.display().to_string());
-    println!("{name} ({})", path.display());
-    let running = Running::start(&site, Bind::Ephemeral).await?;
+    let running = match time.unwrap_or(file.scenario.time) {
+        Time::Real => {
+            println!("{name} ({})", path.display());
+            Running::start(&site, Bind::Ephemeral).await?
+        }
+        Time::Simulated => {
+            println!("{name} ({}, simulated time)", path.display());
+            Running::start_simulated(&site, Bind::Ephemeral).await?
+        }
+    };
     let mut run = Run {
         running: &running,
         clients: HashMap::new(),
