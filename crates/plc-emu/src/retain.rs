@@ -353,7 +353,8 @@ mod tests {
         END_PROGRAM";
 
     fn site(name: &str) -> Site {
-        let dir = std::env::temp_dir().join(format!("plc-emu-retain-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("plc-emu-retain-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for (file, text) in [("map.toml", MAP), ("main.st", MAIN), ("world.st", WORLD)] {
@@ -395,7 +396,9 @@ mod tests {
         assert!(file.exists(), "the file is written at the start");
         let device = running.devices[0].device.clone();
         device.write(Area::HoldingRegister, 1, &[55]).unwrap();
-        device.write(Area::HoldingRegister, 10, &[0x5053, 0x3100]).unwrap();
+        device
+            .write(Area::HoldingRegister, 10, &[0x5053, 0x3100])
+            .unwrap();
         device.write(Area::HoldingRegister, 20, &[7]).unwrap();
         running.advance(1.0);
         let (before, words) = state(&running);
@@ -411,9 +414,15 @@ mod tests {
         assert_eq!(plc["points"]["label"], "PS1");
         assert_eq!(plc["points"].get("speed"), None);
         assert_eq!(plc["variables"]["Main.note"], "5s");
-        assert_eq!(plc["variables"]["Main.hold"]["ms"], before[2].clone().unwrap().as_f64().unwrap());
+        assert_eq!(
+            plc["variables"]["Main.hold"]["ms"],
+            before[2].clone().unwrap().as_f64().unwrap()
+        );
         assert_eq!(plc["variables"].get("Main.scans"), None);
-        assert_eq!(json["world"]["variables"]["LEVEL"], before[6].clone().unwrap().as_f64().unwrap());
+        assert_eq!(
+            json["world"]["variables"]["LEVEL"],
+            before[6].clone().unwrap().as_f64().unwrap()
+        );
 
         // What was kept is back before the first scan; the rest starts anew.
         let running = start(&site).unwrap();
@@ -478,7 +487,10 @@ mod tests {
 
         std::fs::write(&file, "{ \"devices\": [1, 2] }").unwrap();
         let error = format!("{:#}", start(&site).unwrap_err());
-        assert!(error.contains("kept.json") && error.contains("cold start"), "{error}");
+        assert!(
+            error.contains("kept.json") && error.contains("cold start"),
+            "{error}"
+        );
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "{ \"devices\": [1, 2] }",
