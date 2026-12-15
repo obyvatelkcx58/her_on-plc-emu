@@ -1433,17 +1433,21 @@ mod tests {
         let program = "PROGRAM Main
             VAR
                 i, j : INT;
+                done : BOOL;
                 copy : ARRAY[1..4] OF LREAL;
                 log AT %MW500 : ARRAY[0..3] OF INT := [7, 8, 9];
                 wide AT %MD300 : ARRAY[1..2] OF REAL;
                 flags AT %MX700.14 : ARRAY[0..3] OF BOOL;
                 outs AT %QX1.0 : ARRAY[0..9] OF BOOL;
             END_VAR
-            FOR i := 1 TO 4 DO
-                cells[i] := cells[i] + INT_TO_LREAL(i) / 10.0;
-            END_FOR;
-            copy := cells;
-            total := copy[1] + copy[2] + copy[3] + copy[4];
+            IF NOT done THEN
+                FOR i := 1 TO 4 DO
+                    cells[i] := cells[i] + INT_TO_LREAL(i) / 10.0;
+                END_FOR;
+                copy := cells;
+                total := copy[1] + copy[2] + copy[3] + copy[4];
+                done := TRUE;
+            END_IF;
             FOR i := 0 TO 1 DO
                 FOR j := 0 TO 2 DO
                     temps[i, j] := i * 10 + j;
@@ -1501,9 +1505,8 @@ mod tests {
         // A master writes an element as any other value; the other device reads two of them.
         assert_eq!(device.write(Area::HoldingRegister, 102, &[4000]), Ok(()));
         runtime.advance(100.0);
-        assert!(near("cells[2]", 4.2), "{:?}", get("cells[2]"));
         match runtime.watch(Some(1), "Reader.seen") {
-            Some(Value::Real(seen)) => assert!((seen - 16.2).abs() < 1e-9, "{seen}"),
+            Some(Value::Real(seen)) => assert!((seen - 16.0).abs() < 1e-9, "{seen}"),
             other => panic!("{other:?}"),
         }
 

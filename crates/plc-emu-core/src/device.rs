@@ -1266,6 +1266,93 @@ mod tests {
     }
 
     #[test]
+    fn an_array_is_a_value_an_element() {
+        let map = RegisterMap::parse(
+            r#"
+            [points]
+            cells = { address = 40101, type = "uint16", scale = 0.001, count = 3, initial = 3.2, access = "read-write", max = 4.5 }
+            temps = { address = 40201, type = "int16", count = [2, 2], first = 0 }
+            status = { address = 40301, type = "uint16", count = 2 }
+            other = { address = 40302, type = "uint16", count = 20 }
+
+            [bits]
+            fault = { source = "status", bits = 3, alarm = true }
+            "#,
+            "test",
+            "test",
+        )
+        .unwrap();
+        let personality = Personality {
+            addressing: Addressing {
+                range_write: RangeWrite::IllegalValue,
+                ..Addressing::default()
+            },
+            ..Personality::default()
+        };
+        let events = Arc::new(EventLog::new(4));
+        let device = Device::new("dev", personality, &[map], &BTreeMap::new(), events).unwrap();
+        let names: Vec<&str> = device.tags().iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names[..3], ["cells[1]", "cells[2]", "cells[3]"]);
+        assert_eq!(names[3..7], ["temps[0,0]", "temps[0,1]", "temps[1,0]", "temps[1,1]"]);
+        assert_eq!(names[29..], ["fault[1]", "fault[2]"]);
+        let cells = device.array("cells").unwrap();
+        assert_eq!((cells.tags(), cells.low, cells.len()), (0..3, 1, 3));
+        assert_eq!(device.array("temps").unwrap().dims, [2, 2]);
+        assert_eq!(device.tags_named("fault"), Some(29..31));
+        assert_eq!(device.tags_named("cells[2]"), Some(1..2));
+        assert_eq!(device.tag("cells"), None);
+        // Every element starts at the initial value, and keeps the point's range and access.
+        let holding = Area::HoldingRegister;
+        assert_eq!(device.read(holding, 101, 3), Ok(vec![3200, 3200, 3200]));
+        assert_eq!(device.write(holding, 103, &[4100]), Ok(()));
+        assert_eq!(device.write(holding, 102, &[4600]), Err(Refusal::IllegalValue));
+        assert_eq!(device.events().since(0, 10)[0].text, "cells[3] = 4.1");
+        let fault = device.tag("fault[2]").unwrap();
+        device.image().set(fault, 1.0);
+        assert_eq!(device.read(holding, 301, 2), Ok(vec![0, 8]));
+        // status[2] and other[1] share a register; the 19 after it lie alone.
+        assert_eq!(device.notes().len(), 1, "{:?}", device.notes());
+        assert!(device.notes()[0].contains("status[2] and other[1] overlap at 40302"));
+    }
+
+    #[test]
+    fn arrays_that_overlap_are_not_noted_element_by_element() {
+        let map = RegisterMap::parse(
+            r#"
+            [points]
+            a = { address = 40001, type = "uint16", count = 50 }
+            b = { address = 40001, type = "uint16", count = 50 }
+            "#,
+            "test",
+            "test",
+        )
+        .unwrap();
+        let events = Arc::new(EventLog::new(4));
+        let device =
+            Device::new("dev", Personality::default(), &[map], &BTreeMap::new(), events).unwrap();
+        assert_eq!(device.notes().len(), OVERLAP_NOTES + 1);
+        assert_eq!(device.notes()[OVERLAP_NOTES], "and 40 more values overlap");
+    }
+
+    #[test]
+    fn names_are_used_once() {
+        let build = |text: &str| {
+            let map = RegisterMap::parse(text, "test", "test").unwrap();
+            let events = Arc::new(EventLog::new(4));
+            Device::new("dev", Personality::default(), &[map], &BTreeMap::new(), events)
+                .map(|_| ())
+        };
+        let element = build(
+            "[points]\na = { address = 40001, type = \"uint16\", count = 2 }\n\"a[2]\" = { address = 40010, type = \"uint16\" }",
+        );
+        assert!(element.unwrap_err().contains("a[2] is used in two maps"));
+        let field = build(
+            "[points]\na = { address = 40001, type = \"uint16\", count = 2 }\n\"b[1]\" = { address = 40010, type = \"uint16\" }\n[bits]\nb = { source = \"a\", bits = 0 }",
+        );
+        assert!(field.unwrap_err().contains("b[1] is used in two maps"));
+    }
+
+    #[test]
     fn strings_and_initial_values() {
         let map = RegisterMap::parse(
             r#"
