@@ -1704,4 +1704,152 @@ mod tests {
             Some(Value::Int(500))
         );
     }
+
+    const LIBRARY: &str = r#"
+        [[devices]]
+        name = "plc"
+        programs = ["lib:control", "main.st"]
+        scan = "100ms"
+    "#;
+
+    fn real(runtime: &Runtime, path: &str) -> f64 {
+        match runtime.watch(Some(0), path) {
+            Some(Value::Real(value)) => value,
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+
+    fn flag(runtime: &Runtime, path: &str) -> bool {
+        match runtime.watch(Some(0), path) {
+            Some(Value::Bool(value)) => value,
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_controller_brings_its_value_to_the_setpoint() {
+        // A process that gives 2 units for a unit of the output, 5 s behind.
+        let program = "
+            PROGRAM Main
+            VAR
+                sp : LREAL := 50.0;
+                manual : BOOL;
+                pid : Pid;
+                process : FirstOrderLag;
+            END_VAR
+            pid(SP := sp, PV := process.OUT, KP := 0.4, TI := 5.0, TD := 0.5, MANUAL := manual,
+                MANUAL_OUT := 10.0);
+            process(IN := pid.OUT * 2.0, TAU := 5.0);
+            END_PROGRAM";
+        let mut runtime =
+            Runtime::simulated(&site("pid", &[("main.st", program)], LIBRARY)).unwrap();
+        let close = |runtime: &Runtime, path: &str, wanted: f64| {
+            let value = real(runtime, path);
+            assert!(
+                (value - wanted).abs() < 0.5,
+                "{path} is {value}, not {wanted}"
+            );
+        };
+        runtime.advance(60_000.0);
+        close(&runtime, "Main.process.OUT", 50.0);
+        close(&runtime, "Main.pid.OUT", 25.0);
+        assert!(!flag(&runtime, "Main.pid.AT_LIMIT"));
+
+        // A setpoint the process cannot reach: the output stays at its limit, and leaves it as
+        // soon as the setpoint is back. An integral that wound up for these two minutes would
+        // hold it there for four more.
+        runtime
+            .poke(Some(0), "Main.sp", Value::Real(500.0))
+            .unwrap();
+        runtime.advance(120_000.0);
+        close(&runtime, "Main.pid.OUT", 100.0);
+        close(&runtime, "Main.process.OUT", 200.0);
+        assert!(flag(&runtime, "Main.pid.AT_LIMIT"));
+        runtime.poke(Some(0), "Main.sp", Value::Real(50.0)).unwrap();
+        runtime.advance(60_000.0);
+        close(&runtime, "Main.process.OUT", 50.0);
+
+        // By hand, and back: the output goes on from where the hand left it.
+        runtime
+            .poke(Some(0), "Main.manual", Value::Bool(true))
+            .unwrap();
+        runtime.advance(60_000.0);
+        close(&runtime, "Main.pid.OUT", 10.0);
+        close(&runtime, "Main.process.OUT", 20.0);
+        runtime
+            .poke(Some(0), "Main.manual", Value::Bool(false))
+            .unwrap();
+        runtime.advance(100.0);
+        close(&runtime, "Main.pid.OUT", 10.0);
+        runtime.advance(60_000.0);
+        close(&runtime, "Main.process.OUT", 50.0);
+    }
+
+    #[test]
+    fn a_tank_fills_and_drains_between_two_levels() {
+        // 6 units a second flow in; the drain takes 16 while it is on.
+        let program = "
+            PROGRAM Main
+            VAR
+                inflow : LREAL := 360.0;
+                temperature : LREAL := 20.0;
+                empty : BOOL;
+                tank : Integrator;
+                drain : Hysteresis;
+                heater : Hysteresis;
+            END_VAR
+            tank(IN := inflow - SEL(drain.OUT, 0.0, 960.0), GAIN := 1.0 / 60.0, LOW := 0.0,
+                 HIGH := 100.0, RESET := empty, INITIAL := 50.0);
+            drain(IN := tank.OUT, ON_AT := 80.0, OFF_AT := 20.0);
+            heater(IN := temperature, ON_AT := 18.0, OFF_AT := 22.0);
+            END_PROGRAM";
+        let mut runtime =
+            Runtime::simulated(&site("tank", &[("main.st", program)], LIBRARY)).unwrap();
+        runtime.advance(100.0);
+        assert!((real(&runtime, "Main.tank.OUT") - 50.0).abs() < 1.0);
+        let (mut low, mut high, mut turns) = (f64::MAX, f64::MIN, 0);
+        let mut draining = false;
+        for _ in 0..500 {
+            runtime.advance(100.0);
+            let level = real(&runtime, "Main.tank.OUT");
+            low = low.min(level);
+            high = high.max(level);
+            if flag(&runtime, "Main.drain.OUT") != draining {
+                draining = !draining;
+                turns += 1;
+            }
+        }
+        // A scan past each level at the most: 1 unit down, 0.6 up.
+        assert!((18.9..=20.0).contains(&low), "{low}");
+        assert!((80.0..=80.7).contains(&high), "{high}");
+        // 5 s up to 80 at first, then 6 s down and 10 s up, time after time: in 50 s the drain
+        // goes on three times and off three times.
+        assert_eq!(turns, 6);
+
+        // The limits hold, and a reset takes the value back.
+        runtime
+            .poke(Some(0), "Main.inflow", Value::Real(-60_000.0))
+            .unwrap();
+        runtime.advance(1_000.0);
+        assert_eq!(real(&runtime, "Main.tank.OUT"), 0.0);
+        runtime
+            .poke(Some(0), "Main.empty", Value::Bool(true))
+            .unwrap();
+        runtime.advance(100.0);
+        assert_eq!(real(&runtime, "Main.tank.OUT"), 50.0);
+
+        // On while it is cold: between the two values the heater stays as it was.
+        let mut heater = |temperature: f64| {
+            runtime
+                .poke(Some(0), "Main.temperature", Value::Real(temperature))
+                .unwrap();
+            runtime.advance(100.0);
+            flag(&runtime, "Main.heater.OUT")
+        };
+        assert!(!heater(20.0));
+        assert!(heater(17.5));
+        assert!(heater(20.0));
+        assert!(!heater(22.0));
+        assert!(!heater(20.0));
+    }
 }

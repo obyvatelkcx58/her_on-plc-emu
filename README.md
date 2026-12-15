@@ -212,9 +212,19 @@ shows the result.
 | `EMU_IDLE()` | The seconds since a master last asked the device anything |
 
 **Libraries.** `lib:control` (`st/control.st`) has function blocks for the control of a process:
-`RampLimiter`, `FirstOrderLag`, `PiecewiseCurve`, `BandTrip`, `HeartbeatCounter`,
-`HeartbeatWatchdog`, `StartStopSequencer`. A site names it among its programs; `plc-emu libraries
-control` prints it.
+`RampLimiter`, `FirstOrderLag`, `Integrator`, `PiecewiseCurve`, `Hysteresis`, `BandTrip`, `Pid`,
+`HeartbeatCounter`, `HeartbeatWatchdog`, `StartStopSequencer`. A site names it among its programs;
+`plc-emu libraries control` prints it.
+
+```
+level : Pid;            (* brings the tank's level to its setpoint with the pump's speed *)
+charge : Integrator;    (* kWh in a battery, from the kW that flow in and out *)
+heater : Hysteresis;    (* on at 18 degrees, off at 22 *)
+
+level(SP := levelSet, PV := tankLevel, KP := 4.0, TI := 30.0, MANUAL := NOT running);
+charge(IN := power, GAIN := 1.0 / 3600.0, LOW := 0.0, HIGH := capacity, INITIAL := capacity / 2.0);
+heater(IN := temperature, ON_AT := 18.0, OFF_AT := 22.0);
+```
 
 ## Personalities
 
