@@ -10,6 +10,11 @@ use serde::{Deserialize, Serialize};
 pub enum DataType {
     /// One register (or one coil), true when it is not 0.
     Bool,
+    /// The low byte of one register, signed. Below 0 the high byte is all ones, so that a
+    /// master that takes the register as a signed 16-bit value reads the same number.
+    Int8,
+    /// The low byte of one register, unsigned; the high byte is 0.
+    Uint8,
     /// One register, signed.
     Int16,
     /// One register, unsigned.
@@ -34,7 +39,11 @@ impl DataType {
     /// How many registers a value takes.
     pub fn registers(self) -> u16 {
         match self {
-            DataType::Bool | DataType::Int16 | DataType::Uint16 => 1,
+            DataType::Bool
+            | DataType::Int8
+            | DataType::Uint8
+            | DataType::Int16
+            | DataType::Uint16 => 1,
             DataType::Int32 | DataType::Uint32 | DataType::Float32 => 2,
             DataType::Int64 | DataType::Uint64 | DataType::Float64 => 4,
             DataType::String(registers) => registers,
@@ -49,10 +58,20 @@ impl DataType {
         )
     }
 
+    /// How many bits a number of the type has: where its bit fields may lie.
+    pub fn bits(self) -> u16 {
+        match self {
+            DataType::Int8 | DataType::Uint8 => 8,
+            other => other.registers() * 16,
+        }
+    }
+
     /// Its name in a register map.
     pub fn name(self) -> &'static str {
         match self {
             DataType::Bool => "bool",
+            DataType::Int8 => "int8",
+            DataType::Uint8 => "uint8",
             DataType::Int16 => "int16",
             DataType::Uint16 => "uint16",
             DataType::Int32 => "int32",
@@ -137,6 +156,8 @@ pub fn decode(data_type: DataType, order: ByteOrder, words: &[u16]) -> f64 {
     match data_type {
         DataType::String(_) => f64::NAN,
         DataType::Bool => f64::from(u8::from(words.first().is_some_and(|w| *w != 0))),
+        DataType::Int8 => f64::from(array::<2>(&bytes)[1].cast_signed()),
+        DataType::Uint8 => f64::from(array::<2>(&bytes)[1]),
         DataType::Int16 => f64::from(i16::from_be_bytes(array(&bytes))),
         DataType::Uint16 => f64::from(u16::from_be_bytes(array(&bytes))),
         DataType::Int32 => f64::from(i32::from_be_bytes(array(&bytes))),
@@ -157,6 +178,8 @@ pub fn encode(data_type: DataType, order: ByteOrder, raw: f64) -> Vec<u16> {
     let bytes: Vec<u8> = match data_type {
         DataType::String(registers) => vec![0; usize::from(registers) * 2],
         DataType::Bool => vec![0, u8::from(raw != 0.0)],
+        DataType::Int8 => i16::from(rounded as i8).to_be_bytes().to_vec(),
+        DataType::Uint8 => vec![0, rounded as u8],
         DataType::Int16 => (rounded as i16).to_be_bytes().to_vec(),
         DataType::Uint16 => (rounded as u16).to_be_bytes().to_vec(),
         DataType::Int32 => (rounded as i32).to_be_bytes().to_vec(),
@@ -294,6 +317,8 @@ mod tests {
     fn round_trips() {
         let cases = [
             (DataType::Bool, 1.0),
+            (DataType::Int8, -123.0),
+            (DataType::Uint8, 234.0),
             (DataType::Int16, -1234.0),
             (DataType::Uint16, 54_321.0),
             (DataType::Int32, -123_456_789.0),

@@ -492,6 +492,7 @@ fn variable(path: &str, value: Value) -> Result<Scalar> {
 
 fn unsigned(data_type: DataType) -> DataType {
     match data_type {
+        DataType::Int8 => DataType::Uint8,
         DataType::Int16 => DataType::Uint16,
         DataType::Int32 => DataType::Uint32,
         DataType::Int64 => DataType::Uint64,

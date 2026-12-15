@@ -508,6 +508,8 @@ impl RawDims {
 #[serde(rename_all = "lowercase")]
 enum TypeName {
     Bool,
+    Int8,
+    Uint8,
     Int16,
     Uint16,
     Int32,
@@ -591,6 +593,8 @@ fn point(place: &str, name: String, raw: RawPoint, base: u8) -> Result<Point, Ma
             ));
         }
         (TypeName::Bool, None) => DataType::Bool,
+        (TypeName::Int8, None) => DataType::Int8,
+        (TypeName::Uint8, None) => DataType::Uint8,
         (TypeName::Int16, None) => DataType::Int16,
         (TypeName::Uint16, None) => DataType::Uint16,
         (TypeName::Int32, None) => DataType::Int32,
@@ -863,7 +867,7 @@ fn bit_field(
             })?
         }
     };
-    let width = source.data_type.registers() * 16;
+    let width = source.data_type.bits();
     if first_bit > last_bit || u16::from(last_bit) >= width || last_bit - first_bit >= 32 {
         return Err(MapError::new(
             format!("{place} bits"),

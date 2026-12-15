@@ -844,6 +844,7 @@ impl Device {
 /// The unsigned type of the same width, to move bits without minding the sign.
 fn unsigned(data_type: DataType) -> DataType {
     match data_type {
+        DataType::Int8 => DataType::Uint8,
         DataType::Int16 => DataType::Uint16,
         DataType::Int32 => DataType::Uint32,
         DataType::Int64 => DataType::Uint64,

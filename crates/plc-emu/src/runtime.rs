@@ -86,6 +86,8 @@ fn tag_type(tag: &Tag) -> Type {
     }
     match tag.data_type {
         DataType::Bool => Type::Bool,
+        DataType::Int8 => Type::SINT,
+        DataType::Uint8 => Type::USINT,
         DataType::Int16 => Type::INT,
         DataType::Uint16 => Type::UINT,
         DataType::Int32 => Type::DINT,
