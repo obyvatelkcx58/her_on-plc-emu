@@ -452,6 +452,7 @@ impl Resolver for Names<'_> {
         if usize::from(located.register) + cells > 0x1_0000 {
             return Err(format!("{address}: the array runs past the end of the area"));
         }
+        let whole = declared.cloned().unwrap_or_else(|| ty.clone());
         let binding = Binding::Raw {
             device: me,
             area: located.area,
@@ -463,11 +464,7 @@ impl Resolver for Names<'_> {
             ty,
             dims,
         };
-        let ty = declared.cloned().unwrap_or_else(|| match &binding {
-            Binding::Raw { ty, .. } => ty.clone(),
-            _ => Type::Bool,
-        });
-        Ok((self.bind(binding), ty))
+        Ok((self.bind(binding), whole))
     }
 }
 
