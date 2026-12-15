@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The crate `plc-emu-rt`: these settings, the only unsafe code of the emulator, on the `libc` crate.
 - The REST API describes itself: `GET /api/openapi.json` gives OpenAPI 3.1, generated from the handlers with the routes themselves (crates `utoipa` and `utoipa-axum`), and `/api/docs` shows it with ReDoc.
 - RETAIN: the variables of a `VAR RETAIN` or `VAR PERSISTENT` block keep their values through a warm restart, `POST /api/devices/{name}/restart`, and through `/reload` while the new programs still declare them retained. A cold restart, `/reset`, still gives every variable its initial value.
+- Register maps: the types `int8` and `uint8`, a value in the low byte of a register, which a program sees as a `SINT` or a `USINT`.
 - `lib:control` has `Pid`, a controller with limits of its output, no wind-up at them and a hand mode it leaves without a bump; `Integrator`, what a value a second adds up to, between two limits; and `Hysteresis`, a switch that goes on at one value and off at another.
 - Structured Text: `INSERT`, `DELETE` and `REPLACE` on strings; `BCD_TO_INT`, `INT_TO_BCD`, `WORD_BCD_TO_INT`, `INT_TO_BCD_WORD` and the like; and a value of an enumeration named with its type, `Mode#RUN`, which a variable of the same name does not hide.
 

@@ -1713,10 +1713,10 @@ mod tests {
         let device = runtime.stations[0].device.clone();
         let holding = Area::HoldingRegister;
         runtime.advance(100.0);
-        assert_eq!(device.read(holding, 0, 3), Ok(vec![254, 0, 254]));
-        assert_eq!(device.write(holding, 1, &[0xFFFD]), Ok(()));
+        assert_eq!(device.read(holding, 1, 3), Ok(vec![254, 0, 254]));
+        assert_eq!(device.write(holding, 2, &[0xFFFD]), Ok(()));
         runtime.advance(100.0);
-        assert_eq!(device.read(holding, 0, 3), Ok(vec![2, 0xFFFD, 0xFFFF]));
+        assert_eq!(device.read(holding, 1, 3), Ok(vec![2, 0xFFFD, 0xFFFF]));
     }
 
     #[test]

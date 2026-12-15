@@ -137,8 +137,12 @@ levelBand = { source = "alarms", bits = "6-7", labels = ["Normal", "Low", "Very 
 - Addresses follow the Modicon convention: `4xxxx` holding registers, `3xxxx` input registers,
   `1xxxx` discrete inputs, below 10000 coils; six digits above 9999 (`410000`). Or name the area
   and give the register as it goes on the wire.
-- Types: `bool`, `int16`, `uint16`, `int32`, `uint32`, `int64`, `uint64`, `float32`, `float64`,
-  `string`. The engineering value is `raw * scale + offset`.
+- Types: `bool`, `int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`, `int64`, `uint64`,
+  `float32`, `float64`, `string`. The engineering value is `raw * scale + offset`.
+- An `int8` or a `uint8` takes a register and is its low byte; a program sees a `SINT` or a
+  `USINT`. Below 0 an `int8` fills the high byte with ones, so that a master that takes the
+  register as an `int16` reads the same number; what a master writes in the high byte does not
+  count.
 - A `string` is text, two characters a register, the first in the high byte, padded with NUL:
   `length` says how many characters it holds. A program sees it as a `STRING`.
 - `initial`: what a value holds when the device starts, 0 or no text when left out. A number,

@@ -34,6 +34,11 @@
 //! `read-write` or `write`: what a master may do with the value. `alarm = true`, or the name of
 //! the alarm, makes a value an alarm: active while it is not 0.
 //!
+//! The types are `bool`, `int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`, `int64`,
+//! `uint64`, `float32`, `float64` and `string`. An `int8` or a `uint8` takes a register and is
+//! its low byte: below 0 the high byte is all ones, as in an `int16` of the same number, and what
+//! a master writes there does not count.
+//!
 //! A `string` is text, two characters a register: `length` says how many characters it holds.
 //! `initial` is what a value holds when the device starts, 0 or no text when left out: a number,
 //! `true` or `false`, or the text of a string.
