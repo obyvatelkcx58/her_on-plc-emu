@@ -1,0 +1,22 @@
+[package]
+name = "plc-emu-rt"
+description = "Real-time settings of the emulator's scan thread: a CPU of its own, a real-time priority, memory kept in RAM"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+
+# The workspace's lints, but for unsafe code: the calls to the C library are allowed where they
+# are made, one by one, and nowhere else.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"

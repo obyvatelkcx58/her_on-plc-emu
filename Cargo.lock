@@ -481,6 +481,7 @@ dependencies = [
  "plc-emu-core",
  "plc-emu-modbus",
  "plc-emu-plcopen",
+ "plc-emu-rt",
  "plc-emu-st",
  "serde",
  "serde_json",
@@ -517,6 +518,13 @@ version = "0.3.0"
 dependencies = [
  "plc-emu-st",
  "roxmltree",
+]
+
+[[package]]
+name = "plc-emu-rt"
+version = "0.3.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

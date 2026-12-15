@@ -19,6 +19,7 @@ path = "src/main.rs"
 plc-emu-core.workspace = true
 plc-emu-modbus.workspace = true
 plc-emu-plcopen.workspace = true
+plc-emu-rt.workspace = true
 plc-emu-st.workspace = true
 
 anyhow.workspace = true

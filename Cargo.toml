@@ -17,10 +17,12 @@ plc-emu-core = { path = "crates/plc-emu-core" }
 plc-emu-st = { path = "crates/plc-emu-st" }
 plc-emu-modbus = { path = "crates/plc-emu-modbus" }
 plc-emu-plcopen = { path = "crates/plc-emu-plcopen" }
+plc-emu-rt = { path = "crates/plc-emu-rt" }
 
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 clap = { version = "4", features = ["derive"] }
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 roxmltree = "0.20"
 serde_json = "1"

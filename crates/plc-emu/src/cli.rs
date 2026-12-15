@@ -15,7 +15,7 @@ use plc_emu_core::{Personality, duration::parse_duration};
 use plc_emu_st::{Machine, NoHost};
 
 use crate::{
-    launch::{Bind, Running},
+    launch::{Bind, Realtime, Running},
     runtime::Runtime,
     scenario,
     site::Site,
@@ -42,6 +42,22 @@ enum Command {
         /// Where the REST API listens, instead of what the site says.
         #[arg(long)]
         http: Option<String>,
+        /// Run the thread that scans on this CPU alone (Linux).
+        #[arg(long, value_name = "N")]
+        cpu: Option<usize>,
+        /// Give the thread that scans the real-time policy SCHED_FIFO at this priority, 1 to 99
+        /// (Linux): it runs before every ordinary thread of the host. It needs CAP_SYS_NICE or a
+        /// limit of real-time priority as high: ulimit -r 99, docker run --ulimit rtprio=99.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=99))]
+        priority: Option<u8>,
+        /// Stop sleeping this long before each scan, such as 200us, and spin on the CPU until its
+        /// moment: a scan starts within microseconds of it, and a CPU is busy so long a scan.
+        #[arg(long, value_name = "DURATION")]
+        spin: Option<String>,
+        /// Keep the process's memory in RAM (Linux). It needs no limit of locked memory, ulimit
+        /// -l unlimited or docker run --ulimit memlock=-1, or CAP_IPC_LOCK.
+        #[arg(long)]
+        lock_memory: bool,
     },
     /// Read a site, or program files (.st, PLCopen .xml), and say what is wrong. Runs nothing.
     Check {
@@ -174,7 +190,26 @@ fn run_cli(command: clap::Command) -> ExitCode {
 
 async fn run(command: Command) -> Result<ExitCode> {
     match command {
-        Command::Run { site, http } => serve(&site, http).await,
+        Command::Run {
+            site,
+            http,
+            cpu,
+            priority,
+            spin,
+            lock_memory,
+        } => {
+            let spin = spin
+                .map(|spin| parse_duration(&spin).map_err(|e| anyhow!("--spin: {e}")))
+                .transpose()?
+                .unwrap_or(0.0);
+            let realtime = Realtime {
+                cpu,
+                priority,
+                spin: Duration::from_secs_f64(spin),
+                lock_memory,
+            };
+            serve(&site, http, &realtime).await
+        }
         Command::Check { files } => check(&files),
         Command::Probe {
             address,
@@ -334,7 +369,7 @@ fn target(text: &str) -> Result<SocketAddr> {
         .ok_or_else(|| anyhow!("{text} names no address"))
 }
 
-async fn serve(path: &Path, http: Option<String>) -> Result<ExitCode> {
+async fn serve(path: &Path, http: Option<String>, realtime: &Realtime) -> Result<ExitCode> {
     let mut site = Site::load(path)?;
     if let Some(http) = http {
         site.http = Some(target(&http)?);
@@ -342,7 +377,7 @@ async fn serve(path: &Path, http: Option<String>) -> Result<ExitCode> {
     for note in &site.notes {
         tracing::warn!("{note}");
     }
-    let running = Running::start(&site, Bind::AsConfigured).await?;
+    let running = Running::start_with(&site, Bind::AsConfigured, realtime).await?;
     {
         let runtime = running.runtime.lock().unwrap_or_else(|e| e.into_inner());
         for warning in &runtime.warnings {

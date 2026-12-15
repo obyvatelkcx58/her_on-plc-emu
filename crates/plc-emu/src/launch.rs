@@ -3,6 +3,9 @@
 //!
 //! A site started in simulated time has no thread that scans: its time stands still, and its
 //! devices answer with what they hold, until [`Running::advance`] moves it.
+//!
+//! The thread that scans can be given a CPU of its own, a real-time priority and a spin before
+//! each scan ([`Realtime`]): see the crate `plc-emu-rt`.
 
 use std::{
     collections::BTreeMap,
@@ -11,7 +14,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
@@ -107,6 +110,55 @@ impl Reachable {
     }
 }
 
+/// How the thread that scans waits for its moments, for `plc-emu run --cpu --priority --spin
+/// --lock-memory`. The default is an ordinary thread that sleeps to each.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Realtime {
+    /// The CPU it runs on alone.
+    pub cpu: Option<usize>,
+    /// Its priority under the real-time policy `SCHED_FIFO`, 1 to 99.
+    pub priority: Option<u8>,
+    /// How long before a scan it stops sleeping and spins on its CPU, to start the scan on time
+    /// whatever the kernel takes to wake a thread.
+    pub spin: Duration,
+    /// Whether the process's memory is kept in RAM.
+    pub lock_memory: bool,
+}
+
+impl Realtime {
+    /// Makes the settings for the calling thread.
+    fn apply(&self) -> Result<(), String> {
+        if let Some(cpu) = self.cpu {
+            plc_emu_rt::pin(cpu).map_err(|e| format!("--cpu {cpu}: {e}"))?;
+        }
+        if let Some(priority) = self.priority {
+            plc_emu_rt::fifo(priority).map_err(|e| format!("--priority {priority}: {e}"))?;
+        }
+        if self.lock_memory {
+            plc_emu_rt::lock_memory().map_err(|e| format!("--lock-memory: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// The longest the thread that scans sleeps at once: it looks for its stop at least so often.
+const NAP: Duration = Duration::from_millis(20);
+
+/// Waits `wait`, spinning on the CPU for the last `spin` of it.
+fn pause(wait: Duration, spin: Duration) {
+    if spin.is_zero() || wait > NAP {
+        std::thread::sleep(wait.min(NAP));
+        return;
+    }
+    let due = Instant::now() + wait;
+    if let Some(sleep) = wait.checked_sub(spin) {
+        std::thread::sleep(sleep);
+    }
+    while Instant::now() < due {
+        std::hint::spin_loop();
+    }
+}
+
 /// A running site. Dropping it stops it.
 #[derive(Debug)]
 pub struct Running {
@@ -127,16 +179,27 @@ pub struct Running {
 impl Running {
     /// Builds the machines of `site` and starts them, its servers and its REST API.
     pub async fn start(site: &Site, bind: Bind) -> Result<Running> {
-        Running::launch(Runtime::build(site)?, site, bind).await
+        Running::start_with(site, bind, &Realtime::default()).await
+    }
+
+    /// The same, with the thread that scans set as `realtime` says: an error if a setting cannot
+    /// be made.
+    pub async fn start_with(site: &Site, bind: Bind, realtime: &Realtime) -> Result<Running> {
+        Running::launch(Runtime::build(site)?, site, bind, realtime).await
     }
 
     /// The same in simulated time: the servers and the REST API start, and nothing scans until
     /// [`Running::advance`] moves the time.
     pub async fn start_simulated(site: &Site, bind: Bind) -> Result<Running> {
-        Running::launch(Runtime::simulated(site)?, site, bind).await
+        Running::launch(Runtime::simulated(site)?, site, bind, &Realtime::default()).await
     }
 
-    async fn launch(runtime: Runtime, site: &Site, bind: Bind) -> Result<Running> {
+    async fn launch(
+        runtime: Runtime,
+        site: &Site,
+        bind: Bind,
+        realtime: &Realtime,
+    ) -> Result<Running> {
         let simulated = runtime.is_simulated();
         let mut groups: BTreeMap<SocketAddr, Vec<usize>> = BTreeMap::new();
         for (at, station) in runtime.stations.iter().enumerate() {
@@ -189,16 +252,30 @@ impl Running {
             None
         } else {
             let (runtime, stop) = (runtime.clone(), stop.clone());
-            Some(
-                std::thread::Builder::new()
-                    .name("plc-emu-scan".into())
-                    .spawn(move || {
-                        while !stop.load(Ordering::Relaxed) {
-                            let wait = runtime.lock().unwrap_or_else(|e| e.into_inner()).step();
-                            std::thread::sleep(wait.min(Duration::from_millis(20)));
-                        }
-                    })?,
-            )
+            let realtime = realtime.clone();
+            let (set, made) = std::sync::mpsc::channel();
+            let thread = std::thread::Builder::new()
+                .name("plc-emu-scan".into())
+                .spawn(move || {
+                    let applied = realtime.apply();
+                    let failed = applied.is_err();
+                    let _ = set.send(applied);
+                    if failed {
+                        return;
+                    }
+                    while !stop.load(Ordering::Relaxed) {
+                        let wait = runtime.lock().unwrap_or_else(|e| e.into_inner()).step();
+                        pause(wait, realtime.spin);
+                    }
+                })?;
+            if let Ok(Err(error)) | Err(error) = made.recv().map_err(|e| e.to_string()) {
+                for task in &tasks {
+                    task.abort();
+                }
+                let _ = thread.join();
+                anyhow::bail!("{error}");
+            }
+            Some(thread)
         };
 
         let mut http = None;
@@ -277,6 +354,18 @@ impl Drop for Running {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pause_spins_only_at_its_end() {
+        let begun = Instant::now();
+        pause(Duration::from_millis(5), Duration::from_millis(1));
+        let took = begun.elapsed();
+        assert!(took >= Duration::from_millis(5), "{took:?}");
+        // A wait longer than a nap is cut short, and nothing spins.
+        let begun = Instant::now();
+        pause(Duration::from_secs(1), Duration::from_millis(500));
+        assert!(begun.elapsed() < Duration::from_millis(400));
+    }
 
     #[test]
     fn a_change_of_communication_takes_durations() {
