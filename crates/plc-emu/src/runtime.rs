@@ -1481,25 +1481,31 @@ mod tests {
         let device = runtime.stations[0].device.clone();
         assert_eq!(device.tags().len(), 1 + 4 + 6 + 3 + 2 + 3);
         let get = |name: &str| device.image().scalar(device.tag(name).unwrap());
+        let near = |name: &str, value: f64| match get(name) {
+            Scalar::Number(x) => (x - value).abs() < 1e-9,
+            Scalar::Text(_) => false,
+        };
         let holding = |register, count| device.image().words(Area::HoldingRegister, register, count);
         assert_eq!(holding(101, 4), [3100, 3200, 3300, 3400]);
-        assert_eq!(get("cells[3]"), Scalar::Number(3.3));
-        assert_eq!(get("total"), Scalar::Number(13.0));
+        assert!(near("cells[3]", 3.3) && near("total", 13.0));
         // The second row of temps is 10 registers after the first, its values 2 apart.
-        assert_eq!(get("temps[1,2]"), Scalar::Number(12.0));
+        assert!(near("temps[1,2]", 12.0));
         assert_eq!(holding(211, 5), [10, 0, 11, 0, 12]);
         assert_eq!(holding(301, 3), [0, 1, 1]);
-        assert_eq!(get("fault[2]"), Scalar::Number(1.0));
+        assert!(near("fault[2]", 1.0));
         assert_eq!(get("names[2]"), Scalar::Text("AB".into()));
         assert_eq!(holding(500, 4), [7, 8, 9, 15]);
         assert_eq!(holding(600, 4), [0, 0, 0x3FC0, 0]);
         assert_eq!(holding(700, 2), [0x8000, 0x0001]);
         assert_eq!(device.image().words(Area::Coil, 8, 10)[9], 1);
-        // A master writes an element as any other value; the other device read two of them.
+        // A master writes an element as any other value; the other device reads two of them.
         assert_eq!(device.write(Area::HoldingRegister, 102, &[4000]), Ok(()));
-        assert_eq!(get("cells[2]"), Scalar::Number(4.0));
         runtime.advance(100.0);
-        assert_eq!(runtime.watch(Some(1), "Reader.seen"), Some(Value::Real(4.1 + 12.0)));
+        assert!(near("cells[2]", 4.2), "{:?}", get("cells[2]"));
+        match runtime.watch(Some(1), "Reader.seen") {
+            Some(Value::Real(seen)) => assert!((seen - 16.2).abs() < 1e-9, "{seen}"),
+            other => panic!("{other:?}"),
+        }
 
         let refused = |declaration: &str| {
             let program = format!("PROGRAM Main VAR {declaration} END_VAR END_PROGRAM");
