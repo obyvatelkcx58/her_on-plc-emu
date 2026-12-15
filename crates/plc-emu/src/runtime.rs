@@ -690,6 +690,35 @@ fn period(set: Option<f64>, programs: &[ProgramInfo], fallback: f64) -> f64 {
     fallback * 1000.0
 }
 
+/// How late the scans of a device, or of the world, start, in microseconds of real time: the
+/// host was busy, or the thread that scans was with another device.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Lateness {
+    /// The last scan's.
+    pub last_us: u64,
+    /// The latest one's.
+    pub max_us: u64,
+    sum_us: u64,
+    scans: u64,
+    /// How many scans started so late that a cycle before them was left out.
+    pub overruns: u64,
+}
+
+impl Lateness {
+    fn note(&mut self, late_ms: f64, overrun: bool) {
+        self.last_us = (late_ms.max(0.0) * 1000.0).round() as u64;
+        self.max_us = self.max_us.max(self.last_us);
+        self.sum_us += self.last_us;
+        self.scans += 1;
+        self.overruns += u64::from(overrun);
+    }
+
+    /// The mean of every scan's.
+    pub fn mean_us(&self) -> u64 {
+        self.sum_us.checked_div(self.scans).unwrap_or(0)
+    }
+}
+
 /// The world and its programs.
 #[derive(Debug)]
 pub struct World {
@@ -705,6 +734,8 @@ pub struct World {
     pub fault: Option<String>,
     /// How many scans it has run.
     pub scans: u64,
+    /// How late its scans start.
+    pub late: Lateness,
 }
 
 /// A device and its programs.
@@ -726,6 +757,8 @@ pub struct Station {
     pub fault: Option<String>,
     /// How many scans it has run.
     pub scans: u64,
+    /// How late its scans start.
+    pub late: Lateness,
     /// How long its last scan took the emulator, in microseconds of real time.
     pub last_scan_us: u64,
     /// The longest one.
@@ -868,6 +901,7 @@ impl Runtime {
                             running: true,
                             fault: None,
                             scans: 0,
+                            late: Lateness::default(),
                         })
                     }
                 }
@@ -906,6 +940,7 @@ impl Runtime {
                 ticks: watch::channel(0).0,
                 fault: None,
                 scans: 0,
+                late: Lateness::default(),
                 last_scan_us: 0,
                 max_scan_us: 0,
                 hardware_scan_us: 0,
@@ -1062,6 +1097,12 @@ impl Runtime {
             ..
         } = self;
         let Some(world) = world.as_mut() else { return };
+        if world.scans > 0 {
+            world.late.note(
+                (self.clock.sim_ms() - world.next_ms) / self.clock.scale,
+                world.period_ms > 0.0 && world.next_ms + world.period_ms < now,
+            );
+        }
         world.next_ms = later(world.next_ms, world.period_ms, now);
         if !world.running {
             return;
@@ -1102,6 +1143,15 @@ impl Runtime {
         } = self;
         let station = &mut stations[at];
         let jitter = station.config.personality.timing.scan_jitter.0 * 1000.0 * rng.unit();
+        // The first scan is as late as the site was to start, which says nothing of the host.
+        // The others are late by the clock, not by `now`: the scans before them in this step
+        // took their time.
+        if station.scans > 0 {
+            station.late.note(
+                (clock.sim_ms() - station.next_ms) / clock.scale,
+                station.period_ms > 0.0 && station.next_ms + station.period_ms + jitter < now,
+            );
+        }
         let planned = later(station.next_ms, station.period_ms + jitter, now);
         station.next_ms = planned;
         let device = &directory.devices[at];
@@ -1378,6 +1428,38 @@ mod tests {
         assert_eq!(station.hardware_scan_us, 54_000);
         // A cyclic task: a scan as soon as the last one ends, 54 ms each, not thousands of them.
         assert!((9..=12).contains(&station.scans), "{} scans", station.scans);
+    }
+
+    #[test]
+    fn a_scan_that_starts_late_is_counted() {
+        let text = r#"
+            [[devices]]
+            name = "plc"
+            programs = ["count.st"]
+            scan = "10ms"
+        "#;
+        let site = site("late", &[("count.st", COUNT)], text);
+        let mut runtime = Runtime::build(&site).unwrap();
+        while runtime.stations[0].scans < 3 {
+            std::thread::sleep(runtime.step().min(Duration::from_millis(1)));
+        }
+        let before = runtime.stations[0].late.overruns;
+        // The thread is away for more than three cycles.
+        std::thread::sleep(Duration::from_millis(35));
+        runtime.step();
+        let late = runtime.stations[0].late;
+        assert_eq!(
+            (runtime.stations[0].scans, late.overruns),
+            (4, before + 1),
+            "one scan, however many cycles were left out"
+        );
+        assert!(late.last_us >= 25_000 && late.max_us >= late.last_us, "{late:?}");
+        assert!(late.mean_us() >= 8_000, "{late:?}");
+
+        let mut simulated = Runtime::simulated(&site).unwrap();
+        simulated.advance(1000.0);
+        assert_eq!(simulated.stations[0].scans, 100);
+        assert_eq!(simulated.stations[0].late.max_us, 0, "a time that is moved is never late");
     }
 
     #[test]

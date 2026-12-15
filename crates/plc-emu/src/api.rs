@@ -2,8 +2,8 @@
 //!
 //! | Method and path | What it does |
 //! | --- | --- |
-//! | `GET /api/health` | The site's name, uptime and devices |
-//! | `GET /api/devices` | Every device: address, personality, scan, state, counters |
+//! | `GET /api/health` | The site's name, uptime and devices, and how late the world's scans start |
+//! | `GET /api/devices` | Every device: address, personality, scan, state, counters, how late its scans start (`late_us`, `max_late_us`, `mean_late_us`, and `overruns`: the scans so late that a cycle was left out) |
 //! | `GET /api/devices/{name}` | One device, with its programs and the notes on its maps |
 //! | `GET /api/devices/{name}/points` | The values of its maps, in engineering units; a string's, its text; an array's, each element as `name[3]` |
 //! | `PUT /api/devices/{name}/points/{point}` | `{"value": 12.5}` (`{"value": "text"}` for a string) sets a value as its program would; `{"force": 12.5}` forces it, `{"force": null}` releases it |
@@ -133,6 +133,10 @@ fn summary(api: &Api, at: usize, runtime: &Runtime) -> Json_ {
         "fault": station.fault,
         "scan_ms": station.period_ms(),
         "scans": station.scans,
+        "late_us": station.late.last_us,
+        "max_late_us": station.late.max_us,
+        "mean_late_us": station.late.mean_us(),
+        "overruns": station.late.overruns,
         "last_scan_us": station.last_scan_us,
         "max_scan_us": station.max_scan_us,
         "hardware_scan_us": station.hardware_scan_us,
@@ -161,7 +165,15 @@ async fn health(State(api): State<Arc<Api>>) -> Reply {
         "uptime_s": runtime.uptime(),
         "devices": api.devices.len(),
         "faults": faults,
-        "world": runtime.world.as_ref().map(|w| json!({ "running": w.running, "fault": w.fault, "scans": w.scans })),
+        "world": runtime.world.as_ref().map(|w| json!({
+            "running": w.running,
+            "fault": w.fault,
+            "scans": w.scans,
+            "late_us": w.late.last_us,
+            "max_late_us": w.late.max_us,
+            "mean_late_us": w.late.mean_us(),
+            "overruns": w.late.overruns,
+        })),
     })))
 }
 
