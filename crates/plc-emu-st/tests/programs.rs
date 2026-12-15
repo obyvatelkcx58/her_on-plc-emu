@@ -63,6 +63,7 @@ fn integers_and_reals_behave_as_their_types() {
             lowbit, highbit : BOOL;
             mask : WORD;
             same : BOOL;
+            abc : INT;
         END_VAR
         small := small + 1;
         flipped := NOT word1;
@@ -82,6 +83,7 @@ fn integers_and_reals_behave_as_their_types() {
         mask.15 := TRUE;
         mask.3 := FALSE;
         mask.0 := lowbit OR highbit;
+        abc := 2 ; // This is a comment that should be ignored.
     END_PROGRAM");
     assert_eq!(int(&m, "P.small"), -32768);
     assert_eq!(int(&m, "P.flipped"), 0xFF00);
@@ -96,6 +98,7 @@ fn integers_and_reals_behave_as_their_types() {
     assert_eq!(int(&m, "P.unsigned"), 65535);
     assert!(!flag(&m, "P.lowbit") && flag(&m, "P.highbit"));
     assert_eq!(int(&m, "P.mask"), 0x8001);
+    assert_eq!(int(&m, "P.abc"), 2);
 }
 
 #[test]

@@ -17,17 +17,18 @@ references = [
     "Siemens, data sheet 6ES7511-1AK02-0AB0 (CPU 1511-1 PN): bit operations 60 ns, fixed point arithmetic 96 ns, floating point arithmetic 384 ns",
 ]
 byte_order = "ABCD"
+# scan = "10ms"                  # Emulator baseline; actual OB cycle is project-dependent.
 scan = 0                     # OB1 is cyclic: the next cycle as soon as the last one ends
 functions = [1, 2, 3, 4, 5, 6, 15, 16]
 
 [addressing]
 unmapped_read = "illegal-address"    # past the end of the data block
 unmapped_write = "illegal-address"
-read_only_write = "accept"
+read_only_write = "accept"           # FC03/06/16/23 access MB_HOLD_REG.
 range_write = "accept"       # memory knows no ranges: the program checks them
 
 [connections]
-max = 1                      # one MB_SERVER instance; a program may run more
+max = 1                      # one MB_SERVER instance; a program may run more. Conservative emulator baseline; CPU-dependent.
 overflow = "refuse"
 
 [timing]
@@ -43,3 +44,19 @@ bit = "0.08us"
 word = "1.7us"
 float = "2.3us"
 overhead = "0.5ms"           # assumed: the process images and the operating system's share
+
+# [iec."%QX"]
+# area = "coil"
+# bits_per_index = 8
+
+# [iec."%IX"]
+# area = "discrete-input"
+# bits_per_index = 8
+
+# [iec."%IW"]
+# area = "input-register"
+# bits_per_index = 1
+
+# [iec."%QW"]
+# area = "holding-register"
+# mapping = "not-direct"        # FC03/06/16/23 use MB_HOLD_REG, not %QW.
