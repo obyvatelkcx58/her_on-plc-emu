@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - RETAIN: the variables of a `VAR RETAIN` or `VAR PERSISTENT` block keep their values through a warm restart, `POST /api/devices/{name}/restart`, and through `/reload` while the new programs still declare them retained. A cold restart, `/reset`, still gives every variable its initial value.
 - Register maps: the types `int8` and `uint8`, a value in the low byte of a register, which a program sees as a `SINT` or a `USINT`.
 - `lib:control` has `Pid`, a controller with limits of its output, no wind-up at them and a hand mode it leaves without a bump; `Integrator`, what a value a second adds up to, between two limits; and `Hysteresis`, a switch that goes on at one value and off at another.
+- Values that outlive the emulator: with `retain = "state/retain.json"` in `[site]`, `plc-emu run` keeps the `RETAIN` and `PERSISTENT` variables of the programs and the values of the maps marked `retain = true` in that file, writes it when one has changed and when it stops, and starts from it the next time. Without the key every start is a cold one, as before.
+- `plc-emu run` stops on `SIGTERM` as it does on Ctrl-C: `docker stop` no longer waits for its timeout.
 - Structured Text: `INSERT`, `DELETE` and `REPLACE` on strings; `BCD_TO_INT`, `INT_TO_BCD`, `WORD_BCD_TO_INT`, `INT_TO_BCD_WORD` and the like; and a value of an enumeration named with its type, `Mode#RUN`, which a variable of the same name does not hide.
 
 ### Changed

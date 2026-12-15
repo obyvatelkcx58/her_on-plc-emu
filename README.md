@@ -80,6 +80,8 @@ http = "127.0.0.1:8080"          # the REST API; left out, there is none
 seed = 1                          # jitter and EMU_RANDOM() draw the same numbers every run
 time_scale = 1.0                  # 10: ten seconds of the process pass in one
 map_keys = ["tag"]                # keys the maps carry for another program: taken in silence
+retain = "state/retain.json"      # where `plc-emu run` keeps what outlives it; left out, every
+                                  # start is a cold one
 
 [world]                           # programs that simulate the process, not a device
 programs = ["world/process.st"]
@@ -125,6 +127,7 @@ alarms     = { address = 41060, type = "uint16", alarm = true }
 runCmd     = { address = 17, type = "bool", access = "read-write" }        # coil 17
 doorOpen   = { area = "discrete-input", register = 3, type = "bool" }     # the area by name
 version    = { address = 41200, type = "uint16", initial = 3 }             # held from the start
+energy     = { address = 30200, type = "float32", unit = "kWh", retain = true }   # kept over a stop
 serial     = { address = 41201, type = "string", length = 16, initial = "PS-0001" }
 arr  = { address = 42001, type = "uint16", scale = 0.001, unit = "V", count = 16 }   # an array
 moduleTemp = { address = 43001, type = "int16", count = [4, 8], stride = [100, 2] }  # of two dimensions
@@ -149,6 +152,8 @@ levelBand = { source = "alarms", bits = "6-7", labels = ["Normal", "Low", "Very 
   `true` or `false`, or the text of a string; a site's `initial` overrides it.
 - `access`: `read` (the default), `read-write` or `write`; `min` and `max` bound what a master may
   write, and the personality says what a value out of range gets.
+- `retain = true`: the value outlives the emulator, where the site names a file to keep such
+  values in (`retain` in `[site]`): a setpoint a device stores, a counter that goes on.
 - `count` makes a point an array: so many values of its type, one after another from its address.
   Each is a value of its own for a master, a test and the REST API, `arr[1]` to
   `arr[16]`, and together they are an `ARRAY[1..16]` for a program. `stride` says how many
@@ -196,8 +201,18 @@ order of the configuration.
 keep their values through a warm restart (`POST /api/devices/{name}/restart`), as the device's
 memory does: the other variables take their initial values again. A cold restart (`/reset`) gives
 every variable its initial value. `/reload` reads the program files again and keeps the value of
-each retained variable that the new programs still declare retained. Nothing is kept when the
-emulator itself stops: each run starts cold.
+each retained variable that the new programs still declare retained.
+
+When the emulator itself stops, a controller's power cut, nothing is kept unless the site names a
+file for it: `retain = "state/retain.json"` in `[site]`. `plc-emu run` then keeps there the
+retained variables of the programs, the world's among them, and the values of the maps marked
+`retain = true`. It reads the file when it starts, once every value has its initial value, so a
+kept value wins over `initial`; it writes it when a kept value has changed, at most once a second,
+and when it stops, on Ctrl-C or on the `SIGTERM` of `docker stop`. What the maps and the programs
+no longer keep is left out. The file is JSON, values by name, and may be edited while the emulator
+does not run; remove it for a cold start, and in a container put it on a volume. `plc-emu test`
+neither reads nor writes it: a test starts from the same values every run. A variable at a direct
+address (`AT %MW10`) is the device's memory: the point of the map that lies there keeps it.
 
 **Ladder and function block diagram.** PLCopen XML (TC6 0201), the format Beremiz and OpenPLC
 Editor keep projects in and that CODESYS, TwinCAT and others export, is converted to Structured
