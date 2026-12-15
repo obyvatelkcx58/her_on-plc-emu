@@ -108,12 +108,6 @@ impl Tok {
     }
 }
 
-/// The elementary types a typed literal may name.
-const LITERAL_TYPES: [&str; 17] = [
-    "BOOL", "SINT", "INT", "DINT", "LINT", "USINT", "UINT", "UDINT", "ULINT", "BYTE", "WORD",
-    "DWORD", "LWORD", "REAL", "LREAL", "STRING", "WSTRING",
-];
-
 struct Lexer<'a> {
     chars: Vec<char>,
     at: usize,
@@ -409,8 +403,12 @@ impl Lexer<'_> {
                 self.bump();
                 return match word.as_str() {
                     "T" | "TIME" | "LT" | "LTIME" => Ok((self.duration(pos)?, pos)),
-                    name if LITERAL_TYPES.contains(&name) => Ok((Tok::Typed(word), pos)),
-                    _ => Err(self.error(pos, format!("{word}# literals are not supported"))),
+                    "D" | "DATE" | "LDATE" | "LD" | "TOD" | "TIME_OF_DAY" | "LTOD" | "DT"
+                    | "DATE_AND_TIME" | "LDT" => {
+                        Err(self.error(pos, format!("{word}# literals are not supported")))
+                    }
+                    // INT#5, or a value of an enumeration named with its type: Mode#RUN.
+                    _ => Ok((Tok::Typed(word), pos)),
                 };
             }
             return Ok((Tok::Word(word), pos));

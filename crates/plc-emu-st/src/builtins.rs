@@ -335,6 +335,13 @@ pub enum Builtin {
     Right,
     Mid,
     Find,
+    Insert,
+    Delete,
+    Replace,
+    /// `BCD_TO_INT`, `WORD_BCD_TO_INT` and the like: binary coded decimal to a number.
+    FromBcd,
+    /// `INT_TO_BCD`, `INT_TO_BCD_WORD` and the like.
+    ToBcd,
     /// `EMU_DT()`: the seconds since the program's previous scan, a `REAL`.
     EmuDt,
     /// `EMU_TIME()`: the time since the emulator started, a `TIME`.
@@ -353,6 +360,14 @@ impl Builtin {
     /// The function of this name, in upper case.
     pub fn lookup(name: &str) -> Option<Builtin> {
         use Builtin::*;
+        if let Some((from, to)) = name.split_once("_TO_") {
+            if from == "BCD" || from.ends_with("_BCD") {
+                return Some(FromBcd);
+            }
+            if to == "BCD" || to.starts_with("BCD_") {
+                return Some(ToBcd);
+            }
+        }
         Some(match name {
             "ABS" => Abs,
             "SQRT" => Sqrt,
@@ -402,6 +417,9 @@ impl Builtin {
             "RIGHT" => Right,
             "MID" => Mid,
             "FIND" => Find,
+            "INSERT" => Insert,
+            "DELETE" => Delete,
+            "REPLACE" => Replace,
             "EMU_DT" => EmuDt,
             "EMU_TIME" => EmuTime,
             "EMU_UNIX" => EmuUnix,
@@ -418,11 +436,12 @@ impl Builtin {
         match self {
             EmuDt | EmuTime | EmuUnix | EmuRandom | EmuIdle => (0, 0),
             Abs | Sqrt | Ln | Log | Exp | Sin | Cos | Tan | Asin | Acos | Atan | Trunc | Round
-            | Floor | Ceil | Not | Move | Len => (1, 1),
+            | Floor | Ceil | Not | Move | Len | FromBcd | ToBcd => (1, 1),
             Atan2 | Expt | Shl | Shr | Rol | Ror | Sub | Div | Mod | Ne | Left | Right | Find => {
                 (2, 2)
             }
-            Limit | Sel | Mid => (3, 3),
+            Limit | Sel | Mid | Insert | Delete => (3, 3),
+            Replace => (4, 4),
             Mux => (2, usize::MAX),
             Min | Max | Add | Mul | And | Or | Xor | Concat | Gt | Ge | Eq | Le | Lt => {
                 (2, usize::MAX)
@@ -640,6 +659,54 @@ pub fn pure(function: Builtin, args: &[Value], width: Option<(u8, bool)>) -> Res
                     .map_or(0, |at| hay[..at].chars().count() as i64 + 1),
             )
         }
+        // INSERT(IN1, IN2, P): IN2 after the P-th character of IN1.
+        Insert => {
+            let mut chars: Vec<char> = text(0)?.chars().collect();
+            let after = (int(2)?.max(0) as usize).min(chars.len());
+            chars.splice(after..after, text(1)?.chars());
+            Value::Str(chars.into_iter().collect())
+        }
+        // DELETE(IN, L, P): L characters of IN from the P-th on.
+        Delete => {
+            let mut chars: Vec<char> = text(0)?.chars().collect();
+            let (length, from) = (int(1)?.max(0) as usize, int(2)?.max(1) as usize);
+            let from = (from - 1).min(chars.len());
+            chars.drain(from..(from + length).min(chars.len()));
+            Value::Str(chars.into_iter().collect())
+        }
+        // REPLACE(IN1, IN2, L, P): L characters of IN1 from the P-th on become IN2.
+        Replace => {
+            let mut chars: Vec<char> = text(0)?.chars().collect();
+            let (length, from) = (int(2)?.max(0) as usize, int(3)?.max(1) as usize);
+            let from = (from - 1).min(chars.len());
+            chars.splice(from..(from + length).min(chars.len()), text(1)?.chars());
+            Value::Str(chars.into_iter().collect())
+        }
+        FromBcd => {
+            let coded = int(0)? as u64;
+            let mut number = 0i64;
+            for nibble in (0..16).rev().map(|at| (coded >> (4 * at)) & 0xF) {
+                if nibble > 9 {
+                    return Err(format!("16#{coded:X} is not binary coded decimal"));
+                }
+                number = number * 10 + nibble as i64;
+            }
+            Value::Int(number)
+        }
+        ToBcd => {
+            let number = int(0)?;
+            let bits = width.map_or(64, |(bits, _)| bits);
+            let digits = usize::from(bits / 4);
+            let text = number.to_string();
+            if number < 0 || text.len() > digits {
+                return Err(format!(
+                    "{number} does not fit in {digits} digits of binary coded decimal"
+                ));
+            }
+            Value::Int(text.bytes().fold(0, |coded, digit| {
+                coded << 4 | i64::from(digit - b'0')
+            }))
+        }
         EmuDt | EmuTime | EmuUnix | EmuRandom | EmuLog | EmuIdle => {
             return Err("this function needs a running machine".into());
         }
@@ -719,6 +786,39 @@ mod tests {
         );
         assert_eq!(call("FIND", &[s("hello"), s("ll")]), Ok(Value::Int(3)));
         assert_eq!(call("FIND", &[s("hello"), s("x")]), Ok(Value::Int(0)));
+        assert_eq!(
+            call("INSERT", &[s("ABC"), s("XY"), Value::Int(2)]),
+            Ok(s("ABXYC"))
+        );
+        assert_eq!(
+            call("INSERT", &[s("ABC"), s("XY"), Value::Int(9)]),
+            Ok(s("ABCXY"))
+        );
+        assert_eq!(
+            call("DELETE", &[s("ABXYC"), Value::Int(2), Value::Int(3)]),
+            Ok(s("ABC"))
+        );
+        assert_eq!(
+            call("DELETE", &[s("ABC"), Value::Int(5), Value::Int(2)]),
+            Ok(s("A"))
+        );
+        assert_eq!(
+            call(
+                "REPLACE",
+                &[s("ABCDE"), s("X"), Value::Int(2), Value::Int(3)]
+            ),
+            Ok(s("ABXE"))
+        );
+        assert_eq!(call("BCD_TO_INT", &[Value::Int(0x1234)]), Ok(Value::Int(1234)));
+        assert_eq!(call("WORD_BCD_TO_INT", &[Value::Int(0x0099)]), Ok(Value::Int(99)));
+        assert!(call("BCD_TO_INT", &[Value::Int(0x12A4)]).is_err());
+        assert_eq!(call("INT_TO_BCD", &[Value::Int(1234)]), Ok(Value::Int(0x1234)));
+        assert!(call("INT_TO_BCD", &[Value::Int(-1)]).is_err());
+        assert_eq!(
+            pure(Builtin::ToBcd, &[Value::Int(9999)], Some((16, true))),
+            Ok(Value::Int(0x9999))
+        );
+        assert!(pure(Builtin::ToBcd, &[Value::Int(10_000)], Some((16, true))).is_err());
     }
 
     fn timer(kind: StdFb) -> Vec<Value> {

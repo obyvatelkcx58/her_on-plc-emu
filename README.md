@@ -361,8 +361,10 @@ Ubuntu kernel (`PREEMPT_DYNAMIC`). The loaded runs had 32 processes spinning on 
 
 Pinning and spinning without a real-time priority help an idle host, and make a busy one worse:
 the thread is held to a busy CPU, or uses up its turn spinning. With the priority, the worst case
-falls from tens of milliseconds to a few. With the spin as well, it falls to tens or hundreds of
-microseconds.
+falls from tens of milliseconds to a few. With the spin as well, the mean falls to nothing and the
+worst case usually to hundreds of microseconds. The worst case varies from run to run, as it does
+on any kernel that is not a real-time one: the last row, run again on Alpine (musl) with
+`--lock-memory` added, had a worst of 2.1 ms and 4 cycles left out.
 
 **Is it hard real time?** No. Hard real time means a bound that holds on every scan, and that is
 the kernel's to give, not a program's. It takes a `PREEMPT_RT` kernel and CPUs that the kernel
@@ -375,9 +377,9 @@ host. Even then, part of the emulator is not real-time:
 - programs allocate memory as they run;
 - each Modbus request locks the memory of its device, briefly.
 
-The settings above make the emulator start a scan within microseconds of its moment, and keep the
-worst case in the hundreds of microseconds on a busy host. That is enough to test a master's
-timing against a controller.
+The settings above make the emulator start a scan within microseconds of its moment. On a busy
+host they keep the worst case at a few milliseconds or below, instead of tens. That is enough to
+test a master's timing against a controller.
 
 The scans of every device of a site, and of its world, run one after another on the one thread,
 in the same order every time. That keeps the values that devices read of each other consistent,

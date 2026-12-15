@@ -125,7 +125,7 @@ fn control_flow() {
         REPEAT tries := tries + 1; UNTIL tries >= 3 END_REPEAT;
         CASE mode OF
             IDLE: word := 1;
-            STARTING, RUNNING: word := 2;
+            Mode#STARTING, RUNNING: word := 2;
         ELSE
             word := 3;
         END_CASE;
@@ -135,6 +135,7 @@ fn control_flow() {
             100, 200: band := 3;
         END_CASE;
         IF sum > 100 THEN band := -1; ELSIF sum = 55 THEN early := TRUE; ELSE band := -2; END_IF;
+        IF mode <> Mode#RUNNING THEN early := FALSE; END_IF;
         RETURN;
         band := 99;
     END_PROGRAM",
@@ -860,4 +861,59 @@ fn a_scan_counts_its_instructions_as_a_data_sheet_does() {
     END_PROGRAM");
     let count = m.take_instructions();
     assert!(count.word > 50 && count.bit >= 10, "{count:?}");
+}
+
+#[test]
+fn strings_are_edited_and_numbers_coded_in_bcd() {
+    let m = run("PROGRAM P
+        VAR
+            name : STRING := 'pump 1';
+            inserted, deleted, replaced : STRING;
+            count : INT := 1234;
+            coded : WORD;
+            back : INT;
+            wide : UDINT;
+        END_VAR
+        inserted := INSERT(IN1 := name, IN2 := 'house ', P := 0);
+        deleted := DELETE(IN := inserted, L := 6, P := 1);
+        replaced := REPLACE(name, 'motor', 4, 1);
+        coded := INT_TO_BCD(count);
+        back := WORD_BCD_TO_INT(coded);
+        wide := BCD_TO_UDINT(DWORD#16#00123456);
+        END_PROGRAM");
+    let text = |name: &str| match m.watch(name) {
+        Some(Value::Str(text)) => text,
+        other => panic!("{name} is {other:?}"),
+    };
+    assert_eq!(text("P.INSERTED"), "house pump 1");
+    assert_eq!(text("P.DELETED"), "pump 1");
+    assert_eq!(text("P.REPLACED"), "motor 1");
+    assert_eq!(int(&m, "P.CODED"), 0x1234);
+    assert_eq!(int(&m, "P.BACK"), 1234);
+    assert_eq!(int(&m, "P.WIDE"), 123_456);
+    let error = build_error(
+        "PROGRAM P VAR c : WORD; END_VAR c := INT_TO_BCD(); END_PROGRAM",
+    );
+    assert!(error.contains("INT_TO_BCD"), "{error}");
+}
+
+#[test]
+fn an_enumeration_value_is_named_with_its_type() {
+    let m = run("TYPE Mode : (IDLE, RUN := 5, TRIP); END_TYPE
+        PROGRAM P
+        VAR mode : Mode := Mode#IDLE; same, other : BOOL; END_VAR
+        mode := Mode#TRIP;
+        same := mode = Mode#TRIP;
+        other := Mode#RUN = 5;
+        END_PROGRAM");
+    assert_eq!(int(&m, "P.mode"), 6);
+    assert!(flag(&m, "P.same") && flag(&m, "P.other"));
+    let error = build_error(
+        "TYPE Mode : (IDLE, RUN); END_TYPE PROGRAM P VAR m : Mode; END_VAR m := Mode#STOP; END_PROGRAM",
+    );
+    assert!(error.contains("Mode has no value STOP") || error.contains("MODE has no value STOP"), "{error}");
+    let error = build_error("PROGRAM P VAR m : INT; END_VAR m := Shape#ROUND; END_PROGRAM");
+    assert!(error.contains("is not an enumeration"), "{error}");
+    let error = build_error("PROGRAM P VAR d : INT; END_VAR d := D#2024-01-01; END_PROGRAM");
+    assert!(error.contains("D# literals are not supported"), "{error}");
 }

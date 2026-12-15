@@ -1032,6 +1032,10 @@ impl Parser<'_> {
             Tok::Str(s) => Ok(Expr::Lit(Value::Str(s), pos)),
             Tok::Time(ms) => Ok(Expr::Lit(Value::Time(ms), pos)),
             Tok::Direct(direct) => Ok(Expr::Direct(direct, pos)),
+            Tok::Typed(name) if Type::elementary(&name).is_none() => match self.next() {
+                Tok::Word(value) => Ok(Expr::EnumValue(name, value, pos)),
+                other => Err(found(&other)),
+            },
             Tok::Typed(name) => {
                 let negative = self.eat(&Tok::Minus);
                 let value = match self.next() {
@@ -1084,6 +1088,7 @@ mod tests {
             Expr::Name(name, _) => name.clone(),
             Expr::Direct(direct, _) => direct.to_string(),
             Expr::Member(base, name, _) => format!("{}.{name}", shape(base)),
+            Expr::EnumValue(ty, value, _) => format!("{ty}#{value}"),
             Expr::Bit(base, bit, _) => format!("{}.{bit}", shape(base)),
             Expr::Index(base, indices, _) => {
                 format!(

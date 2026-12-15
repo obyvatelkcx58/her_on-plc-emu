@@ -258,6 +258,8 @@ pub enum Expr {
     Direct(Direct, Pos),
     /// `base.name`
     Member(Box<Expr>, String, Pos),
+    /// `Mode#RUN`: a value of an enumeration, named with its type.
+    EnumValue(String, String, Pos),
     /// `base.3`: one bit of an integer.
     Bit(Box<Expr>, u8, Pos),
     /// `base[i, j]`
@@ -278,6 +280,7 @@ impl Expr {
             | Expr::Name(_, pos)
             | Expr::Direct(_, pos)
             | Expr::Member(_, _, pos)
+            | Expr::EnumValue(_, _, pos)
             | Expr::Bit(_, _, pos)
             | Expr::Index(_, _, pos)
             | Expr::Unary(_, _, pos)

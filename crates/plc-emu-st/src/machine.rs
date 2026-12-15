@@ -670,6 +670,20 @@ impl<'u> Compiler<'u, '_> {
         fold(&ir).ok_or_else(|| self.error(expr.pos(), "this must be a constant"))
     }
 
+    /// `value` of the enumeration `name`.
+    fn enum_value(&self, name: &str, value: &str, pos: Pos) -> Result<(Ir, Option<Type>), Error> {
+        let Some(Type::Enum(index)) = self.types.get(name) else {
+            return Err(self.error(pos, format!("{name} is not an enumeration")));
+        };
+        match self.code.enums[*index]
+            .iter()
+            .find(|(known, _)| known == value)
+        {
+            Some((_, number)) => Ok((Ir::Const(Value::Int(*number)), Some(Type::Enum(*index)))),
+            None => Err(self.error(pos, format!("{name} has no value {value}"))),
+        }
+    }
+
     fn const_int(&mut self, expr: &Expr) -> Result<i64, Error> {
         match self.const_value(expr)? {
             Value::Int(n) => Ok(n),
@@ -1049,19 +1063,9 @@ impl<'u> Compiler<'u, '_> {
                 let Expr::Name(name, _) = &**base else {
                     return Err(self.error(*pos, "not an enumeration"));
                 };
-                let Some(Type::Enum(index)) = self.types.get(name) else {
-                    return Err(self.error(*pos, "not an enumeration"));
-                };
-                match self.code.enums[*index]
-                    .iter()
-                    .find(|(known, _)| known == value)
-                {
-                    Some((_, number)) => {
-                        Ok((Ir::Const(Value::Int(*number)), Some(Type::Enum(*index))))
-                    }
-                    None => Err(self.error(*pos, format!("{name} has no value {value}"))),
-                }
+                self.enum_value(name, value, *pos)
             }
+            Expr::EnumValue(name, value, pos) => self.enum_value(name, value, *pos),
             Expr::Direct(..) | Expr::Member(..) | Expr::Bit(..) | Expr::Index(..) => {
                 let (place, _) = self.place(expr)?;
                 let ty = place.value_type();
@@ -1203,7 +1207,22 @@ impl<'u> Compiler<'u, '_> {
         let ty = match function {
             Gt | Ge | Eq | Le | Lt | Ne | EmuLog => Some(Type::Bool),
             Len | Find => Some(Type::INT),
-            Concat | Left | Right | Mid => Some(Type::Str),
+            Concat | Left | Right | Mid | Insert | Delete | Replace => Some(Type::Str),
+            // BCD_TO_INT, WORD_BCD_TO_UINT: the type after _TO_.
+            FromBcd => name.rsplit_once("_TO_").and_then(|(_, to)| Type::elementary(to)),
+            // INT_TO_BCD_WORD; INT_TO_BCD, the bits of its argument's width.
+            ToBcd => name
+                .split_once("_TO_BCD_")
+                .and_then(|(_, to)| Type::elementary(to))
+                .or_else(|| match &first {
+                    Some(Type::Int { bits, .. }) => Type::elementary(match bits {
+                        8 => "BYTE",
+                        16 => "WORD",
+                        32 => "DWORD",
+                        _ => "LWORD",
+                    }),
+                    _ => None,
+                }),
             Sqrt | Ln | Log | Exp | Sin | Cos | Tan | Asin | Acos | Atan | Atan2 | Expt | EmuDt
             | EmuRandom | EmuIdle => Some(Type::LReal),
             EmuTime => Some(Type::Time),
