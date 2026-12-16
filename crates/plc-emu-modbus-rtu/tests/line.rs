@@ -18,8 +18,9 @@ use std::{
 use plc_emu_core::{Comm, Device, EventLog, Personality, RegisterMap, SiteTime};
 use plc_emu_modbus::Endpoint;
 use plc_emu_modbus_rtu::{Line, Parity, Serial};
+use plc_emu_serial::Port;
 use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
     time::{sleep, timeout},
 };
 use tokio_modbus::{
@@ -27,7 +28,6 @@ use tokio_modbus::{
     client::{Context, rtu},
     prelude::*,
 };
-use tokio_serial::{SerialPort as _, SerialPortBuilderExt as _, SerialStream};
 
 const MAP: &str = r#"
     [points]
@@ -78,7 +78,7 @@ fn line(baud: u32) -> Serial {
     Serial {
         port: format!("pty:{}", std::env::temp_dir().join(name).display()),
         baud,
-        parity: Parity::default(),
+        parity: Parity::Even,
         stop_bits: None,
     }
 }
@@ -104,7 +104,7 @@ fn bytes(hex: &str) -> Vec<u8> {
 }
 
 /// What comes until nothing does for a while.
-async fn heard(port: &mut SerialStream) -> String {
+async fn heard(port: &mut (impl AsyncRead + Unpin)) -> String {
     let mut all: Vec<u8> = Vec::new();
     let mut piece = [0; 256];
     while let Ok(count) = timeout(Duration::from_millis(200), port.read(&mut piece)).await {
@@ -114,7 +114,7 @@ async fn heard(port: &mut SerialStream) -> String {
     hex.join(" ")
 }
 
-async fn ask(port: &mut SerialStream, hex: &str) -> String {
+async fn ask(port: &mut (impl AsyncRead + AsyncWrite + Unpin), hex: &str) -> String {
     port.write_all(&bytes(hex)).await.unwrap();
     heard(port).await
 }
@@ -377,8 +377,12 @@ async fn masters_come_and_go() {
     }
 
     // One that has the port for itself alone, and was killed: the kernel keeps the others out.
-    let alone = tokio_serial::new(link.to_string_lossy(), 19_200);
-    let alone = alone.open_native_async().unwrap();
+    let alone = Serial {
+        port: link.display().to_string(),
+        parity: Parity::None,
+        ..serial.clone()
+    };
+    let alone = Line::open(&alone).unwrap();
     let opens = || File::options().read(true).write(true).open(&link).is_ok();
     assert!(!opens());
     sleep(Duration::from_millis(1200)).await;
@@ -395,18 +399,35 @@ async fn masters_come_and_go() {
 
 #[tokio::test]
 async fn a_port_of_the_host() {
-    let (mut master, port) = SerialStream::pair().unwrap();
+    // The other end of a pseudo-terminal stands for an adapter.
+    let path = link(&line(19_200));
+    let mut adapter = Port::pseudo(&path).unwrap();
     let serial = Serial {
-        port: port.name().unwrap(),
+        port: path.display().to_string(),
+        parity: Parity::None,
         ..line(19_200)
     };
+    // One that cannot be set as the line needs it says so: this one has no parity bit.
+    let even = Serial {
+        parity: Parity::Even,
+        ..serial.clone()
+    };
+    assert!(Line::open(&even).is_err());
+
     let line = Line::open(&serial).unwrap();
     let served = tokio::spawn(line.serve(vec![Endpoint::new(1, Arc::new(device(10.0)))]));
-    assert_eq!(ask(&mut master, READ_1).await, FILL_1);
+    adapter.write(&bytes(READ_1)).await.unwrap();
+    let mut answer: Vec<u8> = Vec::new();
+    let mut piece = [0; 256];
+    while answer.len() < 7 {
+        let count = timeout(Duration::from_secs(1), adapter.read(&mut piece)).await;
+        answer.extend(&piece[..count.unwrap().unwrap()]);
+    }
+    assert_eq!(answer, bytes(FILL_1));
     assert!(Line::open(&serial).is_err(), "it is in use");
 
     // An adapter that is pulled out.
-    drop((master, port));
+    drop(adapter);
     let ended = timeout(Duration::from_secs(5), served).await;
     assert!(ended.unwrap().unwrap().is_err());
     assert!(Line::open(&serial).is_err(), "it is gone");

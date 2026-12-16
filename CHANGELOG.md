@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.2] - 2026-12-16
+
+### Added
+
+- The personality `advantech-adam`: a controller of the Advantech ADAM-5510KW series, with the Modbus addresses, the connections and the scan time of its manual.
+- `plc-emu run SITE --split DEVICE,...` runs a site in parts with one command: it starts a process of their own for these devices, starts it again should it end, and stops it with itself. See "A site in parts" in the README.
+- A site in parts can have a `retain` file: the main part's, which keeps the values of all the devices.
+- Serial port access abstraction (backend common trait). The feature `tokio-serial`: the serial ports are on the crate `tokio-serial`, as in 0.9.1. It brings `serialport`, under the MPL-2.0.
+
+### Changed
+
+- The serial ports are in the new crate `plc-emu-serial`, on the crate `serial2` in place of `tokio-serial`. Nothing under the MPL-2.0 is in the emulator any more, unless it is built with the feature `tokio-serial`.
+- A serial port that cannot take the baud rate, the parity or the stop bits it is given is an error when the emulator starts. Before, the emulator started all the same.
+- The REST API of the main part of a site answers for the whole site. In `GET /api/devices`, `here` is false only for a device in another part that cannot be asked; before, it was false for every device in another part.
+
+### Fixed
+
+- A forced value stays when a program writes the registers it lies in by their direct address, such as `%MW10`. Before, the program's value took its place.
+
 ## [0.9.1] - 2026-12-16
 
 ### Added

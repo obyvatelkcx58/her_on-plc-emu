@@ -37,5 +37,9 @@ tracing-subscriber.workspace = true
 utoipa.workspace = true
 utoipa-axum.workspace = true
 
+[features]
+# The serial ports on tokio-serial, in place of serial2. It brings serialport, under the MPL-2.0.
+tokio-serial = ["plc-emu-modbus-rtu/tokio-serial"]
+
 [lints]
 workspace = true

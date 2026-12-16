@@ -16,9 +16,9 @@ register map, with the "personality" of a family of controllers on the wire.
 - **Register maps** in TOML: Modicon addresses, data types, scale and offset, access, ranges, bit
   fields, alarms, and arrays of values.
 - **Personalities**: generic, Schneider Electric Modicon, Rockwell Logix, GE Fanuc / PACSystems,
-  Siemens S7, Beckhoff TwinCAT, CODESYS, OpenPLC: word order, memory, what a gap or a write out of
-  range gets, connections, when a request is served, timing, and the processor: a scan takes as
-  long as it would on the real one.
+  Siemens S7, Beckhoff TwinCAT, Advantech ADAM, CODESYS, OpenPLC: word order, memory, what a gap or
+  a write out of range gets, connections, when a request is served, timing, and the processor: a
+  scan takes as long as it would on the real one.
 - **Modbus TCP and RTU**: a device listens at an address, or is on a serial line, of a real port or
   of a pseudo-terminal that needs no hardware.
 - **A world**: programs that simulate the process the devices control, and that tests move.
@@ -65,7 +65,7 @@ The commands:
 
 | Command | What it does |
 | --- | --- |
-| `plc-emu run SITE` | Runs a site: its devices on the network, their programs, the world, the REST API; `--cpu`, `--priority`, `--spin` and `--lock-memory` set its scans for [real time](#real-time); `--only` with `--link` or `--join` runs [a part of it](#a-site-in-parts) |
+| `plc-emu run SITE` | Runs a site: its devices on the network, their programs, the world, the REST API; `--cpu`, `--priority`, `--spin` and `--lock-memory` set its scans for [real time](#real-time); `--split` runs it in [several processes](#a-site-in-parts), and `--only` with `--link` or `--join` on several hosts |
 | `plc-emu check FILE...` | Reads a site, or program files (`.st`, PLCopen `.xml`), and says what is wrong; runs nothing |
 | `plc-emu test SCENARIO...` | Runs scenario tests, each against its site on free ports; `--time simulated` or `--time real` runs them all so; `--report FILE` writes how it went as JSON |
 | `plc-emu probe ADDRESS` | Measures a real controller with reads only (functions 1, 2, 3, 4, 17 and 43) |
@@ -149,10 +149,13 @@ serial = { port = "pty:run/bus" }
 
 **On a real port.** The emulator needs the right to open it, on most Linux systems the group
 `dialout`, and takes it for itself alone. In Docker give the container the port and its group:
-`--device /dev/ttyUSB0 --group-add $(stat -c %g /dev/ttyUSB0)`. An RS-485 adapter has to turn from
-hearing to sending by itself, as those on USB do, and must not give the emulator its own answers
-back: turn its echo off. When an adapter is pulled out, the log says so, the devices of its line
-answer no more and the rest of the site goes on; start the emulator again once it is back.
+`--device /dev/ttyUSB0 --group-add $(stat -c %g /dev/ttyUSB0)`. A port that cannot take the baud
+rate, the parity or the stop bits is an error when the emulator starts. One is the pseudo-terminal
+of another program, such as `socat`: it has no parity bit, so give it `parity = "none"`. An RS-485
+adapter has to turn from hearing to sending by itself, as those on USB do, and must not give the
+emulator its own answers back: turn its echo off. When an adapter is pulled out, the log says so,
+the devices of its line answer no more and the rest of the site goes on; start the emulator again
+once it is back.
 
 A [scenario](#scenario-tests) puts each line on a pseudo-terminal of its own, so a test needs no
 hardware and does not touch any, and asks a device that has no `listen` over RTU.
@@ -287,7 +290,8 @@ retained variables of the programs, the world's among them, and the values of th
 kept value wins over `initial`; it writes it when a kept value has changed, at most once a second,
 and when it stops, on Ctrl-C or on the `SIGTERM` of `docker stop`. What the maps and the programs
 no longer keep is left out. The file is JSON, values by name, and may be edited while the emulator
-does not run; remove it for a cold start, and in a container put it on a volume. `plc-emu test`
+does not run; remove it for a cold start, and in a container put it on a volume. A [site in
+parts](#a-site-in-parts) has one file too, for all of them. `plc-emu test`
 neither reads nor writes it: a test starts from the same values every run. A variable at a direct
 address (`AT %MW10`) is the device's memory: the point of the map that lies there keeps it.
 
@@ -358,7 +362,7 @@ heater(IN := temperature, ON_AT := 18.0, OFF_AT := 22.0);
 
 A personality is how a family of controllers behaves on the wire, whatever its program does. The
 built-in ones answer to their maker's name too (`schneider`, `rockwell`, `ge`, `siemens`,
-`beckhoff`); a site may name a file of its own, and `overrides` changes any key of one.
+`beckhoff`, `advantech`); a site may name a file of its own, and `overrides` changes any key of one.
 
 | Personality | Words | Memory | Requests served | Connections |
 | --- | --- | --- | --- | --- |
@@ -368,17 +372,19 @@ built-in ones answer to their maker's name too (`schneider`, `rockwell`, `ge`, `
 | `ge-fanuc` | CDAB | %R (1024 by default), %AI, %Q, %I | in the communications window of the sweep | 16 |
 | `siemens-s7` | ABCD | the data block of MB_SERVER | when the program calls MB_SERVER | 1 an instance |
 | `beckhoff-twincat` | CDAB | %MW from register 12288 (0x3000) | at once, beside the runtime | 8 |
+| `advantech-adam` | CDAB | %MW from 42001, its bits from 02001, the I/O modules from 40001 and 00001 | at once, beside the program | 4 |
 | `codesys` | CDAB | inputs (%IW) and outputs (%QW) of the server device | at the end of the bus cycle | 8 |
 | `openplc` | ABCD | %QW from 0, %MW from 1024, %MD from 2048, %ML from 4096 | at once | no limit |
 
 The processors, whose times make a scan as long as on the real thing (see [Timing](#timing-and-the-probe)).
-\* is assumed, the rest is from the maker's data sheet:
+\* is assumed, the rest is from the maker's data sheet or manual:
 
 | Personality | Processor | Bit | Word | Float | Overhead | Task |
 | --- | --- | --- | --- | --- | --- | --- |
 | `schneider-modicon` | BMX P34 2020 | 0.123 µs | 0.217 µs | 1 µs\* | 0.7 ms | MAST, periodic, 50 ms |
 | `siemens-s7` | CPU 1214C | 0.08 µs | 1.7 µs | 2.3 µs | 0.5 ms\* | OB1, cyclic |
 | `ge-fanuc` | IC695CPE305 | 0.072 µs | 0.15 µs\* | 0.3 µs\* | 1 ms\* | normal sweep, cyclic |
+| `advantech-adam` | 80188-40 | 1.6 µs\* | 1.6 µs\* | 20 µs\* | 3.7 ms | periodic, 50 ms\* |
 
 The others give no times: Rockwell gives one for each instruction on each controller, not one a
 kind; Beckhoff, CODESYS and OpenPLC run on processors of every size. Their scans take what they take
@@ -395,6 +401,10 @@ documents its values come from, and marks with `# assumed` the values no documen
 - Siemens: MB_SERVER called by the cyclic program, one instance a connection, from the Siemens
   Industry Online Support entry 102020340;
 - Beckhoff: the memory areas of the TF6250 default configuration;
+- Advantech: the addresses of the program's memory and of the I/O modules, the 4 connections and the
+  time of a scan (4.1 ms with the first KB of program, 0.4 ms more with each other one), from the
+  manual of the ADAM-5510KW series; the functions, from the manual of the ADAM-5000/TCP, which takes
+  the same modules;
 - OpenPLC: its documented Modbus addressing;
 - the processors: the data sheets of the BMX P34 2020 (8.1 Kinst/ms of Boolean instructions, 6.4
   Kinst/ms of 65 % Boolean and 35 % fixed arithmetic, a system overhead of 0.7 ms a MAST cycle), of
@@ -540,54 +550,78 @@ site, which runs [in parts](#a-site-in-parts).
 ## A site in parts
 
 A site can run in several processes, on one host or on more, each with some of its devices. The
-site file, the maps and the programs stay as they are: the command line says which part a process
-is. Without these options one process runs the whole site.
+site file, the maps and the programs stay as they are: the command line says which process runs
+what. Without these options one process runs the whole site.
+
+On one host, one process starts the others itself:
 
 ```bash
-plc-emu run site.toml --only station,flowmeter,vent --link 0.0.0.0:7084         # the main part
-plc-emu run site.toml --only pump --join 10.0.0.1:7084 --http 127.0.0.1:8081    # another one
+plc-emu run site.toml --split pump,vent            # the pumps and the ventilation in one of their own
+plc-emu run site.toml --split pump --split vent    # each in one of its own
+```
+
+The process that is started, the main part, runs the world and the devices that no `--split`
+names. Each process has a thread of its own that scans, and whoever uses the site sees one:
+
+- Every device answers where the site puts it, on the network or on a serial line. The REST API
+  at the site's address answers for all of them, `GET /api/events` has what happened to each, and
+  a `retain` file keeps the values of all.
+- Nothing of the main part scans or answers until the others are there. It stops them with
+  itself, on Ctrl-C or on `SIGTERM`, and they stop as well when it is killed.
+- A part that ends on its way is started again after a second. Its devices were off for that
+  long, and start from what they keep.
+- `--cpu N` is the CPU of the main part's scans, and the next ones are those of the others. The
+  other settings for [real time](#real-time) are the same for all.
+
+On several hosts, or to start each part by itself:
+
+```bash
+plc-emu run site.toml --only station,flowmeter,vent --link 0.0.0.0:7084       # the main part
+plc-emu run site.toml --only pump --join 10.0.0.1:7084 --http 0.0.0.0:8081    # another one
 ```
 
 | Option | What it does |
 | --- | --- |
-| `--only DEVICE,...` | Runs these devices and no other. The name of a replicated device stands for all its copies, `pump-2` for one of them |
-| `--link ADDRESS` | Makes this the main part: it runs the world, and the others join it here |
-| `--join ADDRESS` | Joins the main part at this address, with the devices named. There can be several such parts |
+| `--split DEVICE,...` | Starts a process for these devices, and runs the rest. Once more for each further process |
+| `--only DEVICE,...` | Runs these devices and no other |
+| `--link ADDRESS` | With `--only`: makes this the main part, which runs the world, and which the others join here |
+| `--join ADDRESS` | With `--only`: joins the main part at this address. There can be several such parts |
 
-Every part reads the same site file, and puts its own devices on the network. It holds the values
-of the others too, and the world's global variables, so a program reads `PUMP_1.speed` as if the
-pump ran beside it. A change is in the next part within 20 ms and the time the network takes;
-between two parts that joined it goes through the main one, and takes twice that.
+The name of a replicated device stands for all its copies, `pump-2` for one of them.
 
-- A part that joins waits for the main one, and starts with the values it has. Either may stop
-  and come back at any time. Meanwhile the values of its devices stay as they were.
-  `GET /api/events` says who joined and who went.
-- Each part scans on a clock of its own. A change from another part may come after the scan of one
+Every part reads the same site file. It holds the values of the devices of the others too, and the
+world's global variables, so a program reads `PUMP_1.speed` as if the pump ran beside it. A change
+is in the next part within 20 ms and the time the network takes; between two parts that joined it
+goes through the main one, and takes twice that. However the parts are started:
+
+- Each scans on a clock of its own. A change from another part may come after the scan of one
   device and before that of the next: they act on it a scan apart, as devices on a network do,
-  and not in the same cycle as in one process.
+  and not in the same cycle as in one process. One that is taken back within 20 ms may pass
+  unseen.
 - A value that two parts change at the same moment is, of a device, what the part that runs the
   device made it, and of the world, what the main part did.
-- `GET /api/devices` says with `here` which devices run in the part it asks. Values can be set at
-  any part. To stop, restart, force or disturb a device, or to set a variable of its programs, ask
-  the part that runs it. The world's variables are set at the main part. Any other part answers
-  409.
-- Every part has a REST API of its own, and its own settings for [real time](#real-time). On one
-  host, give each its own address with `--http`, and its own CPU with `--cpu`.
 - The parts run the same version of the emulator, from the same files. One that does not fit is
   turned away, and both log why.
-- The link has no password: keep it on a network you trust.
 - The devices of one [serial port](#serial-lines), or of one pseudo-terminal, run in one part: a
   host opens a port once.
-- A site with `retain` does not run in parts, nor do scenario tests.
+- Scenario tests run the site in one process.
+
+Of parts that are started by themselves:
+
+- One that joins waits for the main one, and starts with the values it has. Either may stop and
+  come back at any time. Meanwhile the values of its devices stay as they were.
+  `GET /api/events` says who joined and who went.
+- The main part's REST API asks that of another part, if it has one it can reach: give each its
+  own address with `--http`. Where it cannot, `GET /api/devices` says `"here": false`: the
+  device's values can be read and set all the same, and the rest is answered with 409.
+- The file of `retain` is the main part's.
+- The link has no password: keep it on a network you trust.
 
 ```yaml
 services:
-  main:
+  site:
     image: IMAGE
-    command: ["run", "/app/site.toml", "--only", "station,flowmeter,vent", "--link", "0.0.0.0:7084"]
-  pumps:
-    image: IMAGE
-    command: ["run", "/app/site.toml", "--only", "pump", "--join", "main:7084"]
+    command: ["run", "/app/site.toml", "--split", "pump"]
 ```
 
 ## Scenario tests
@@ -698,7 +732,7 @@ parameters and request bodies are exact; responses are described, with examples.
 | Method and path | What it does |
 | --- | --- |
 | `GET /api/health` | The site's name, uptime and devices |
-| `GET /api/devices` | Every device: address, serial line, personality, scan, state, counters, the time of its last scan on the emulator and on the hardware, how late its scans start (`late_us`, `max_late_us`, `mean_late_us`, `overruns`), and `here`, whether it runs in this [part of the site](#a-site-in-parts) |
+| `GET /api/devices` | Every device: address, serial line, personality, scan, state, counters, the time of its last scan on the emulator and on the hardware, how late its scans start (`late_us`, `max_late_us`, `mean_late_us`, `overruns`), and `here`, false when only its values are known: it runs in a [part of the site](#a-site-in-parts) that cannot be asked |
 | `GET /api/devices/{name}` | One device, with its programs, the notes on its maps, its timing, clock and hardware, and the instructions of its last scan |
 | `GET /api/devices/{name}/points` | The values of its maps, in engineering units; a string's, its text; an array's, each element as `name[3]` |
 | `PUT /api/devices/{name}/points/{point}` | `{"value": 12.5}`, or a string's `{"value": "text"}`, sets a value as its program would; `{"force": 12.5}` forces it, `{"force": null}` releases it |
@@ -743,14 +777,19 @@ clone, `make pre-commit-install` installs the hooks of `.pre-commit-config.yaml`
 | `plc-emu-plcopen` | PLCopen XML (ladder, FBD, SFC, IL, ST) to Structured Text |
 | `plc-emu-modbus` | What a device answers to a Modbus request, over TCP and RTU alike |
 | `plc-emu-modbus-tcp` | The Modbus TCP server and the probe |
-| `plc-emu-modbus-rtu` | Modbus RTU: serial ports and pseudo-terminals |
+| `plc-emu-modbus-rtu` | Modbus RTU: what a serial line carries |
+| `plc-emu-serial` | Serial ports and pseudo-terminals, on serial2 or on tokio-serial |
 | `plc-emu-rt` | The real-time settings of the thread that scans |
 | `plc-emu` | Sites, the runtime, scenario tests, the REST API and the command line |
 
-Only `plc-emu-rt` and `plc-emu-modbus-rtu` have unsafe code, the calls to the C library.
+Only `plc-emu-rt` and `plc-emu-serial` have unsafe code, the calls to the C library.
 
-The dependencies: tokio, tokio-modbus, tokio-serial, axum, clap, serde, serde_json, toml,
+The dependencies: tokio, tokio-modbus, serial2, serial2-tokio, axum, clap, serde, serde_json, toml,
 thiserror, anyhow, tracing, tracing-subscriber, roxmltree, libc, utoipa and utoipa-axum.
+
+With the feature `tokio-serial` the serial ports are on the crate tokio-serial, in place of serial2:
+`cargo build --release -p plc-emu --features tokio-serial`. It brings serialport, under the MPL-2.0,
+which is why it is off unless asked for. The lines behave the same.
 
 A project that keeps its own sites in a repository of its own can ship the emulator under its own
 name. It needs a binary crate with `plc-emu` as a dependency (by path, or git) whose `main` runs

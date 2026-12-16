@@ -6,10 +6,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// One thing that happened.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     /// Its number, counting up from 1: ask for what came after one with [`EventLog::since`].
     pub seq: u64,
@@ -53,19 +53,24 @@ impl EventLog {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or_default();
+        self.add(Event {
+            seq: 0,
+            at,
+            source: source.to_owned(),
+            kind: kind.to_owned(),
+            text,
+        });
+    }
+
+    /// Takes in an event of another log, as the next one of this: `tracing` has had it there.
+    pub fn add(&self, event: Event) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.last += 1;
         let seq = inner.last;
         if inner.events.len() == self.capacity {
             inner.events.pop_front();
         }
-        inner.events.push_back(Event {
-            seq,
-            at,
-            source: source.to_owned(),
-            kind: kind.to_owned(),
-            text,
-        });
+        inner.events.push_back(Event { seq, ..event });
     }
 
     /// Up to `limit` of the newest events after number `seq`, oldest first.

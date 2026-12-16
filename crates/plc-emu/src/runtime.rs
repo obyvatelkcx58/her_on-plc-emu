@@ -932,7 +932,9 @@ impl Runtime {
 
         let mut stations = Vec::new();
         for (at, config) in site.devices.iter().enumerate() {
-            let units = sources.load_all(&config.programs)?;
+            // The programs of a device run where it does.
+            let files: &[PathBuf] = if config.here { &config.programs } else { &[] };
+            let units = sources.load_all(files)?;
             let mut names = Names {
                 me: Some(at),
                 directory: &directory,
@@ -1375,8 +1377,11 @@ impl Runtime {
     }
 
     /// The variables a device's programs keep through a warm restart, or the world's when `at`
-    /// is `None`.
+    /// is `None`: none in a part of the site that does not run them.
     pub fn retained(&self, at: Option<usize>) -> Vec<(String, Value)> {
+        if !self.runs_here(at) {
+            return Vec::new();
+        }
         let machine = match at {
             Some(at) => self.stations[at].machine.as_ref(),
             None => self.world.as_ref().map(|w| &w.machine),

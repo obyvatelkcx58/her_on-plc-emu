@@ -232,6 +232,15 @@ struct State {
     comm_until: Option<f64>,
 }
 
+impl State {
+    /// Puts what is forced back in its place, after a write of raw registers.
+    fn keep_forced(&mut self, tags: &[Tag]) {
+        for (tag, value) in &self.forces {
+            put(&tags[*tag], &mut self.memory, *value);
+        }
+    }
+}
+
 /// How many overlapping values a device notes one by one.
 const OVERLAP_NOTES: usize = 10;
 
@@ -717,10 +726,7 @@ impl Device {
                 }
             }
         }
-        let forces: Vec<(TagId, f64)> = state.forces.iter().map(|(t, v)| (*t, *v)).collect();
-        for (tag, value) in forces {
-            put(&self.tags[tag], &mut state.memory, value);
-        }
+        state.keep_forced(&self.tags);
         self.stats.writes.fetch_add(1, Ordering::Relaxed);
         let text = self.describe_write(area, address, &values, &kept);
         drop(state);
@@ -979,9 +985,10 @@ impl Image<'_> {
         self.state.memory.read(area, register, count)
     }
 
-    /// Sets raw cells of `area` from `register`.
+    /// Sets raw cells of `area` from `register`; what is forced stays.
     pub fn set_words(&mut self, area: Area, register: u16, words: &[u16]) {
         self.state.memory.write(area, register, words);
+        self.state.keep_forced(&self.device.tags);
     }
 }
 
@@ -1280,6 +1287,8 @@ mod tests {
         device
             .write(Area::HoldingRegister, 140, &[0x447A, 0])
             .unwrap();
+        assert_eq!(device.image().get(set), 42.0);
+        (device.image()).set_words(Area::HoldingRegister, 140, &[0x447A, 0]);
         assert_eq!(device.image().get(set), 42.0);
         assert!(
             device

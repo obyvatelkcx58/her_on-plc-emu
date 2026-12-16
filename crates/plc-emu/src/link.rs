@@ -7,6 +7,8 @@
 //! plc-emu run site.toml --only pump,vent --join 10.0.0.1:7084    # another one
 //! ```
 //!
+//! On one host, one process can start the others itself: see [`crate::split`].
+//!
 //! The site, its maps and its programs stay as they are, and without these options one process
 //! runs all of it. Every part reads the same site file. It runs the programs of its own devices
 //! and puts them on the network; the main part, which the others join, runs the world too. Of the
@@ -23,25 +25,34 @@
 //!   it got from it. A part that goes leaves the values it had, and may come back at any time:
 //!   its devices then bring their values, and it takes the rest from the main part. The event log
 //!   says who came and who went.
-//! - Values can be set at any part. What else the REST API does to a device (stop, restart,
-//!   force, disturb it, set a variable of its programs) is done at the part that runs it, and
-//!   the world's variables are set at the main part; any other part refuses.
+//! - The REST API of the main part answers for the whole site: what is asked of a device that
+//!   runs in another part, it asks that one's. The values of the maps can be read and set at any
+//!   part. A part refuses the rest where it neither runs the device nor can ask the one that
+//!   does.
+//! - What happened in a part is in the event log of the main one too, and the file of a site that
+//!   keeps values ([`crate::retain`]) is the main part's, which keeps them for all. A part that
+//!   starts gets from it what its devices kept; one that goes tells it what they hold then.
 //! - The parts run the same version of the emulator, from the same files: one that does not fit
 //!   is turned away, and both say why.
 //! - The link has no password, as the REST API has none: keep it on a network you trust.
 //!
 //! On the wire a message is a line of JSON. The part that joins says what site it has and what
-//! it runs (`Hello`), and the main part answers `null`, or why not. From then on the two take
-//! turns, the one that joined first, to say what changed since the last time (`News`).
+//! it runs (`Hello`), and the main part answers with what it keeps of that, or why not
+//! (`Welcome`). From then on the two take turns: the one that joined says what changed and what
+//! happened since the last time (`Word`), and the main one what changed (`News`).
 
 use std::{
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-    time::Duration,
+    collections::{BTreeMap, BTreeSet},
+    net::{IpAddr, SocketAddr},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use plc_emu_core::{Area, Device, EventLog};
+use plc_emu_core::{Area, Device, Event, EventLog};
 use plc_emu_st::Value;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
@@ -51,7 +62,10 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::runtime::Runtime;
+use crate::{
+    retain::{self, Keeper, Kept},
+    runtime::Runtime,
+};
 
 /// How long a part that joined waits between two exchanges.
 pub const EVERY: Duration = Duration::from_millis(20);
@@ -69,6 +83,8 @@ pub enum Link {
     Listen(SocketAddr),
     /// It joins the main part at this address, such as `10.0.0.1:7084`.
     Join(String),
+    /// It is the main part, and starts the others itself, each for the devices named.
+    Split(Vec<Vec<String>>),
 }
 
 /// A value on its way: a number as its bits, so that it arrives as it left.
@@ -165,6 +181,21 @@ struct Hello {
     site: Layout,
     /// The devices it runs, by their numbers.
     runs: Vec<usize>,
+    /// Where its REST API is.
+    http: Option<SocketAddr>,
+}
+
+/// What the main part answers: what it keeps of the devices that the part runs, if the site keeps
+/// values, or why it turns the part away.
+type Welcome = Result<Option<Kept>, String>;
+
+/// What a part that joined says in its turn.
+#[derive(Debug, Serialize, Deserialize)]
+struct Word {
+    news: News,
+    events: Vec<Event>,
+    /// What its devices keep, if that has changed.
+    kept: Option<Kept>,
 }
 
 /// What two parts must agree on to understand each other.
@@ -200,14 +231,24 @@ pub(crate) struct Shared {
     events: Arc<EventLog>,
     devices: Vec<Arc<Device>>,
     layout: Layout,
-    /// Which places a part runs that is here or has joined.
-    run: Mutex<Vec<bool>>,
-    /// Which run here.
+    /// Which places run here.
     here: Vec<bool>,
+    /// The others that run in a part that has joined, and where its REST API is.
+    joined: Mutex<BTreeMap<usize, Option<SocketAddr>>>,
+    /// What keeps the values of the site, if this is the main part of one that does.
+    keeper: Option<Arc<Keeper>>,
+    /// Where the REST API of this part is.
+    http: Option<SocketAddr>,
+    /// The last event of this part that the main one has heard of.
+    told: AtomicU64,
 }
 
 impl Shared {
-    pub(crate) fn new(runtime: &Arc<Mutex<Runtime>>) -> Shared {
+    pub(crate) fn new(
+        runtime: &Arc<Mutex<Runtime>>,
+        keeper: Option<Arc<Keeper>>,
+        http: Option<SocketAddr>,
+    ) -> Shared {
         let held = runtime.lock().unwrap_or_else(|e| e.into_inner());
         let devices: Vec<Arc<Device>> = held.stations.iter().map(|s| s.device.clone()).collect();
         let places = (0..devices.len()).map(Some).chain([None]);
@@ -227,9 +268,32 @@ impl Shared {
                     .collect(),
             },
             devices,
-            run: Mutex::new(here.clone()),
             here,
+            joined: Mutex::default(),
+            keeper,
+            http,
+            told: AtomicU64::new(0),
         }
+    }
+
+    fn joined(&self) -> MutexGuard<'_, BTreeMap<usize, Option<SocketAddr>>> {
+        self.joined.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether every part of the site is there.
+    pub(crate) fn complete(&self) -> bool {
+        let joined = self.joined();
+        (self.here.iter().enumerate()).all(|(place, here)| *here || joined.contains_key(&place))
+    }
+
+    /// Where the REST API is of the part that has joined with a device.
+    pub(crate) fn rest_of(&self, device: usize) -> Option<SocketAddr> {
+        self.joined().get(&device).copied().flatten()
+    }
+
+    /// Where the REST APIs are of the parts that have joined.
+    pub(crate) fn rests(&self) -> BTreeSet<SocketAddr> {
+        self.joined().values().copied().flatten().collect()
     }
 
     /// Holds a place still, gives `change` its cells, and puts back those it says it changed.
@@ -267,8 +331,8 @@ impl Shared {
         }
     }
 
-    /// Takes in the part that says `hello`, or says why not.
-    fn admit(&self, hello: &Hello) -> Result<(), String> {
+    /// Takes in the part at `from` that says `hello`, or says why not.
+    fn admit(&self, hello: &Hello, from: IpAddr) -> Result<(), String> {
         let version = env!("CARGO_PKG_VERSION");
         if hello.version != version {
             return Err(format!(
@@ -287,32 +351,40 @@ impl Shared {
                 "its site is not the main part's: they differ in {other}"
             ));
         }
-        let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
+        let mut joined = self.joined();
         for &place in &hello.runs {
             let device = self.devices.get(place).ok_or("it runs no device")?;
-            if run[place] {
+            if self.here[place] || joined.contains_key(&place) {
                 return Err(format!("{} runs already", device.name()));
             }
         }
-        for &place in &hello.runs {
-            run[place] = true;
-        }
+        let http = hello.http.and_then(|at| reach(at, from));
+        joined.extend(hello.runs.iter().map(|&place| (place, http)));
         Ok(())
     }
 
     fn dismiss(&self, hello: &Hello) {
-        let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
-        for &place in &hello.runs {
-            run[place] = false;
+        let mut joined = self.joined();
+        for place in &hello.runs {
+            joined.remove(place);
         }
     }
 
-    fn names(&self, places: &[usize]) -> String {
-        let names: Vec<&str> = (places.iter().filter_map(|&at| self.devices.get(at)))
+    fn names(&self, places: &[usize]) -> Vec<&str> {
+        (places.iter().filter_map(|&at| self.devices.get(at)))
             .map(|device| device.name())
-            .collect();
-        names.join(", ")
+            .collect()
     }
+}
+
+/// Where this part finds what one at `from` has at its address `at`: nowhere if it keeps that to
+/// its own host, and this is another.
+fn reach(at: SocketAddr, from: IpAddr) -> Option<SocketAddr> {
+    let from = from.to_canonical();
+    if at.ip().is_unspecified() {
+        return Some(SocketAddr::new(from, at.port()));
+    }
+    (!at.ip().is_loopback() || from.is_loopback()).then_some(at)
 }
 
 /// One end of a link.
@@ -322,6 +394,9 @@ pub(crate) struct End {
     wire: BufStream<TcpStream>,
     /// What the other end has of each place; nothing before the first exchange.
     seen: Vec<Vec<Cell>>,
+    /// What the main part keeps of this one, if the site keeps values, and when this part last
+    /// looked whether it still holds that.
+    kept: Option<(Kept, Instant)>,
 }
 
 impl End {
@@ -331,6 +406,7 @@ impl End {
             seen: vec![Vec::new(); site.here.len()],
             wire: BufStream::new(stream),
             site,
+            kept: None,
         })
     }
 
@@ -385,12 +461,38 @@ impl End {
         }
     }
 
-    /// One exchange of a part that joined: it tells what changed in the places `which` takes,
-    /// and hears the main part.
-    async fn exchange(&mut self, which: impl Fn(usize) -> bool) -> Result<()> {
-        let news = self.tell(which);
-        self.send(&news).await?;
+    /// What this part's devices keep, if the main part does not have it yet: looked at once a
+    /// second, and for the `last` word.
+    fn keeps(&mut self, last: bool) -> Option<Kept> {
+        let (theirs, looked) = self.kept.as_mut()?;
+        if !last && looked.elapsed() < retain::EVERY {
+            return None;
+        }
+        *looked = Instant::now();
+        let now = Kept::of(&self.site.runtime.lock().unwrap_or_else(|e| e.into_inner()));
+        if now == *theirs {
+            return None;
+        }
+        theirs.clone_from(&now);
+        Some(now)
+    }
+
+    /// One exchange of a part that joined: it tells what changed in the places `which` takes and
+    /// what happened, and hears the main part.
+    async fn exchange(&mut self, which: impl Fn(usize) -> bool, last: bool) -> Result<()> {
+        let told = self.site.told.load(Ordering::Relaxed);
+        let mut events = self.site.events.since(told, usize::MAX);
+        let newest = events.last().map_or(told, |event| event.seq);
+        // Of the link, the main part has a word of its own.
+        events.retain(|event| event.source != "link");
+        let word = Word {
+            news: self.tell(which),
+            events,
+            kept: self.keeps(last),
+        };
+        self.send(&word).await?;
         let news = self.receive().await?;
+        self.site.told.store(newest, Ordering::Relaxed);
         // What changed here since it told is newer: the main part hears it next.
         self.hear(news, |_| true);
         Ok(())
@@ -418,8 +520,8 @@ async fn serve(stream: TcpStream, from: SocketAddr, site: Arc<Shared>) {
     let greeted = async {
         let mut end = End::new(site.clone(), stream)?;
         let hello: Hello = end.receive().await?;
-        if let Err(why) = site.admit(&hello) {
-            end.send(&Some(&why)).await?;
+        if let Err(why) = site.admit(&hello, from.ip()) {
+            end.send(&Welcome::Err(why.clone())).await?;
             bail!(why);
         }
         Ok((end, hello))
@@ -432,13 +534,21 @@ async fn serve(stream: TcpStream, from: SocketAddr, site: Arc<Shared>) {
         }
     };
     let names = site.names(&hello.runs);
+    let kept = (site.keeper.as_ref()).map(|keeper| keeper.of_others(&names));
+    let names = names.join(", ");
     let say = |text: String| site.events.push("link", "part", text);
     say(format!("{names} joined from {from}"));
     let talk = async {
-        end.send(&None::<String>).await?;
+        end.send(&Welcome::Ok(kept)).await?;
         loop {
-            let news = end.receive().await?;
-            end.hear(news, |place| !hello.runs.contains(&place));
+            let word: Word = end.receive().await?;
+            end.hear(word.news, |place| !hello.runs.contains(&place));
+            for event in word.events {
+                site.events.add(event);
+            }
+            if let (Some(keeper), Some(kept)) = (&site.keeper, word.kept) {
+                keeper.hear(kept);
+            }
             let news = end.tell(|_| true);
             end.send(&news).await?;
         }
@@ -451,11 +561,11 @@ async fn serve(stream: TcpStream, from: SocketAddr, site: Arc<Shared>) {
 }
 
 /// Joins the main part at `address`, and has the site's values from it: tries until it is there
-/// and takes this one.
-pub(crate) async fn join(address: &str, site: &Arc<Shared>) -> End {
+/// and takes this one. One that is about to `start` has from it what its devices kept, too.
+pub(crate) async fn join(address: &str, site: &Arc<Shared>, start: bool) -> End {
     let mut said = String::new();
     loop {
-        match try_join(address, site).await {
+        match try_join(address, site, start).await {
             Ok(end) => {
                 let text = format!("joined the main part at {address}");
                 site.events.push("link", "part", text);
@@ -473,7 +583,7 @@ pub(crate) async fn join(address: &str, site: &Arc<Shared>) -> End {
     }
 }
 
-async fn try_join(address: &str, site: &Arc<Shared>) -> Result<End> {
+async fn try_join(address: &str, site: &Arc<Shared>, start: bool) -> Result<End> {
     let stream = timeout(PATIENCE, TcpStream::connect(address))
         .await
         .map_err(|_| anyhow!("no answer"))??;
@@ -484,24 +594,33 @@ async fn try_join(address: &str, site: &Arc<Shared>) -> Result<End> {
         runs: (0..site.devices.len())
             .filter(|&at| site.here[at])
             .collect(),
+        http: site.http,
     };
     end.send(&hello).await?;
-    if let Some(why) = end.receive::<Option<String>>().await? {
-        bail!("it turned this one away: {why}");
+    let kept = (end.receive::<Welcome>().await?)
+        .map_err(|why| anyhow!("it turned this one away: {why}"))?;
+    if let Some(kept) = kept {
+        if start {
+            kept.restore(&mut site.runtime.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        end.kept = Some((kept, Instant::now()));
     }
     // Of the rest of the site, the main part has the first word.
-    end.exchange(|place| site.here[place]).await?;
+    end.exchange(|place| site.here[place], false).await?;
     Ok(end)
 }
 
+/// The end of a part that joined: who holds it has the turn to speak.
+pub(crate) type Joined = Arc<tokio::sync::Mutex<End>>;
+
 /// The other side: keeps `end` and the main part at `address` up to date, and joins it again
 /// when it is gone.
-pub(crate) async fn follow(address: String, site: Arc<Shared>, mut end: End) {
+pub(crate) async fn follow(address: String, site: Arc<Shared>, end: Joined) {
     loop {
         let talk = async {
             loop {
                 sleep(EVERY).await;
-                end.exchange(|_| true).await?;
+                end.lock().await.exchange(|_| true, false).await?;
             }
         };
         let gone: Result<()> = talk.await;
@@ -509,8 +628,15 @@ pub(crate) async fn follow(address: String, site: Arc<Shared>, mut end: End) {
             let text = format!("the main part at {address} is gone: {error:#}");
             site.events.push("link", "part", text);
         }
-        end = join(&address, &site).await;
+        let again = join(&address, &site, false).await;
+        *end.lock().await = again;
     }
+}
+
+/// The last word of a part that has stopped its scans: the main part then has all it held.
+pub(crate) async fn leave(end: &Joined) {
+    // A main part that is gone hears nothing, and `follow` has said so.
+    let _ = end.lock().await.exchange(|_| true, true).await;
 }
 
 #[cfg(test)]
@@ -607,6 +733,21 @@ mod tests {
             assert_eq!(pair.main, pair.part, "round {round}");
             assert_eq!(pair.told_by_main, pair.told_by_part, "round {round}");
             assert!(fresh(&pair.main, &mut pair.told_by_main).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_part_is_reached_where_its_address_means_it() {
+        for (at, from, found) in [
+            ("127.0.0.1:81", "127.0.0.1", Some("127.0.0.1:81")),
+            ("127.0.0.1:81", "::ffff:127.0.0.1", Some("127.0.0.1:81")),
+            ("127.0.0.1:81", "10.0.0.2", None),
+            ("0.0.0.0:81", "10.0.0.2", Some("10.0.0.2:81")),
+            ("0.0.0.0:81", "::ffff:10.0.0.2", Some("10.0.0.2:81")),
+            ("10.9.0.2:81", "10.0.0.2", Some("10.9.0.2:81")),
+        ] {
+            let reached = reach(at.parse().unwrap(), from.parse().unwrap());
+            assert_eq!(reached, found.map(|at| at.parse().unwrap()), "{at} {from}");
         }
     }
 

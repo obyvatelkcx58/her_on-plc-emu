@@ -571,7 +571,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "plc-emu"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-core"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "serde",
  "thiserror",
@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-modbus"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "plc-emu-core",
  "tokio",
@@ -615,22 +615,21 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-modbus-rtu"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
- "libc",
  "plc-emu-core",
  "plc-emu-modbus",
+ "plc-emu-serial",
  "serde",
  "tokio",
  "tokio-modbus",
- "tokio-serial",
  "toml",
  "tracing",
 ]
 
 [[package]]
 name = "plc-emu-modbus-tcp"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "plc-emu-core",
  "plc-emu-modbus",
@@ -641,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-plcopen"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "plc-emu-st",
  "roxmltree",
@@ -649,14 +648,26 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-rt"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "libc",
 ]
 
 [[package]]
+name = "plc-emu-serial"
+version = "0.9.2"
+dependencies = [
+ "libc",
+ "serde",
+ "serial2",
+ "serial2-tokio",
+ "tokio",
+ "tokio-serial",
+]
+
+[[package]]
 name = "plc-emu-st"
-version = "0.9.1"
+version = "0.9.2"
 
 [[package]]
 name = "proc-macro2"
@@ -784,6 +795,29 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "serial2"
+version = "0.2.41"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "900b0c1a23bdcf0d1e202621b1306c6e1dffa723b372b161376ffaeeb49d2db5"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "serial2-tokio"
+version = "0.1.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa47699701f37e06ac96c33e20e25f7b789339c414f0df88b547b260f944528c"
+dependencies = [
+ "libc",
+ "serial2",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

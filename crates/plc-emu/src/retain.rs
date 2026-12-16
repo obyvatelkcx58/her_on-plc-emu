@@ -25,6 +25,9 @@
 //!
 //! A variable at a direct address (`AT %MW10`) is the device's memory, not the program's: the
 //! point of the map that lies there keeps it. A number that is not finite is not kept.
+//!
+//! A [site in parts](crate::link) has one file too, the main part's: a part that joins gets from
+//! it what its devices keep, and tells it what has changed.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -44,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use crate::runtime::Runtime;
 
 /// How often the file is written while kept values change.
-const EVERY: Duration = Duration::from_secs(1);
+pub(crate) const EVERY: Duration = Duration::from_secs(1);
 
 /// A program's value in the file. A duration is `{ "ms": 5000 }`, and a date or a time of day
 /// `{ "at": "DT#2026-12-16-14:30:00" }`: no text is taken for one.
@@ -138,10 +141,13 @@ fn give(runtime: &mut Runtime, at: Option<usize>, kept: &BTreeMap<String, Stored
 }
 
 impl Kept {
-    /// What `runtime` holds now of what it keeps.
+    /// What `runtime` holds now of what it keeps, of all that runs in this part of the site.
     pub fn of(runtime: &Runtime) -> Kept {
         let mut devices = BTreeMap::new();
         for (at, station) in runtime.stations.iter().enumerate() {
+            if !station.config.here {
+                continue;
+            }
             let image = station.device.image();
             let points = station
                 .device
@@ -170,12 +176,17 @@ impl Kept {
         Kept { devices, world }
     }
 
-    /// Gives `runtime` its values back: those its maps and programs still keep. Says how many.
+    /// Gives `runtime` its values back: those that the maps and programs of what runs in this
+    /// part of the site still keep. Says how many.
     pub fn restore(&self, runtime: &mut Runtime) -> usize {
         let mut all = 0;
         for at in 0..runtime.stations.len() {
             let name = runtime.stations[at].config.name.clone();
-            let Some(holder) = self.devices.get(&name) else {
+            let Some(holder) = self
+                .devices
+                .get(&name)
+                .filter(|_| runtime.runs_here(Some(at)))
+            else {
                 continue;
             };
             let device = runtime.stations[at].device.clone();
@@ -242,6 +253,9 @@ impl Kept {
 pub struct Keeper {
     path: PathBuf,
     runtime: Arc<Mutex<Runtime>>,
+    /// What the devices that run in other parts of the site keep: what the file held at the
+    /// start, until their part says what they hold.
+    others: Mutex<Kept>,
     /// What the file holds.
     written: Mutex<Kept>,
     stop: AtomicBool,
@@ -251,25 +265,53 @@ impl Keeper {
     /// Gives `runtime` what `path` holds, and writes the file: an error if either cannot be
     /// done, before anything runs.
     pub fn start(path: &Path, runtime: &Arc<Mutex<Runtime>>) -> Result<Arc<Keeper>> {
-        let written = {
+        let mut kept = Kept::load(path)?.unwrap_or_default();
+        {
             let mut runtime = runtime.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(kept) = Kept::load(path)? {
-                kept.restore(&mut runtime);
-            }
-            Kept::of(&runtime)
-        };
-        written.save(path)?;
-        Ok(Arc::new(Keeper {
+            kept.restore(&mut runtime);
+            let elsewhere = |name: &String| {
+                (runtime.stations.iter()).any(|s| s.config.name == *name && !s.config.here)
+            };
+            kept.devices.retain(|name, _| elsewhere(name));
+            kept.world = Holder::default();
+        }
+        let keeper = Arc::new(Keeper {
             path: path.to_owned(),
             runtime: runtime.clone(),
-            written: Mutex::new(written),
+            others: Mutex::new(kept),
+            written: Mutex::default(),
             stop: AtomicBool::new(false),
-        }))
+        });
+        let now = keeper.now();
+        now.save(path)?;
+        *keeper.written.lock().unwrap_or_else(|e| e.into_inner()) = now;
+        Ok(keeper)
+    }
+
+    /// What the whole site keeps now.
+    fn now(&self) -> Kept {
+        let mut now = Kept::of(&self.runtime.lock().unwrap_or_else(|e| e.into_inner()));
+        let others = self.others.lock().unwrap_or_else(|e| e.into_inner());
+        now.devices.extend(others.devices.clone());
+        now
+    }
+
+    /// What those of `devices` keep that run in another part of the site.
+    pub(crate) fn of_others(&self, devices: &[&str]) -> Kept {
+        let mut kept = (self.others.lock().unwrap_or_else(|e| e.into_inner())).clone();
+        (kept.devices).retain(|name, _| devices.contains(&name.as_str()));
+        kept
+    }
+
+    /// Takes what devices that run in another part of the site keep now.
+    pub(crate) fn hear(&self, kept: Kept) {
+        let mut others = self.others.lock().unwrap_or_else(|e| e.into_inner());
+        others.devices.extend(kept.devices);
     }
 
     /// Writes the file if a kept value has changed since it was written.
     pub fn save(&self) {
-        let now = Kept::of(&self.runtime.lock().unwrap_or_else(|e| e.into_inner()));
+        let now = self.now();
         let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
         if now == *written {
             return;

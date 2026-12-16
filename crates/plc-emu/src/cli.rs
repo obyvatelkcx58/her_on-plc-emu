@@ -4,7 +4,7 @@
 
 use std::{
     net::{SocketAddr, ToSocketAddrs},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::ExitCode,
     time::{Duration, Instant},
 };
@@ -61,6 +61,14 @@ enum Command {
         /// 10.0.0.1:7084. This part starts once the main one is there.
         #[arg(long, value_name = "ADDRESS", group = "part", requires = "only")]
         join: Option<String>,
+        /// Run these devices in a process of their own, which this one starts and stops: for a
+        /// site whose scans take one thread longer than its shortest cycle. Once more for each
+        /// further process; the world and the devices that none names run in this one.
+        #[arg(long, value_name = "DEVICE,...", conflicts_with_all = ["only", "part"])]
+        split: Vec<String>,
+        /// What --split starts: it stops when its standard input closes.
+        #[arg(long, hide = true, requires = "join")]
+        child: bool,
         /// Run the thread that scans on this CPU alone (Linux).
         #[arg(long, value_name = "N")]
         cpu: Option<usize>,
@@ -215,6 +223,8 @@ async fn run(command: Command) -> Result<ExitCode> {
             only,
             link,
             join,
+            split,
+            child,
             cpu,
             priority,
             spin,
@@ -230,18 +240,25 @@ async fn run(command: Command) -> Result<ExitCode> {
                 spin: Duration::from_secs_f64(spin),
                 lock_memory,
             };
-            let link = match (link, join) {
-                (Some(at), _) => Some(Link::Listen(site::address(&at).context("--link")?)),
-                (None, Some(at)) => {
-                    let port = at.rsplit_once(':').map(|(_, port)| port.parse::<u16>());
-                    if !matches!(port, Some(Ok(_))) {
-                        bail!("--join: {at} is not an address such as 10.0.0.1:7084");
-                    }
-                    Some(Link::Join(at))
+            let mut site = Site::load(&site)?;
+            if let Some(http) = http {
+                site.http = Some(target(&http)?);
+            }
+            if let Some(at) = link {
+                let link = Link::Listen(site::address(&at).context("--link")?);
+                site.part(&only, link).context("--only")?;
+            } else if let Some(at) = join {
+                let port = at.rsplit_once(':').map(|(_, port)| port.parse::<u16>());
+                if !matches!(port, Some(Ok(_))) {
+                    bail!("--join: {at} is not an address such as 10.0.0.1:7084");
                 }
-                (None, None) => None,
-            };
-            serve(&site, http, link.map(|link| (only, link)), &realtime).await
+                site.part(&only, Link::Join(at)).context("--only")?;
+            } else if !split.is_empty() {
+                let names = |part: &String| part.split(',').map(str::to_owned).collect();
+                let parts = split.iter().map(names).collect();
+                site.split(parts).context("--split")?;
+            }
+            serve(&site, &realtime, child).await
         }
         Command::Check { files } => check(&files),
         Command::Probe {
@@ -402,78 +419,104 @@ fn target(text: &str) -> Result<SocketAddr> {
         .ok_or_else(|| anyhow!("{text} names no address"))
 }
 
-async fn serve(
-    path: &Path,
-    http: Option<String>,
-    part: Option<(Vec<String>, Link)>,
-    realtime: &Realtime,
-) -> Result<ExitCode> {
-    let mut site = Site::load(path)?;
-    if let Some(http) = http {
-        site.http = Some(target(&http)?);
+/// Runs `site` until the order to stop. The `child` of the main part of a site leaves it to that
+/// one to show the site, and stops with it.
+async fn serve(site: &Site, realtime: &Realtime, child: bool) -> Result<ExitCode> {
+    if !child {
+        for note in &site.notes {
+            tracing::warn!("{note}");
+        }
     }
-    if let Some((only, link)) = part {
-        site.part(&only, link).context("--only")?;
-    }
-    for note in &site.notes {
-        tracing::warn!("{note}");
-    }
-    // A part of a site starts once the main one is there: the order to stop may come before.
-    let mut stop = std::pin::pin!(stopped());
+    let mut stop = std::pin::pin!(async {
+        tokio::select! {
+            stopped = stopped() => stopped,
+            () = let_go(), if child => Ok(()),
+        }
+    });
+    // A site in parts starts once the others are there: the order to stop may come before.
     let running = tokio::select! {
-        running = Running::start_with(&site, Bind::AsConfigured, realtime) => running?,
+        running = Running::start_with(site, Bind::AsConfigured, realtime) => running?,
         stopped = &mut stop => {
             stopped?;
             return Ok(ExitCode::SUCCESS);
         }
     };
+    for warning in &running
+        .runtime
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .warnings
     {
-        let runtime = running.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        for warning in &runtime.warnings {
-            tracing::warn!("{warning}");
-        }
-        println!(
-            "{} ({} devices{})",
-            site.name,
-            running.devices.len(),
-            if site.world.is_some() {
-                ", a world"
-            } else {
-                ""
-            }
-        );
-        for (reach, station) in running.devices.iter().zip(&runtime.stations) {
-            if !station.config.here {
-                println!("  {:<16} in another part of the site", reach.name);
-                continue;
-            }
-            let address = reach.address.map(|address| address.to_string());
-            let serial = reach.serial.as_ref().map(|serial| serial.to_string());
-            let places: Vec<String> = address.into_iter().chain(serial).collect();
-            let place = match places.is_empty() {
-                true => "not on the network".to_owned(),
-                false => format!("{} unit {}", places.join(", "), reach.unit_id),
-            };
-            println!(
-                "  {:<16} {:<28} {:<18} scan {} ms, {} programs",
-                reach.name,
-                place,
-                reach.device.personality().name,
-                station.period_ms(),
-                station.programs().len()
-            );
-        }
-        if let Some(http) = running.http {
-            println!("REST API at http://{http}/api/devices");
-        }
-        if let Some(link) = running.link {
-            println!("the other parts of the site join at {link}");
-        }
+        tracing::warn!("{warning}");
+    }
+    if !child {
+        show(site, &running);
     }
     stop.await?;
-    println!("stopping");
-    drop(running);
+    if !child {
+        println!("stopping");
+    }
+    running.finish().await;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Prints where the devices of a running site are.
+fn show(site: &Site, running: &Running) {
+    let runtime = running.runtime.lock().unwrap_or_else(|e| e.into_inner());
+    println!(
+        "{} ({} devices{})",
+        site.name,
+        running.devices.len(),
+        if site.world.is_some() {
+            ", a world"
+        } else {
+            ""
+        }
+    );
+    for (reach, station) in running.devices.iter().zip(&runtime.stations) {
+        let here = station.config.here;
+        let address = (reach.address)
+            .or(station.config.listen.filter(|_| !here))
+            .map(|address| address.to_string());
+        let serial = (reach.serial.as_ref())
+            .or(station.config.serial.as_ref().filter(|_| !here))
+            .map(|serial| serial.to_string());
+        let places: Vec<String> = address.into_iter().chain(serial).collect();
+        let place = match places.is_empty() {
+            true => "not on the network".to_owned(),
+            false => format!("{} unit {}", places.join(", "), reach.unit_id),
+        };
+        let runs = if here {
+            let programs = station.programs().len();
+            format!("scan {} ms, {programs} programs", station.period_ms())
+        } else {
+            "in another part of the site".to_owned()
+        };
+        println!(
+            "  {:<16} {:<28} {:<18} {runs}",
+            reach.name,
+            place,
+            reach.device.personality().name,
+        );
+    }
+    if let Some(http) = running.http {
+        println!("REST API at http://{http}/api/devices");
+    }
+    if let Some(link) = running.link {
+        println!("the other parts of the site join at {link}");
+    }
+}
+
+/// Waits until the standard input closes: the process that started this one holds it open for as
+/// long as this one is to run.
+async fn let_go() {
+    let (closed, heard) = tokio::sync::oneshot::channel();
+    // Not a thread of tokio's, which waits for those before the process ends.
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let _ = closed.send(());
+    });
+    let _ = heard.await;
 }
 
 /// Waits for the order to stop: Ctrl-C, or the SIGTERM of `docker stop` and of a service

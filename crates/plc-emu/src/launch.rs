@@ -31,6 +31,7 @@ use crate::{
     retain::Keeper,
     runtime::Runtime,
     site::Site,
+    split::Parts,
 };
 
 /// Where the servers listen.
@@ -214,6 +215,10 @@ pub struct Running {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     keeper: Option<(Arc<Keeper>, std::thread::JoinHandle<()>)>,
+    /// The other parts of the site, if this one started them.
+    parts: Option<Parts>,
+    /// The link to the main part, if this one joined it.
+    end: Option<link::Joined>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -295,62 +300,38 @@ impl Running {
             let endpoints: Vec<Endpoint> = members.into_iter().map(endpoint).collect();
             servers.push((listener, bound, endpoints));
         }
-        let mut open = Vec::new();
-        for (configured, members) in lines.into_values() {
-            let serial = match bind {
-                Bind::AsConfigured => configured.clone(),
-                Bind::Ephemeral => configured.clone().on_pseudo_terminal(&free_path()),
-            };
-            let line = Line::open(&serial).with_context(|| format!("opening {configured}"))?;
-            for &member in &members {
-                devices[member].serial = Some(serial.clone());
-            }
-            let endpoints: Vec<Endpoint> = members.into_iter().map(endpoint).collect();
-            open.push((line, serial, endpoints));
-        }
-
-        let runtime = Arc::new(Mutex::new(runtime));
-        let mut tasks = Vec::new();
-        let mut link = None;
-        match &site.link {
-            None => {}
-            Some(Link::Listen(address)) => {
-                let (listener, bound) = listen(*address).await?;
-                link = Some(bound);
-                let shared = Arc::new(link::Shared::new(&runtime));
-                tasks.push(tokio::spawn(link::host(listener, shared)));
-            }
-            // Before the first scan and the first answer: they start from the site's values.
-            Some(Link::Join(address)) => {
-                let shared = Arc::new(link::Shared::new(&runtime));
-                let end = link::join(address, &shared).await;
-                tasks.push(tokio::spawn(link::follow(address.clone(), shared, end)));
-            }
-        }
-        for (listener, bound, endpoints) in servers {
-            tasks.push(tokio::spawn(async move {
-                if let Err(error) = plc_emu_modbus_tcp::serve(listener, endpoints).await {
-                    tracing::error!("the Modbus server at {bound} stopped: {error}");
-                }
-            }));
-        }
-        for (line, serial, endpoints) in open {
-            tasks.push(tokio::spawn(async move {
-                if let Err(error) = line.serve(endpoints).await {
-                    tracing::error!("the serial line {serial} stopped: {error}");
-                }
-            }));
-        }
-        // Before the first scan: the programs start from what was kept.
-        let keeper = match &site.retain {
+        let lines: Vec<(Serial, Vec<usize>, Vec<Endpoint>)> = (lines.into_values())
+            .map(|(serial, members)| {
+                let endpoints = members.iter().copied().map(endpoint).collect();
+                (serial.clone(), members, endpoints)
+            })
+            .collect();
+        let rest = match site.http {
             None => None,
-            Some(path) => Some(Keeper::start(path, &runtime)?),
+            Some(address) => Some(listen(address).await?),
         };
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = if simulated {
-            None
-        } else {
-            let (runtime, stop) = (runtime.clone(), stop.clone());
+
+        let events = runtime.events.clone();
+        let runtime = Arc::new(Mutex::new(runtime));
+        // From here on, an error drops it, which stops what has started.
+        let mut running = Running {
+            runtime: runtime.clone(),
+            devices,
+            http: rest.as_ref().map(|(_, bound)| *bound),
+            link: None,
+            time_scale: site.time_scale,
+            simulated,
+            stop: Arc::default(),
+            thread: None,
+            keeper: None,
+            parts: None,
+            end: None,
+            tasks: Vec::new(),
+        };
+        // It scans once the site is ready: a part that others wait for has then made its settings.
+        let (ready, scan) = std::sync::mpsc::channel();
+        if !simulated {
+            let (runtime, stop) = (runtime.clone(), running.stop.clone());
             let realtime = realtime.clone();
             let (set, made) = std::sync::mpsc::channel();
             let thread = std::thread::Builder::new()
@@ -359,7 +340,7 @@ impl Running {
                     let applied = realtime.apply();
                     let failed = applied.is_err();
                     let _ = set.send(applied);
-                    if failed {
+                    if failed || scan.recv().is_err() {
                         return;
                     }
                     while !stop.load(Ordering::Relaxed) {
@@ -368,54 +349,92 @@ impl Running {
                     }
                 })?;
             if let Ok(Err(error)) | Err(error) = made.recv().map_err(|e| e.to_string()) {
-                for task in &tasks {
-                    task.abort();
-                }
-                let _ = thread.join();
                 anyhow::bail!("{error}");
             }
-            Some(thread)
-        };
-
-        let mut http = None;
-        if let Some(address) = site.http {
-            let (listener, bound) = listen(address).await?;
-            http = Some(bound);
+            running.thread = Some(thread);
+        }
+        // Before the first scan: the programs start from what was kept.
+        let keeper = (site.retain.as_ref())
+            .map(|path| Keeper::start(path, &runtime))
+            .transpose()?;
+        let mut shared = None;
+        if let Some(way) = &site.link {
+            let shared = shared.insert(Arc::new(link::Shared::new(
+                &runtime,
+                keeper.clone(),
+                running.http,
+            )));
+            match way {
+                Link::Listen(address) => {
+                    let (listener, bound) = listen(*address).await?;
+                    running.link = Some(bound);
+                    let host = link::host(listener, shared.clone());
+                    running.tasks.push(tokio::spawn(host));
+                }
+                Link::Split(parts) => {
+                    let (listener, bound) = listen(([127, 0, 0, 1], 0).into()).await?;
+                    let host = link::host(listener, shared.clone());
+                    running.tasks.push(tokio::spawn(host));
+                    let parts = Parts::start(parts, bound, shared, site, realtime, &events);
+                    running.parts = Some(parts.await?);
+                }
+                // Before the first scan and the first answer: they start from the site's values.
+                Link::Join(address) => {
+                    let end = link::join(address, shared, true).await;
+                    let end = link::Joined::new(end.into());
+                    running.end = Some(end.clone());
+                    let follow = link::follow(address.clone(), shared.clone(), end);
+                    running.tasks.push(tokio::spawn(follow));
+                }
+            }
+        }
+        // Once the other parts run, which would else have the descriptors of a pseudo-terminal too.
+        for (configured, members, endpoints) in lines {
+            let serial = match bind {
+                Bind::AsConfigured => configured.clone(),
+                Bind::Ephemeral => configured.clone().on_pseudo_terminal(&free_path()),
+            };
+            let line = Line::open(&serial).with_context(|| format!("opening {configured}"))?;
+            for member in members {
+                running.devices[member].serial = Some(serial.clone());
+            }
+            running.tasks.push(tokio::spawn(async move {
+                if let Err(error) = line.serve(endpoints).await {
+                    tracing::error!("the serial line {serial} stopped: {error}");
+                }
+            }));
+        }
+        for (listener, bound, endpoints) in servers {
+            running.tasks.push(tokio::spawn(async move {
+                if let Err(error) = plc_emu_modbus_tcp::serve(listener, endpoints).await {
+                    tracing::error!("the Modbus server at {bound} stopped: {error}");
+                }
+            }));
+        }
+        let _ = ready.send(());
+        if let Some((listener, _)) = rest {
             let state = Arc::new(api::Api {
-                runtime: runtime.clone(),
-                devices: devices.clone(),
+                runtime,
+                devices: running.devices.clone(),
                 site: site.name.clone(),
+                link: shared,
             });
-            tasks.push(tokio::spawn(async move {
+            running.tasks.push(tokio::spawn(async move {
                 if let Err(error) = axum::serve(listener, api::router(state)).await {
                     tracing::error!("the REST API stopped: {error}");
                 }
             }));
         }
-        let keeper = match keeper {
-            None => None,
-            Some(keeper) => {
-                let thread = std::thread::Builder::new()
-                    .name("plc-emu-retain".into())
-                    .spawn({
-                        let keeper = keeper.clone();
-                        move || keeper.run()
-                    })?;
-                Some((keeper, thread))
-            }
-        };
-        Ok(Running {
-            runtime,
-            devices,
-            http,
-            link,
-            time_scale: site.time_scale,
-            simulated,
-            stop,
-            thread,
-            keeper,
-            tasks,
-        })
+        if let Some(keeper) = keeper {
+            let thread = std::thread::Builder::new()
+                .name("plc-emu-retain".into())
+                .spawn({
+                    let keeper = keeper.clone();
+                    move || keeper.run()
+                })?;
+            running.keeper = Some((keeper, thread));
+        }
+        Ok(running)
     }
 
     /// Whether the site's time passes only when [`Running::advance`] moves it.
@@ -440,15 +459,31 @@ impl Running {
             .find(|d| crate::site::fold(&d.name) == folded)
     }
 
-    /// Stops the scans and the servers.
-    pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        for task in &self.tasks {
-            task.abort();
+    /// Stops the site in order. The parts that this one started go first, and tell it what they
+    /// held. One that joined a main part tells that what it holds after its last scan.
+    pub async fn finish(mut self) {
+        if let Some(parts) = self.parts.take() {
+            parts.stop().await;
         }
+        self.stop_scans();
+        if let Some(end) = self.end.take() {
+            link::leave(&end).await;
+        }
+    }
+
+    fn stop_scans(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+
+    /// Stops the scans and the servers.
+    pub fn stop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+        self.stop_scans();
         // After the last scan: what the file holds is what the site stopped with.
         if let Some((keeper, thread)) = self.keeper.take() {
             keeper.stop();

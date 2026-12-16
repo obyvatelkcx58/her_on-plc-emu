@@ -12,7 +12,7 @@ This repository is a PLC emulator: Modbus devices, on TCP and on serial lines, t
 
 It provides:
 - `crates/plc-emu` - the `plc-emu` command: `run`, `check`, `test`, `probe`, `personalities`, `libraries`, `convert`.
-- `crates/plc-emu-core`, `plc-emu-st`, `plc-emu-plcopen`, `plc-emu-modbus`, `plc-emu-modbus-tcp`, `plc-emu-modbus-rtu`, `plc-emu-rt` - the device, Structured Text, PLCopen XML, Modbus and its two frontends, and the real-time settings of the scan thread (see the crate table of `README.md`).
+- `crates/plc-emu-core`, `plc-emu-st`, `plc-emu-plcopen`, `plc-emu-modbus`, `plc-emu-modbus-tcp`, `plc-emu-modbus-rtu`, `plc-emu-serial`, `plc-emu-rt` - the device, Structured Text, PLCopen XML, Modbus and its two frontends, the serial ports, and the real-time settings of the scan thread (see the crate table of `README.md`).
 - `personalities/` - the built-in personalities, one TOML file per family of controllers.
 - `st/` - the built-in libraries of function blocks (`lib:control`).
 - `examples/` - sites to learn from, with their scenario tests: `cargo test` runs them.

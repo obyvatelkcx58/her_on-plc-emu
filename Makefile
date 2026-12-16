@@ -9,6 +9,8 @@ SITE ?= examples/pumping/site.toml
 SCENARIOS ?= examples/pumping/tests/*.toml
 
 PLC_EMU = $(CARGO) run -q -p plc-emu --
+# What the feature tokio-serial changes: off by default, so it is linted and tested apart.
+TOKIO_SERIAL = -p plc-emu-serial -p plc-emu-modbus-rtu --features tokio-serial
 
 .PHONY: help \
 	build \
@@ -42,6 +44,7 @@ release: ## Build plc-emu optimised: target/release/plc-emu
 
 test: ## Run the unit tests, the doc tests and the scenarios of the examples
 	$(CARGO) test --workspace
+	$(CARGO) test $(TOKIO_SERIAL)
 
 t: test ## Short for test
 
@@ -71,6 +74,7 @@ fmt-check: ## Check the formatting of the code
 
 clippy: ## Lint the code, warnings are errors
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
+	$(CARGO) clippy $(TOKIO_SERIAL) --all-targets -- -D warnings
 
 lint: fmt-check clippy ## fmt-check and clippy
 

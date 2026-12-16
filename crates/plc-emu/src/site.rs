@@ -402,34 +402,86 @@ impl Site {
         })
     }
 
-    /// Makes this the part of the site that runs the devices `only` names and no other, linked
-    /// to the rest as `link` says: see [`crate::link`]. The name of a replicated device stands
-    /// for all its copies.
-    pub fn part(&mut self, only: &[String], link: Link) -> Result<()> {
-        if self.retain.is_some() {
-            bail!("[site] retain: a site that keeps values does not run in parts");
-        }
+    /// Which devices `names` stand for: the name of a replicated one stands for all its copies.
+    fn named(&self, names: &[String]) -> Result<Vec<bool>> {
         let goes_by = |device: &DeviceConfig, name: &String| {
             [&device.name, &device.group]
                 .iter()
                 .any(|own| fold(own) == fold(name))
         };
         if let Some(unknown) =
-            (only.iter()).find(|name| !self.devices.iter().any(|device| goes_by(device, name)))
+            (names.iter()).find(|name| !self.devices.iter().any(|device| goes_by(device, name)))
         {
             bail!("the site has no device {unknown}");
         }
-        for device in &mut self.devices {
-            device.here = only.iter().any(|name| goes_by(device, name));
-            if !device.here {
-                device.listen = None;
-                device.programs.clear();
-            }
+        Ok((self.devices.iter())
+            .map(|device| names.iter().any(|name| goes_by(device, name)))
+            .collect())
+    }
+
+    /// Makes this the part of the site that runs the devices `only` names and no other, linked
+    /// to the rest as `link` says: see [`crate::link`].
+    pub fn part(&mut self, only: &[String], link: Link) -> Result<()> {
+        let here = self.named(only)?;
+        for (device, here) in self.devices.iter_mut().zip(here) {
+            device.here = here;
         }
-        if let Some(world) = &mut self.world {
-            world.here = matches!(link, Link::Listen(_));
+        if matches!(link, Link::Join(_)) {
+            // The main part runs the world, and keeps the values of the whole site.
+            if let Some(world) = &mut self.world {
+                world.here = false;
+            }
+            self.retain = None;
         }
         self.link = Some(link);
+        Ok(())
+    }
+
+    /// Makes this the main part of the site, which starts a process for the devices that each of
+    /// `parts` names and runs the rest: see [`crate::split`].
+    pub fn split(&mut self, parts: Vec<Vec<String>>) -> Result<()> {
+        // The part each device runs in: this one is 0.
+        let mut runs_in = vec![0; self.devices.len()];
+        for (part, names) in (1..).zip(&parts) {
+            for (at, named) in self.named(names)?.into_iter().enumerate() {
+                if !named {
+                    continue;
+                }
+                if runs_in[at] > 0 {
+                    bail!("{} is named twice", self.devices[at].name);
+                }
+                runs_in[at] = part;
+            }
+        }
+        let mut owners = BTreeMap::new();
+        let mut lines = BTreeMap::new();
+        for (device, &part) in self.devices.iter_mut().zip(&runs_in) {
+            device.here = part == 0;
+            if let Some(listen) = device.listen.filter(|at| at.port() != 0) {
+                let (owner, name) = owners
+                    .entry(listen)
+                    .or_insert_with(|| (part, device.name.clone()));
+                if *owner != part {
+                    bail!(
+                        "{name} and {} both listen at {listen}: one process has to run them",
+                        device.name
+                    );
+                }
+            }
+            if let Some(serial) = &device.serial {
+                let (owner, name) = lines
+                    .entry(serial.port.clone())
+                    .or_insert_with(|| (part, device.name.clone()));
+                if *owner != part {
+                    bail!(
+                        "{name} and {} are both on the serial port {}: one process has to run them",
+                        device.name,
+                        serial.port
+                    );
+                }
+            }
+        }
+        self.link = Some(Link::Split(parts));
         Ok(())
     }
 }
@@ -707,19 +759,54 @@ mod tests {
         let (site, runs) = part(&["pump"], other()).unwrap();
         assert_eq!(runs, ["pump-1", "pump-2"]);
         assert!(!site.world.unwrap().here);
-        // The rest of the site is there, off the network and without programs.
-        assert_eq!(site.devices.len(), 4);
-        assert!(site.devices[0].listen.is_some() && site.devices[2].listen.is_none());
+        assert_eq!(site.devices.len(), 4, "the rest of the site is there");
         let (site, runs) = part(&["Main_Valve", "pump-2"], main()).unwrap();
         assert_eq!(runs, ["pump-2", "main valve"]);
         assert!(site.world.unwrap().here);
-        assert!(site.devices[0].programs.is_empty() && !site.devices[1].programs.is_empty());
 
         // A name that ends in a number is no copy of one without it.
         let unknown = part(&["pump", "valve"], main()).unwrap_err();
         assert_eq!(unknown.to_string(), "the site has no device valve");
-        let mut keeps = self::site("[site]\nretain = \"kept.json\"").unwrap();
-        assert!(keeps.part(&[], main()).is_err());
+
+        // The main part keeps the values of all of them.
+        for (link, keeps) in [(main(), true), (other(), false)] {
+            let mut site = self::site("[site]\nretain = \"kept.json\"").unwrap();
+            site.part(&[], link).unwrap();
+            assert_eq!(site.retain.is_some(), keeps);
+        }
+
+        // One that starts the others runs what it names for none of them.
+        let split = |parts: &[&str]| {
+            let mut site = self::site(text)?;
+            let names = |part: &&str| part.split(',').map(str::to_owned).collect();
+            site.split(parts.iter().map(names).collect())?;
+            let runs = site.devices.iter().filter(|device| device.here);
+            let runs: Vec<String> = runs.map(|device| device.name.clone()).collect();
+            assert!(site.world.unwrap().here);
+            Ok::<_, anyhow::Error>(runs)
+        };
+        assert_eq!(split(&["pump"]).unwrap(), ["main valve", "valve-1"]);
+        assert_eq!(split(&["valve-1", "pump,main valve"]).unwrap(), [""; 0]);
+        for (parts, why) in [
+            (&["pump,fan"][..], "the site has no device fan"),
+            (&["pump", "pump-2"], "pump-2 is named twice"),
+            (
+                &["pump-2"],
+                "pump-1 and pump-2 both listen at 127.0.0.1:1502: one process has to run them",
+            ),
+        ] {
+            assert_eq!(split(parts).unwrap_err().to_string(), why);
+        }
+        let mut site = self::site(
+            "[[devices]]\nname = \"a\"\nserial = { port = \"COM3\" }\n\
+             [[devices]]\nname = \"b\"\nserial = { port = \"COM3\" }\nunit_id = 2",
+        )
+        .unwrap();
+        let refused = site.split(vec![vec!["b".to_owned()]]).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "a and b are both on the serial port COM3: one process has to run them"
+        );
     }
 
     #[test]

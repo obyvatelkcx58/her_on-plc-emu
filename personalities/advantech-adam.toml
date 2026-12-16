@@ -1,0 +1,78 @@
+# Advantech ADAM-5510KW series: controllers with slots for ADAM-5000 I/O modules, programmed in the
+# languages of IEC 61131-3 with KW MULTIPROG. The ADAM-5510KW/TCP and the ADAM-5510EKW/TP answer
+# Modbus TCP and RTU; the ADAM-5510KW and the ADAM-5510EKW have no Ethernet: give them `serial`, at
+# 9600, 19200 or 38400 baud, and no `listen`.
+#
+# Documented (see `references`): registers 42001 to 49999 are the program's memory, %MW3.0 to
+# %MW3.15996 in MULTIPROG, which counts bytes, and 02001 on are its bits; point b of the module in
+# slot n is bit 16n + b + 1, channel c is register 40001 + 8n + c, and masters only read them; 4
+# Modbus TCP connections; communication runs on its own, beside the program. A scan takes 4.1 ms
+# with the first KB of program and 0.4 ms more with each other KB.
+# The functions are those of the ADAM-5000/TCP, an I/O system for the same modules: the manual of
+# the controller has no list.
+# Assumed: the word order, which is that of the memory of an x86 processor; the scan, delay, jitter
+# and scan_jitter; the 4 bytes of program an instruction takes, which make 0.4 ms a KB 1.6 us an
+# instruction; the time of a floating point one; what is between the modules' registers and the
+# program's memory.
+# Not emulated: the bits from 02001 on are a memory of their own here, not the bits of the
+# registers from 42001 on, and a write to a point of a module is taken. `plc-emu probe` times a
+# real controller.
+
+name = "advantech-adam"
+description = "Advantech ADAM-5510KW series style, programmed with KW MULTIPROG: the program's memory is registers 42001 to 49999 and bits 02001 on, the points of the I/O modules are below it, slot by slot, 32-bit values low word first, requests served beside the program. Programs write MULTIPROG's %MW3.0 as %MW0, %MW3.2 as %MW1, %MD3.4 as %MD1 and %MX3.4.1 as %MX4.1. The module in slot n has %IX or %QX 2n.0 to 2n+1.7, or %IW or %QW 8n to 8n+7."
+references = [
+    "Advantech, ADAM-5510KW Series User's Manual, edition 1.3: 1.2.4 (multi-task engine), 1.3 (specification), 1.4 (limitations: scan time, connections), 5.3 and 5.4 (Modbus address mapping)",
+    "Advantech, ADAM-5000/TCP Series User Manual, edition 1: 6.3.2 (Modbus function codes)",
+]
+byte_order = "CDAB"          # assumed: a DWORD or REAL as an x86 processor keeps it
+scan = "50ms"                # assumed: a cyclic task, at the interval the project gives it
+functions = [1, 2, 3, 4, 5, 6, 8, 15, 16]
+
+[addressing]
+words = 9999                 # the modules' channels from 40001 on, the program's memory to 49999
+bits = 9999                  # the modules' points from 00001 on, the program's bits from 02001 on
+unmapped_read = "illegal-address"    # assumed
+unmapped_write = "illegal-address"   # assumed
+read_only_write = "accept"
+range_write = "accept"       # memory knows no ranges: the program checks them
+shared_registers = true      # functions 3 and 4 read alike
+shared_bits = true           # assumed of functions 1 and 2 too
+
+[connections]
+max = 4
+
+[timing]
+delay = "5ms"                # assumed
+jitter = "10ms"              # assumed
+answer = "immediate"         # communication does not wait for the program
+scan_jitter = "2ms"          # assumed
+
+[hardware]
+description = "ADAM-5510KW/TCP, with 4 slots, or ADAM-5510EKW/TP, with 8: the ProConOS runtime runs up to 16 tasks of the program on a 16-bit 80188 at 40 MHz, and communication and the I/O modules have tasks of their own beside them."
+cpu = "80188-40"
+bit = "1.6us"                # assumed, as word: 4 bytes of program an instruction, at 0.4 ms a KB
+word = "1.6us"
+float = "20us"               # assumed: the processor has no floating point unit
+overhead = "3.7ms"           # 4.1 ms with the first KB of program, of which that KB takes 0.4 ms
+
+[iec."%MW"]
+area = "holding-register"
+base = 2000
+[iec."%MD"]
+area = "holding-register"
+base = 2000
+step = 2
+[iec."%MX"]
+area = "coil"
+base = 2000
+bits_per_index = 8
+[iec."%IW"]
+area = "input-register"
+[iec."%QW"]
+area = "input-register"
+[iec."%IX"]
+area = "discrete-input"
+bits_per_index = 8
+[iec."%QX"]
+area = "discrete-input"
+bits_per_index = 8

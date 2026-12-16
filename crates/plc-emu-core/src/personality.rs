@@ -500,6 +500,7 @@ builtin!(
     "ge-fanuc",
     "siemens-s7",
     "beckhoff-twincat",
+    "advantech-adam",
     "codesys",
     "openplc",
 );
@@ -520,6 +521,8 @@ const ALIASES: &[(&str, &str)] = &[
     ("s7", "siemens-s7"),
     ("beckhoff", "beckhoff-twincat"),
     ("twincat", "beckhoff-twincat"),
+    ("advantech", "advantech-adam"),
+    ("adam", "advantech-adam"),
 ];
 
 impl Personality {
@@ -792,6 +795,30 @@ mod tests {
                 .unwrap()
                 .register,
             5
+        );
+        // ADAM-5510KW: the program's memory is 42001 on and its bits 02001 on; the module in
+        // slot 3 has the points 00049 on and the channels 40025 on.
+        let adam = Personality::builtin("adam").unwrap();
+        let at = |a| {
+            let located = adam.locate(&a).unwrap();
+            (located.area, located.register)
+        };
+        assert_eq!(
+            at(address('M', Some('W'), 1, None)),
+            (Area::HoldingRegister, 2001)
+        );
+        assert_eq!(
+            at(address('M', Some('D'), 1, None)),
+            (Area::HoldingRegister, 2002)
+        );
+        assert_eq!(at(address('M', Some('X'), 4, Some(1))), (Area::Coil, 2033));
+        assert_eq!(
+            at(address('I', Some('X'), 6, Some(1))),
+            (Area::DiscreteInput, 49)
+        );
+        assert_eq!(
+            at(address('Q', Some('W'), 24, None)),
+            (Area::InputRegister, 24)
         );
     }
 

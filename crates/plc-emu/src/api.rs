@@ -5,7 +5,7 @@
 //! | Method and path | What it does |
 //! | --- | --- |
 //! | `GET /api/health` | The site's name, uptime and devices, and how late the world's scans start |
-//! | `GET /api/devices` | Every device: address, serial line, personality, scan, state, counters, how late its scans start (`late_us`, `max_late_us`, `mean_late_us`, and `overruns`: the scans so late that a cycle was left out); `here`: whether it runs in this part of the site |
+//! | `GET /api/devices` | Every device: address, serial line, personality, scan, state, counters, how late its scans start (`late_us`, `max_late_us`, `mean_late_us`, and `overruns`: the scans so late that a cycle was left out); `here`: false when only its values are known |
 //! | `GET /api/devices/{name}` | One device, with its programs and the notes on its maps |
 //! | `GET /api/devices/{name}/points` | The values of its maps, in engineering units; a string's, its text; an array's, each element as `name[3]` |
 //! | `PUT /api/devices/{name}/points/{point}` | `{"value": 12.5}` (`{"value": "text"}` for a string) sets a value as its program would; `{"force": 12.5}` forces it, `{"force": null}` releases it |
@@ -15,25 +15,43 @@
 //! | `POST /api/devices/{name}/stop`, `/run`, `/restart`, `/reset`, `/reload` | Stop its programs; run them; a warm restart, in which the `RETAIN` variables and the device's memory keep their values; a cold restart, from the initial values; read their files again, keeping what is still `RETAIN` |
 //! | `GET /api/world/variables?filter=x`, `PUT /api/world/variables` | The world's variables |
 //! | `GET /api/events?since=0&limit=100` | What happened: writes, faults, program logs, connections |
+//!
+//! Of a [site in parts](crate::link), the main part answers for the whole: what is asked of a
+//! device that runs in another part, it asks the REST API of that one. A part that has none, or
+//! does not answer, leaves what is known here: the values, and with `here` false the rest as if
+//! the device stood still. What only the part that runs the device can do or say is then a 409.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
 
+use anyhow::Context as _;
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
-    http::StatusCode,
-    response::Html,
+    body::{Body, to_bytes},
+    extract::{Path, Query, RawPathParams, Request, State},
+    http::{HeaderValue, Method, StatusCode, header::CONTENT_TYPE},
+    middleware::{Next, from_fn_with_state},
+    response::{Html, IntoResponse as _, Response},
     routing::get,
 };
 use plc_emu_core::{DataType, Scalar};
 use plc_emu_st::Value;
 use serde::Deserialize;
 use serde_json::{Value as Json_, json};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpStream,
+    time::timeout,
+};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
     launch::{CommChange, Reachable},
+    link::Shared,
     runtime::Runtime,
     site,
 };
@@ -47,6 +65,8 @@ pub struct Api {
     pub devices: Vec<Reachable>,
     /// The site's name.
     pub site: String,
+    /// The other parts of the site, if it runs in parts.
+    pub(crate) link: Option<Arc<Shared>>,
 }
 
 type Reply = Result<Json<Json_>, (StatusCode, String)>;
@@ -81,8 +101,109 @@ impl Api {
         let name = at.map_or("the world", |at| &self.devices[at].name);
         Err((
             StatusCode::CONFLICT,
-            format!("{name} runs in another part of the site: ask that one"),
+            format!("{name} runs in another part of the site, which this one cannot ask"),
         ))
+    }
+
+    /// What the parts of the site that joined this one answer to `GET path`: those that do.
+    async fn others(&self, path: &str) -> Vec<Json_> {
+        let mut answers = Vec::new();
+        let parts = self.link.as_ref().map(|link| link.rests());
+        for part in parts.unwrap_or_default() {
+            let asked = ask(part, &Method::GET, path, None, &[]).await;
+            match asked.and_then(|answer| Ok(serde_json::from_slice(&answer.body)?)) {
+                Ok(answer) => answers.push(answer),
+                Err(error) => tracing::warn!("the part of the site at {part}: {error:#}"),
+            }
+        }
+        answers
+    }
+}
+
+/// What another REST API answered.
+struct Answer {
+    status: StatusCode,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+/// How long the REST API of another part of the site may take to answer.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Asks the REST API at `address`, in HTTP/1.0: the end of the answer is that of the connection.
+async fn ask(
+    address: SocketAddr,
+    method: &Method,
+    path: &str,
+    content_type: Option<&HeaderValue>,
+    body: &[u8],
+) -> anyhow::Result<Answer> {
+    let length = body.len();
+    let mut request = format!("{method} {path} HTTP/1.0\r\ncontent-length: {length}\r\n");
+    if let Some(kind) = content_type.and_then(|kind| kind.to_str().ok()) {
+        request += &format!("content-type: {kind}\r\n");
+    }
+    request += "\r\n";
+    let talk = async {
+        let mut stream = TcpStream::connect(address).await?;
+        stream.write_all(request.as_bytes()).await?;
+        stream.write_all(body).await?;
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await?;
+        Ok::<_, std::io::Error>(answer)
+    };
+    let mut answer = timeout(PATIENCE, talk).await.context("no answer")??;
+    let end = (answer.windows(4).position(|four| four == b"\r\n\r\n")).context("half an answer")?;
+    let body = answer.split_off(end + 4);
+    let head = String::from_utf8_lossy(&answer);
+    let mut lines = head.lines();
+    let status = (lines.next())
+        .and_then(|line| line.split(' ').nth(1)?.parse().ok())
+        .context("not an answer of a REST API")?;
+    let content_type = lines
+        .filter_map(|line| line.split_once(": "))
+        .find(|(name, _)| name.eq_ignore_ascii_case(CONTENT_TYPE.as_str()))
+        .map(|(_, kind)| kind.to_owned());
+    Ok(Answer {
+        status,
+        content_type: content_type.unwrap_or_default(),
+        body,
+    })
+}
+
+/// The longest body of a request that is passed on: as much as a handler takes.
+const LONGEST: usize = 2 << 20;
+
+/// Has the part of the site that runs a device answer what is asked of it. Where it cannot be
+/// asked, the handler here does what it can.
+async fn pass_on(
+    State(api): State<Arc<Api>>,
+    params: RawPathParams,
+    request: Request,
+    next: Next,
+) -> Response {
+    let device =
+        (params.iter().find(|(key, _)| *key == "name")).and_then(|(_, name)| api.find(name).ok());
+    let part = device.and_then(|at| api.link.as_ref()?.rest_of(at));
+    let Some(part) = part else {
+        return next.run(request).await;
+    };
+    let (head, body) = request.into_parts();
+    let body = match to_bytes(body, LONGEST).await {
+        Ok(body) => body,
+        Err(error) => return bad(error).into_response(),
+    };
+    let path = head.uri.path_and_query().map_or("/", |path| path.as_str());
+    let kind = head.headers.get(CONTENT_TYPE);
+    match ask(part, &head.method, path, kind, &body).await {
+        Ok(answer) => {
+            let kind = [(CONTENT_TYPE, answer.content_type)];
+            (answer.status, kind, answer.body).into_response()
+        }
+        Err(error) => {
+            tracing::warn!("the part of the site at {part}: {error:#}");
+            next.run(Request::from_parts(head, Body::from(body))).await
+        }
     }
 }
 
@@ -107,6 +228,7 @@ pub fn router(state: Arc<Api>) -> Router {
     let (router, doc) = described();
     let doc = serde_json::to_value(&doc).unwrap_or_default();
     router
+        .route_layer(from_fn_with_state(state.clone(), pass_on))
         .route("/api/openapi.json", get(move || async move { Json(doc) }))
         .route("/api/docs", get(|| async { Html(DOCS) }))
         .with_state(state)
@@ -224,12 +346,18 @@ fn summary(api: &Api, at: usize, runtime: &Runtime) -> Json_ {
     }))
 ))]
 async fn health(State(api): State<Arc<Api>>) -> Reply {
+    let others = api.others("/api/health").await;
     let runtime = api.runtime();
     let faults: Vec<&str> = runtime
         .stations
         .iter()
         .filter(|s| s.fault.is_some())
         .map(|s| s.config.name.as_str())
+        .chain(
+            (others.iter().filter_map(|other| other["faults"].as_array()))
+                .flatten()
+                .filter_map(Json_::as_str),
+        )
         .collect();
     Ok(Json(json!({
         "site": api.site,
@@ -253,17 +381,19 @@ async fn health(State(api): State<Arc<Api>>) -> Reply {
 /// Its address, serial line, personality, scan, state and counters, the time of its last scan on the emulator
 /// and on the hardware, and how late its scans start (`late_us`, `max_late_us`, `mean_late_us`,
 /// and `overruns`: the scans so late that a cycle was left out). `here` is false for one that
-/// runs in another part of the site: only its values are known here.
+/// runs in another part of the site which cannot be asked: only its values are known then.
 #[utoipa::path(get, path = "/api/devices", tag = "devices", responses(
     (status = 200, description = "The devices, in the order of the site", body = [Object])
 ))]
 async fn devices(State(api): State<Arc<Api>>) -> Reply {
+    let others = api.others("/api/devices").await;
     let runtime = api.runtime();
-    Ok(Json(Json_::Array(
-        (0..api.devices.len())
-            .map(|at| summary(&api, at, &runtime))
-            .collect(),
-    )))
+    let device = |at| {
+        let mut theirs = others.iter().filter_map(|other| other.get(at));
+        (theirs.find(|device| device["here"] == true))
+            .map_or_else(|| summary(&api, at, &runtime), Clone::clone)
+    };
+    Ok(Json((0..api.devices.len()).map(device).collect()))
 }
 
 /// One device.
@@ -334,7 +464,7 @@ async fn points(State(api): State<Arc<Api>>, Path(name): Path<String>) -> Reply 
         (status = 200, description = "The value now", body = Object, example = json!({"name": "flowSet", "value": 12.5})),
         (status = 400, description = "Not a value this point takes"),
         (status = 404, description = "There is no such device or value"),
-        (status = 409, description = "To force it: the device runs in another part of the site"),
+        (status = 409, description = "To force it: the device runs in another part of the site, which cannot be asked"),
     )
 )]
 async fn set_point(
@@ -409,6 +539,7 @@ fn listed(variables: Vec<(String, Value)>, filter: Option<&str>) -> Json_ {
     responses(
         (status = 200, description = "Its variables", body = Object, example = json!({"Main.mode": 2, "Main.delay.ET": "T#1500ms"})),
         (status = 404, description = "There is no such device"),
+        (status = 409, description = "The device runs in another part of the site, which cannot be asked"),
     )
 )]
 async fn variables(
@@ -417,6 +548,7 @@ async fn variables(
     Query(filter): Query<Filter>,
 ) -> Reply {
     let at = api.find(&name)?;
+    api.must_run_here(Some(at))?;
     Ok(Json(listed(
         api.runtime().variables(Some(at)),
         filter.filter.as_deref(),
@@ -463,7 +595,7 @@ fn do_poke(api: &Api, at: Option<usize>, poke: &Poke) -> Reply {
         (status = 200, description = "The variable now", body = Object, example = json!({"path": "Main.mode", "value": 2})),
         (status = 400, description = "There is no such variable, or it does not take the value"),
         (status = 404, description = "There is no such device"),
-        (status = 409, description = "The device runs in another part of the site"),
+        (status = 409, description = "The device runs in another part of the site, which cannot be asked"),
     )
 )]
 async fn poke(
@@ -495,7 +627,7 @@ async fn world_poke(State(api): State<Arc<Api>>, Json(body): Json<Poke>) -> Repl
         (status = 200, description = "How it communicates now", body = Object, example = json!({"comm": "exception 06"})),
         (status = 400, description = "Not a mode"),
         (status = 404, description = "There is no such device"),
-        (status = 409, description = "The device runs in another part of the site"),
+        (status = 409, description = "The device runs in another part of the site, which cannot be asked"),
     )
 )]
 async fn comm(
@@ -521,7 +653,7 @@ async fn comm(
         (status = 200, description = "The device, and the warnings of a reload", body = Object),
         (status = 400, description = "The files do not load"),
         (status = 404, description = "There is no such device or action"),
-        (status = 409, description = "The device runs in another part of the site"),
+        (status = 409, description = "The device runs in another part of the site, which cannot be asked"),
     )
 )]
 async fn action(
@@ -598,6 +730,7 @@ mod tests {
             devices: devices.collect(),
             runtime: Arc::new(Mutex::new(runtime)),
             site: site.name,
+            link: None,
         });
 
         let act = async |name: &str, what: &str| {
@@ -641,7 +774,7 @@ mod tests {
         assert_eq!(status, 409);
         assert_eq!(
             why,
-            "the world runs in another part of the site: ask that one"
+            "the world runs in another part of the site, which this one cannot ask"
         );
         // Nor does it show the variables it does not share, which stand still here.
         let held = api.runtime().variables(None);

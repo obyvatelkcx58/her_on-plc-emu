@@ -15,30 +15,26 @@
 //! The devices of a line work side by side, as real ones do: one that is slow to answer does not
 //! hold up the others.
 //!
-//! The port is one of the host's, or a pseudo-terminal, for a master on the same host and no
-//! hardware at all. Bytes take no time there, so an answer is held back for as long as it and its
-//! request would take on the wire.
+//! The port ([`plc_emu_serial`]) is one of the host's, or a pseudo-terminal, for a master on the
+//! same host and no hardware at all. Bytes take no time there, so an answer is held back for as
+//! long as it and its request would take on the wire.
 
 mod frame;
-#[cfg(unix)]
-mod pseudo;
 
 use std::{fmt, io, path::Path, time::Duration};
 
 use plc_emu_modbus::{Endpoint, Unit};
+pub use plc_emu_serial::Parity;
+use plc_emu_serial::{Port, Settings};
 use serde::Deserialize;
 use tokio::{
-    io::AsyncReadExt as _,
+    io::{AsyncRead, AsyncWrite},
     sync::mpsc,
     task::JoinSet,
     time::{Instant, interval, sleep, sleep_until},
 };
-use tokio_serial::{ClearBuffer, SerialPort as _, SerialPortBuilder, SerialStream, StopBits};
 
-use crate::{
-    frame::{MAX_FRAME, frame, take},
-    pseudo::Pseudo,
-};
+use crate::frame::{MAX_FRAME, frame, take};
 
 /// What the port of a pseudo-terminal begins with.
 const PSEUDO: &str = "pty:";
@@ -54,19 +50,6 @@ const WAITING: usize = 8;
 /// port that is opened hears the end of a frame, or a click.
 const SUSPECT: u32 = 3;
 
-/// The parity bit of a character.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Parity {
-    /// There is none.
-    None,
-    /// It makes the number of ones even.
-    #[default]
-    Even,
-    /// It makes it odd.
-    Odd,
-}
-
 /// A serial line. What is left out is as the Modbus specification has it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,7 +61,7 @@ pub struct Serial {
     #[serde(default = "default_baud")]
     pub baud: u32,
     /// The parity bit, even when left out.
-    #[serde(default)]
+    #[serde(default = "default_parity")]
     pub parity: Parity,
     /// 1 or 2; when left out 1, and 2 without a parity bit.
     pub stop_bits: Option<u8>,
@@ -86,6 +69,10 @@ pub struct Serial {
 
 fn default_baud() -> u32 {
     19_200
+}
+
+fn default_parity() -> Parity {
+    Parity::Even
 }
 
 impl Serial {
@@ -134,30 +121,24 @@ impl Serial {
         }
     }
 
-    /// The port at `path` with these settings.
-    fn at(&self, path: &str) -> SerialPortBuilder {
-        tokio_serial::new(path, self.baud)
-            .parity(match self.parity {
-                Parity::None => tokio_serial::Parity::None,
-                Parity::Even => tokio_serial::Parity::Even,
-                Parity::Odd => tokio_serial::Parity::Odd,
-            })
-            .stop_bits(match self.stop_bits() {
-                1 => StopBits::One,
-                _ => StopBits::Two,
-            })
+    /// The settings of a port for this line. A pseudo-terminal has no parity bit.
+    fn settings(&self) -> Settings {
+        Settings {
+            baud: self.baud,
+            parity: match self.pseudo_terminal() {
+                Some(_) => Parity::None,
+                None => self.parity,
+            },
+            stop_bits: self.stop_bits(),
+        }
     }
 
     /// Opens the other end of the pseudo-terminal, as a master does: for tests.
-    pub fn connect(&self) -> io::Result<SerialStream> {
+    pub fn connect(
+        &self,
+    ) -> io::Result<impl AsyncRead + AsyncWrite + fmt::Debug + Send + Unpin + use<>> {
         let path = self.pseudo_terminal().unwrap_or(Path::new(&self.port));
-        let port = self.at(&path.to_string_lossy());
-        // A test has a master for each device of the line.
-        #[cfg(unix)]
-        let port = port.exclusive(false);
-        let stream = SerialStream::open(&port)?;
-        stream.clear(ClearBuffer::Input)?;
-        Ok(stream)
+        plc_emu_serial::connect(path, &self.settings())
     }
 }
 
@@ -178,31 +159,24 @@ impl fmt::Display for Serial {
 #[derive(Debug)]
 pub struct Line {
     serial: Serial,
-    port: SerialStream,
-    pseudo: Option<Pseudo>,
+    port: Port,
 }
 
 impl Line {
     /// Opens the port of `serial`, or makes its pseudo-terminal.
     pub fn open(serial: &Serial) -> io::Result<Line> {
-        let (port, pseudo) = match serial.pseudo_terminal() {
-            None => (SerialStream::open(&serial.at(&serial.port))?, None),
-            Some(link) => {
-                let (port, pseudo) = Pseudo::open(link)?;
-                (port, Some(pseudo))
-            }
+        let port = match serial.pseudo_terminal() {
+            None => Port::open(Path::new(&serial.port), &serial.settings())?,
+            Some(link) => Port::pseudo(link)?,
         };
-        Ok(Line {
-            serial: serial.clone(),
-            port,
-            pseudo,
-        })
+        let serial = serial.clone();
+        Ok(Line { serial, port })
     }
 
     /// Serves `endpoints` on the line, until its port fails. Drop the future to stop.
     pub async fn serve(mut self, endpoints: Vec<Endpoint>) -> io::Result<()> {
         let silence = self.serial.silence();
-        let character = self.pseudo.as_ref().map(|_| self.serial.character());
+        let character = (self.serial.pseudo_terminal()).map(|_| self.serial.character());
         let (answer, mut answers) = mpsc::channel(WAITING);
         let mut devices = JoinSet::new();
         let mut units = Vec::new();
@@ -249,21 +223,12 @@ impl Line {
                         broken = 0;
                     }
                 }
-                Some(frame) = answers.recv() => self.say(&frame),
-                _ = second.tick() => {
-                    if let Some(pseudo) = &self.pseudo {
-                        pseudo.unlock();
-                    }
-                }
+                Some(frame) = answers.recv() => match self.port.write(&frame).await {
+                    Ok(count) if count == frame.len() => {}
+                    other => tracing::debug!("{}: an answer was not sent: {other:?}", self.serial),
+                },
+                _ = second.tick() => self.port.unlock(),
             }
-        }
-    }
-
-    /// Sends a frame. The port takes it at once, or not at all where nobody reads what it has.
-    fn say(&mut self, frame: &[u8]) {
-        match self.port.try_write(frame) {
-            Ok(count) if count == frame.len() => {}
-            other => tracing::debug!("{}: an answer was not sent: {other:?}", self.serial),
         }
     }
 }
@@ -315,27 +280,6 @@ async fn work(
                 return;
             }
         }
-    }
-}
-
-#[cfg(not(unix))]
-mod pseudo {
-    use std::{io, path::Path};
-
-    use tokio_serial::SerialStream;
-
-    #[derive(Debug)]
-    pub(crate) struct Pseudo;
-
-    impl Pseudo {
-        pub(crate) fn open(_: &Path) -> io::Result<(SerialStream, Pseudo)> {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "there are no pseudo-terminals on this system",
-            ))
-        }
-
-        pub(crate) fn unlock(&self) {}
     }
 }
 
