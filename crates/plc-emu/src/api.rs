@@ -268,6 +268,7 @@ async fn device(State(api): State<Arc<Api>>, Path(name): Path<String>) -> Reply 
         .iter()
         .map(|p| {
             json!({
+                "event": p.event,
                 "name": p.name,
                 "program": p.program,
                 "interval_ms": p.interval_ms,

@@ -29,7 +29,9 @@ use plc_emu_core::{
     Area, ByteOrder, DataType, Device, EventLog, Image, Rng, Scalar, SiteTime, Tag, TagArray,
     TagId, codec, personality::DirectAddress,
 };
-use plc_emu_st::{Direct, Host, Instructions, Machine, ProgramInfo, Resolver, Type, Unit, Value};
+use plc_emu_st::{
+    Direct, Host, Instructions, Machine, ProgramInfo, Resolver, Trigger, Type, Unit, Value,
+};
 use tokio::sync::watch;
 
 use crate::{
@@ -644,7 +646,8 @@ impl Host for ScanHost<'_> {
 #[derive(Debug, Clone)]
 struct Tasks {
     intervals: Vec<Option<f64>>,
-    last: Vec<Option<f64>>,
+    /// The moment each program is due at by its interval; none before it runs first.
+    next: Vec<Option<f64>>,
 }
 
 impl Tasks {
@@ -654,42 +657,58 @@ impl Tasks {
                 .iter()
                 .map(|p| p.interval_ms.map(|ms| ms as f64))
                 .collect(),
-            last: vec![None; programs.len()],
+            next: vec![None; programs.len()],
         }
     }
 
     /// Whether program `index` runs in the scan at `now`, which is due every `period`.
-    fn due(&mut self, index: usize, now: f64, period: f64) -> bool {
-        let due = match (self.intervals[index], self.last[index]) {
-            (None, _) | (_, None) => true,
-            // Half a scan early is on time: a task runs at the scan nearest its moment.
-            (Some(interval), Some(last)) => now - last >= interval - period / 2.0,
-        };
-        if due {
-            self.last[index] = Some(now);
+    fn due(&mut self, index: usize, trigger: Trigger, now: f64, period: f64) -> bool {
+        match trigger {
+            Trigger::None => {}
+            Trigger::Rose => return true,
+            Trigger::On => return false,
+            Trigger::Off if self.intervals[index].is_none() => return false,
+            Trigger::Off => {}
         }
-        due
+        let Some(interval) = self.intervals[index] else {
+            return true;
+        };
+        let moment = self.next[index].unwrap_or(now);
+        // Half a scan early is on time: a task runs at the scan nearest its moment.
+        if now < moment - period / 2.0 {
+            return false;
+        }
+        // The moments are an interval apart, whichever scans they fall to; missed ones are left
+        // out.
+        let after = moment + interval;
+        self.next[index] = Some(if after > now { after } else { now + interval });
+        true
     }
 
     fn reset(&mut self) {
-        self.last.iter_mut().for_each(|last| *last = None);
+        self.next.iter_mut().for_each(|next| *next = None);
     }
 }
 
-/// The period of a machine: what the site says, or its tasks' shortest interval, or `fallback`.
+/// The period of a machine: what the site says, or its tasks' shortest interval, or `fallback`,
+/// at which the programs without a task run and the edges that tasks wait for are looked for.
 fn period(set: Option<f64>, programs: &[ProgramInfo], fallback: f64) -> f64 {
     if let Some(seconds) = set {
         return seconds * 1000.0;
     }
-    let intervals: Vec<f64> = programs
+    let fallback = fallback * 1000.0;
+    let shortest = programs
         .iter()
         .filter_map(|p| p.interval_ms)
-        .map(|ms| ms as f64)
-        .collect();
-    if !intervals.is_empty() && intervals.len() == programs.len() {
-        return intervals.iter().copied().fold(f64::MAX, f64::min).max(1.0);
+        .min()
+        .map_or(fallback, |ms| (ms as f64).max(1.0));
+    if programs.iter().any(|p| p.interval_ms.is_none() && !p.event) {
+        fallback
+    } else if programs.iter().any(|p| p.event) {
+        shortest.min(fallback)
+    } else {
+        shortest
     }
-    fallback * 1000.0
 }
 
 /// How late the scans of a device, or of the world, start, in microseconds of real time: the
@@ -1120,8 +1139,9 @@ impl Runtime {
             events,
             source: "world",
         };
-        for index in 0..world.tasks.intervals.len() {
-            if world.tasks.due(index, now, world.period_ms)
+        let triggers = world.machine.triggers(&mut host);
+        for (index, trigger) in triggers.into_iter().enumerate() {
+            if world.tasks.due(index, trigger, now, world.period_ms)
                 && let Err(error) = world.machine.run(index, &mut host)
             {
                 events.push("world", "fault", format!("{error}; the world stops"));
@@ -1175,8 +1195,9 @@ impl Runtime {
                 events,
                 source: &station.config.name,
             };
-            for index in 0..station.tasks.intervals.len() {
-                if !station.tasks.due(index, now, station.period_ms) {
+            let triggers = machine.triggers(&mut host);
+            for (index, trigger) in triggers.into_iter().enumerate() {
+                if !station.tasks.due(index, trigger, now, station.period_ms) {
                     continue;
                 }
                 if let Err(error) = machine.run(index, &mut host) {
@@ -1409,26 +1430,73 @@ mod tests {
                 program: "A".into(),
                 interval_ms: None,
                 priority: None,
+                event: false,
             },
             ProgramInfo {
                 name: "b".into(),
                 program: "B".into(),
                 interval_ms: Some(100),
                 priority: None,
+                event: false,
             },
         ];
         assert_eq!(period(None, &programs, 0.02), 20.0);
         assert_eq!(period(Some(0.05), &programs, 0.02), 50.0);
+        assert_eq!(period(None, &programs[1..], 0.02), 100.0);
+        // An edge is looked for at every scan of the device, and at no fewer of them than the
+        // intervals ask for.
+        let mut event = programs[1].clone();
+        event.event = true;
+        assert_eq!(period(None, &[event.clone()], 0.02), 20.0);
+        assert_eq!(period(None, &[event.clone()], 0.5), 100.0);
+        event.interval_ms = None;
+        assert_eq!(period(None, &[event], 0.02), 20.0);
+        assert_eq!(period(None, &[], 0.02), 20.0);
         let mut tasks = Tasks::new(&programs);
         let runs: Vec<(bool, bool)> = (0..6)
             .map(|n| f64::from(n) * 50.0)
-            .map(|now| (tasks.due(0, now, 50.0), tasks.due(1, now, 50.0)))
+            .map(|now| {
+                (
+                    tasks.due(0, Trigger::None, now, 50.0),
+                    tasks.due(1, Trigger::None, now, 50.0),
+                )
+            })
             .collect();
         assert_eq!(runs.iter().filter(|(a, _)| *a).count(), 6);
         assert_eq!(
             runs.iter().map(|(_, b)| *b).collect::<Vec<_>>(),
             [true, false, true, false, true, false]
         );
+        let mut due = |index, trigger| tasks.due(index, trigger, 1000.0, 50.0);
+        assert!(due(0, Trigger::Rose) && !due(0, Trigger::On) && !due(0, Trigger::Off));
+        assert!(!due(1, Trigger::On) && due(1, Trigger::Off) && due(1, Trigger::Rose));
+    }
+
+    #[test]
+    fn a_task_keeps_an_interval_that_is_no_multiple_of_the_scan() {
+        let task = |ms| ProgramInfo {
+            name: "a".into(),
+            program: "A".into(),
+            interval_ms: Some(ms),
+            priority: None,
+            event: false,
+        };
+        let runs = |interval: i64, scans: &[f64]| -> Vec<f64> {
+            let mut tasks = Tasks::new(&[task(interval)]);
+            let due = |now: &f64| tasks.due(0, Trigger::None, *now, 20.0);
+            scans.iter().copied().filter(due).collect()
+        };
+        let scans: Vec<f64> = (0..500).map(|n| f64::from(n) * 20.0).collect();
+        assert_eq!(
+            runs(50, &scans)[..6],
+            [0.0, 40.0, 100.0, 140.0, 200.0, 240.0]
+        );
+        for (interval, count) in [(5, 500), (20, 500), (50, 200), (70, 143), (1000, 10)] {
+            assert_eq!(runs(interval, &scans).len(), count, "{interval} ms");
+        }
+        // What a pause leaves out is not made up for.
+        let late = [0.0, 20.0, 400.0, 420.0, 440.0, 460.0];
+        assert_eq!(runs(50, &late), [0.0, 400.0, 440.0]);
     }
 
     #[test]
@@ -1727,6 +1795,64 @@ mod tests {
         assert_eq!(device.write(holding, 2, &[0xFFFD]), Ok(()));
         runtime.advance(100.0);
         assert_eq!(device.read(holding, 1, 3), Ok(vec![2, 0xFFFD, 0xFFFF]));
+    }
+
+    #[test]
+    fn a_task_waits_for_the_edge_of_a_point_that_a_master_writes() {
+        let program = "PROGRAM Count VAR n : DINT; END_VAR n := n + 1; END_PROGRAM
+            CONFIGURATION plant
+                TASK OnStart(SINGLE := startCmd, PRIORITY := 1);
+                TASK OnWorld(SINGLE := alarm, INTERVAL := T#500ms, PRIORITY := 2);
+                TASK Slow(INTERVAL := T#200ms, PRIORITY := 3);
+                PROGRAM edges WITH OnStart : Count;
+                PROGRAM both WITH OnWorld : Count;
+                PROGRAM slow WITH Slow : Count;
+            END_CONFIGURATION";
+        let map = r#"
+            [points]
+            startCmd = { address = 17, type = "bool", access = "read-write" }
+        "#;
+        let text = r#"
+            [world]
+            programs = ["world.st"]
+            scan = "100ms"
+
+            [[devices]]
+            name = "plc"
+            maps = ["map.toml"]
+            programs = ["count.st"]
+            scan = "100ms"
+        "#;
+        let world = "VAR_GLOBAL alarm : BOOL; END_VAR PROGRAM World END_PROGRAM";
+        let files = [
+            ("count.st", program),
+            ("map.toml", map),
+            ("world.st", world),
+        ];
+        let mut runtime = Runtime::simulated(&site("event", &files, text)).unwrap();
+        let device = runtime.stations[0].device.clone();
+        let counts = |runtime: &Runtime| {
+            ["edges.n", "both.n", "slow.n"].map(|name| match runtime.watch(Some(0), name) {
+                Some(Value::Int(n)) => n,
+                other => panic!("{name}: {other:?}"),
+            })
+        };
+        let start = |on: u16| device.write(Area::Coil, 17, &[on]).unwrap();
+        runtime.advance(1000.0);
+        assert_eq!(counts(&runtime), [0, 2, 5]);
+        start(1);
+        runtime.poke(None, "alarm", Value::Bool(true)).unwrap();
+        runtime.advance(1000.0);
+        assert_eq!(counts(&runtime), [1, 3, 10], "an edge runs a program once");
+        start(0);
+        runtime.advance(100.0);
+        start(1);
+        runtime.advance(900.0);
+        assert_eq!(counts(&runtime), [2, 3, 15]);
+        // A restart forgets what the variable was: it is on, and that is an edge again.
+        runtime.restart(0, true);
+        runtime.advance(1000.0);
+        assert_eq!(counts(&runtime), [1, 1, 5]);
     }
 
     #[test]

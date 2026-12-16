@@ -1,6 +1,8 @@
 //! Whole programs through the parser and the machine.
 
-use plc_emu_st::{Direct, Host, Instructions, Machine, NoHost, Resolver, Type, Value, parse};
+use plc_emu_st::{
+    Direct, Host, Instructions, Machine, NoHost, Resolver, Trigger, Type, Value, parse,
+};
 
 fn build(source: &str) -> Machine {
     let unit = parse(source, "test.st").unwrap();
@@ -44,6 +46,98 @@ fn flag(machine: &Machine, name: &str) -> bool {
     match machine.watch(name) {
         Some(Value::Bool(b)) => b,
         other => panic!("{name} is {other:?}"),
+    }
+}
+
+#[test]
+fn a_body_in_instruction_list() {
+    let mut m = build(
+        "FUNCTION Larger : INT
+        VAR_INPUT a, b : INT; END_VAR
+            LD a
+            GT b
+            JMPC first
+            LD b
+            JMP both
+        first: LD a
+        both: ST Larger
+        END_FUNCTION
+
+        PROGRAM P
+        VAR
+            i, sum, larger2 : INT;
+            go, done : BOOL;
+            list : ARRAY[0..4] OF INT := [1, 2, 3, 4, 5];
+            edges : CTU;
+            pulse : TP;
+        END_VAR
+            (* adds up the list *)
+            LD 0
+            ST i
+            ST sum
+        next:
+            LD sum
+            ADD list[i]
+            ST sum
+            LD i
+            ADD 1
+            ST i
+            LT 5
+            JMPC next
+
+            LD sum
+            Larger 7
+            ST larger2
+            LD go
+            CU edges
+            CAL pulse(IN := (LD go
+                             ANDN done), PT := T#1s)
+            LD edges.CV
+            GE 2
+            S done
+        END_PROGRAM",
+    );
+    for (scan, go) in [true, true, false, true].into_iter().enumerate() {
+        m.poke("P.go", Value::Bool(go)).unwrap();
+        m.poke("P.edges.PV", Value::Int(2)).unwrap();
+        let now_ms = scan as i64 * 100;
+        let mut host = NoHost {
+            now_ms,
+            ..NoHost::default()
+        };
+        m.scan(&mut host).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!((int(&m, "P.sum"), int(&m, "P.larger2")), (15, 15));
+        assert_eq!(flag(&m, "P.done"), scan == 3);
+        assert!(flag(&m, "P.pulse.Q"));
+    }
+}
+
+#[test]
+fn a_mistake_in_instruction_list_is_at_its_line() {
+    let program = |il: &str| format!("PROGRAM P\nVAR n : INT; END_VAR\n{il}\nEND_PROGRAM");
+    for (il, why) in [
+        ("LD n\nJMP out", "test.st:4:1: there is no label out"),
+        ("LD n\n\nST nothing", "test.st:5:4: NOTHING is not declared"),
+        ("LD n\nST n n", "test.st:4:6: "),
+        // What the statements are found wrong in is at the word of the instruction it is in.
+        ("LD n\nADDD 1\nST n", "test.st:4:1: ADDD is not a function"),
+        (
+            "LD n\nADD 1\nADD\t m\nADD 2\nST n",
+            "test.st:5:6: M is not declared",
+        ),
+        // A declaration out of its place begins no IL.
+        ("m : INT;\nm := 1;", "test.st:3:3: "),
+        ("a: LD n\nJMP a", "stuck"),
+    ] {
+        if why == "stuck" {
+            let mut m = build(&program(il));
+            m.set_budget(1000);
+            let error = m.scan(&mut NoHost::default()).unwrap_err();
+            assert_eq!(error.pos.line, 4, "{error}");
+        } else {
+            let error = build_error(&program(il));
+            assert!(error.starts_with(why), "{il}: {error}");
+        }
     }
 }
 
@@ -648,6 +742,52 @@ fn the_programs_of_a_scan_run_by_priority() {
         ]
     );
     assert_eq!(m.watch("trace"), Some(Value::Str("debac".into())));
+}
+
+#[test]
+fn a_task_waits_for_the_edge_of_its_variable() {
+    let source = |single: &str| {
+        format!(
+            "VAR_GLOBAL start : BOOL; word1 : WORD; END_VAR
+            PROGRAM A ; END_PROGRAM
+            CONFIGURATION Config0
+              RESOURCE Res0 ON PLC
+                TASK event(SINGLE := {single}, PRIORITY := 1);
+                PROGRAM one WITH event : A;
+                PROGRAM two WITH event : A;
+                PROGRAM three : A;
+              END_RESOURCE
+            END_CONFIGURATION"
+        )
+    };
+    for (single, on, off) in [
+        ("start", Value::Bool(true), Value::Bool(false)),
+        ("word1.3", Value::Int(8), Value::Int(7)),
+    ] {
+        let mut m = build(&source(single));
+        let variable = single.trim_end_matches(".3");
+        let events: Vec<bool> = m.programs().iter().map(|p| p.event).collect();
+        assert_eq!(events, [true, true, false]);
+        for (value, expected) in [
+            (&off, Trigger::Off),
+            (&on, Trigger::Rose),
+            (&on, Trigger::On),
+            (&off, Trigger::Off),
+            (&on, Trigger::Rose),
+        ] {
+            m.poke(variable, value.clone()).unwrap();
+            let triggers = m.triggers(&mut NoHost::default());
+            assert_eq!(triggers, [expected, expected, Trigger::None]);
+        }
+    }
+    assert!(!build(&source("FALSE")).programs()[0].event);
+    for (single, why) in [
+        ("word1", "SINGLE takes a variable of type BOOL"),
+        ("stop", "STOP is not declared"),
+    ] {
+        let error = build_error(&source(single));
+        assert!(error.contains(why), "{error}");
+    }
 }
 
 #[test]

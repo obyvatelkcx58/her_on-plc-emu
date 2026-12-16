@@ -1,6 +1,6 @@
 [package]
 name = "plc-emu-plcopen"
-description = "PLCopen XML to Structured Text for the emulator: programs drawn in ladder (LD) or function block diagram (FBD), and the configuration that runs them"
+description = "PLCopen XML to Structured Text for the emulator: programs in ladder (LD), function block diagram (FBD), sequential function chart (SFC) or instruction list (IL), and the configuration that runs them"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,10 +9,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-roxmltree.workspace = true
-
-[dev-dependencies]
 plc-emu-st.workspace = true
+roxmltree.workspace = true
 
 [lints]
 workspace = true

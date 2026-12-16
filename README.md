@@ -6,12 +6,13 @@ that answer the way real controllers do.
 A plain Modbus simulator answers whatever it is asked. A controller does not: it refuses an address
 its memory does not have, has a word order of its own, serves requests between two scans of its
 program, takes so many connections and no more, and its values move because a program moves them.
-`plc-emu` runs the device's program, in IEC 61131-3 Structured Text or drawn in ladder, function
-blocks or a sequential function chart and exported as PLCopen XML, behind a register map, with the
-"personality" of a family of controllers on the wire.
+`plc-emu` runs the device's program, in IEC 61131-3 Structured Text or Instruction List, or drawn
+in ladder, function blocks or a sequential function chart and exported as PLCopen XML, behind a
+register map, with the "personality" of a family of controllers on the wire.
 
-- **Programs**: Structured Text, run once a scan; ladder (LD), function block diagram (FBD) and
-  sequential function chart (SFC) from PLCopen XML, converted to Structured Text.
+- **Programs**: Structured Text (ST) and Instruction List (IL), run once a scan, at an interval or
+  on an event; ladder (LD), function block diagram (FBD) and sequential function chart (SFC) from
+  PLCopen XML, converted to Structured Text.
 - **Register maps** in TOML: Modicon addresses, data types, scale and offset, access, ranges, bit
   fields, alarms, and arrays of values.
 - **Personalities**: generic, Schneider Electric Modicon, Rockwell Logix, GE Fanuc / PACSystems,
@@ -189,13 +190,25 @@ their type (`Mode#RUN`); every statement; the standard functions, with those on 
 `LEFT`, `RIGHT`, `MID`, `FIND`, `CONCAT`, `INSERT`, `DELETE`, `REPLACE`) and on binary coded
 decimal (`BCD_TO_INT`, `INT_TO_BCD`, `WORD_BCD_TO_INT` and the like), and the standard function
 blocks (`TON`, `TOF`, `TP`, `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`, `RS`); and
-`CONFIGURATION` blocks for the tasks, their intervals and their priorities. Not supported:
-pointers and references, methods and interfaces, and `ULINT` arithmetic above 2^63 (a 64-bit
-value is computed with a sign; `16#` literals give any pattern of bits). A program without a
-configuration runs each `PROGRAM` in the order of its files. With one,
-of the programs due in the same scan those of the task with the lowest `PRIORITY` run first (0 is
-the highest); those of the same priority, and after them those whose task states none, run in the
-order of the configuration.
+`CONFIGURATION` blocks for the tasks. Not supported: pointers and references, methods and
+interfaces, and `ULINT` arithmetic above 2^63 (a 64-bit value is computed with a sign; `16#`
+literals give any pattern of bits).
+
+**Tasks.** Programs without a configuration run in every scan, in the order of their files. With
+one, a task runs its programs at its `INTERVAL`, in every scan if it has none, or on an event:
+
+```
+TASK Fast(INTERVAL := T#20ms, PRIORITY := 1);
+TASK OnStart(SINGLE := startCmd, PRIORITY := 0);
+```
+
+A task with an interval runs at the scan of the device nearest to each of its moments. `startCmd`,
+a global variable, a value of the map or a direct address, is looked at once a scan, before the
+programs run: each time it goes on, the task's programs run once. A task with an `INTERVAL` too
+also runs them at that interval while it is off. Of the programs due in the same scan those of the
+task with the lowest `PRIORITY` run first (0 is the highest); those of the same priority, and after
+them those whose task states none, run in the order of the configuration. No task interrupts
+another, as it may on a controller: what comes up during a scan waits for the next one.
 
 **Dates and times of day.** `DATE`, `TIME_OF_DAY` (`TOD`) and `DATE_AND_TIME` (`DT`), to the
 millisecond and without a time zone, with their literals: `D#2026-12-16`, `TOD#14:30:00`,
@@ -231,23 +244,42 @@ does not run; remove it for a cold start, and in a container put it on a volume.
 neither reads nor writes it: a test starts from the same values every run. A variable at a direct
 address (`AT %MW10`) is the device's memory: the point of the map that lies there keeps it.
 
+**Instruction List.** The body of a program, a function block or a function that begins with an
+operator of IL, or with a label, is in IL, in a program file as in PLCopen XML:
+
+```
+        LD     startCmd
+        OR     running
+        ANDN   stopCmd
+        ST     running
+        CAL    fan(IN := running, PT := T#30s)
+```
+
+It is converted to Structured Text: every operator of the standard with its modifiers (`N`, `C`,
+`(`), function blocks called with `CAL` or by an input (`CU counter`), functions with operands or
+with named parameters, labels, and jumps forwards and backwards. A mistake is an error at the line
+of its instruction; in PLCopen XML it leaves the body empty, with a warning that says where. A
+result worked out from a value of the map, whose type only the device knows, cannot be used any
+further after a call or at a label: store it in a variable first.
+
 **Ladder and function block diagram.** PLCopen XML (TC6 0201), the format Beremiz and OpenPLC
 Editor keep projects in and that CODESYS, TwinCAT and others export, is converted to Structured
 Text: every rung or network becomes statements, contacts `AND`, parallel branches `OR`, coils
 assignments, `S` and `R` coils an `IF`, functions expressions, function blocks calls, edges a
-hidden `R_TRIG` or `F_TRIG`. Instruction list (IL) bodies are not converted: such a POU keeps its
-interface and an empty body, with a warning. `plc-emu convert` shows the result.
+hidden `R_TRIG` or `F_TRIG`, and a jump goes to its label, forwards or backwards. `plc-emu convert`
+shows the result.
 
 **Sequential function chart.** The charts (SFC) of the same files are converted too, in programs and
-function blocks: alternatives, branches that run at once, jumps, named transitions and actions in
-Structured Text, ladder or function blocks, and every qualifier of the standard (`N`, `R`, `S`, `L`,
-`D`, `P`, `SD`, `DS`, `SL`, `P1`, `P0`). A step is a variable of its name: `Fill.X` says whether it
-is active and `Fill.T` for how long it has been, to the program, to a scenario and to the REST API.
+function blocks: alternatives, branches that run at once, jumps, macro steps, named transitions and
+actions in Structured Text, IL, ladder or function blocks, and every qualifier of the standard (`N`,
+`R`, `S`, `L`, `D`, `P`, `SD`, `DS`, `SL`, `P1`, `P0`). A step is a variable of its name: `Fill.X`
+says whether it is active and `Fill.T` for how long it has been, to the program, to a scenario and
+to the REST API; the steps inside a macro step are steps like the others, with names of their own.
 In a scan the transitions are decided first, then the steps change, then the actions run, so a step
 is active for at least a scan. Among alternatives the transition with the lowest `priority` wins,
 then the leftmost. An action's body runs while the action is on, without the one more scan that some
-controllers give it after it goes off. A chart with macro steps, or one that is not drawn right, is
-left empty, with a warning that says why.
+controllers give it after it goes off. A chart that is not drawn right, or that has a mistake in its
+IL, is left empty, with a warning that says why.
 
 **The emulator's functions.**
 
@@ -606,8 +638,8 @@ clone, `make pre-commit-install` installs the hooks of `.pre-commit-config.yaml`
 | Crate | What it is |
 | --- | --- |
 | `plc-emu-core` | Memory, register maps, the codec, personalities, the device |
-| `plc-emu-st` | Structured Text: the parser and the interpreter |
-| `plc-emu-plcopen` | PLCopen XML (ladder, FBD, SFC, ST) to Structured Text |
+| `plc-emu-st` | Structured Text: the parser and the interpreter; Instruction List to Structured Text |
+| `plc-emu-plcopen` | PLCopen XML (ladder, FBD, SFC, IL, ST) to Structured Text |
 | `plc-emu-modbus` | The Modbus TCP server and the probe |
 | `plc-emu-rt` | The real-time settings of the thread that scans; the only crate with unsafe code |
 | `plc-emu` | Sites, the runtime, scenario tests, the REST API and the command line |

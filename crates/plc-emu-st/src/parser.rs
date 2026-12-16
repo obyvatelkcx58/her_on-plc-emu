@@ -1,11 +1,14 @@
 //! Structured Text tokens to a syntax tree.
 
+use std::collections::HashMap;
+
 use crate::{
     Error, Pos,
     ast::{
         Arg, ArrayInit, BinOp, CaseLabel, Expr, Init, Instance, Pou, PouKind, Stmt, Task, TypeDecl,
         TypeRef, UnOp, Unit, VarBlock, VarClass, VarDecl,
     },
+    il,
     lexer::{Tok, tokens},
     value::{Type, Value},
 };
@@ -284,8 +287,8 @@ impl Parser<'_> {
         if label.is_empty() || label.starts_with(|c: char| c.is_ascii_digit()) {
             label.insert_str(0, "PROGRAM_");
         }
-        let blocks = self.var_blocks(unit)?;
-        let body = self.stmts()?;
+        let mut blocks = self.var_blocks(unit)?;
+        let body = self.body(unit, None, &mut blocks)?;
         match self.peek() {
             Tok::Eof => {}
             other => return Err(self.error(format!("unexpected {}", other.describe()))),
@@ -321,10 +324,11 @@ impl Parser<'_> {
             None
         };
         self.eat(&Tok::Semi);
-        let blocks = self.var_blocks(unit)?;
+        let mut blocks = self.var_blocks(unit)?;
         // Siemens SCL puts BEGIN between the variables and the statements.
         self.eat_word("BEGIN");
-        let body = self.stmts()?;
+        let result = ret.as_ref().map(|ty| (name.as_str(), ty));
+        let body = self.body(unit, result, &mut blocks)?;
         self.expect_word(end)?;
         self.eat(&Tok::Semi);
         Ok(Pou {
@@ -336,6 +340,131 @@ impl Parser<'_> {
             body,
             pos,
         })
+    }
+
+    /// The statements of a program, function block or function, which may be in IL; `result` is
+    /// the name of a function and the type of its result.
+    fn body(
+        &mut self,
+        unit: &Unit,
+        result: Option<(&str, &TypeRef)>,
+        blocks: &mut Vec<VarBlock>,
+    ) -> Result<Vec<Stmt>, Error> {
+        // `LD x` begins no statement of ST, and `label: LD x` no declaration out of its place.
+        let mut ahead = 0;
+        while matches!(
+            (self.peek_at(ahead), self.peek_at(ahead + 1)),
+            (Tok::Word(_), Tok::Colon)
+        ) {
+            ahead += 2;
+        }
+        let is_il = match (self.peek_at(ahead), self.peek_at(ahead + 1)) {
+            (Tok::Word(_), Tok::LParen) => ahead > 0,
+            (Tok::Word(word), next) => {
+                il::is_operator(word)
+                    && !matches!(next, Tok::Assign | Tok::Dot | Tok::LBracket | Tok::Semi)
+            }
+            _ => false,
+        };
+        if !is_il {
+            return self.stmts();
+        }
+        let from = self.at;
+        let start = self.pos();
+        while !matches!(self.peek(), Tok::Eof)
+            && !matches!(self.peek(), Tok::Word(word) if BLOCK_ENDS.contains(&word.as_str()))
+        {
+            self.next();
+        }
+        let end = self.pos();
+        let lines = self.lines[start.line as usize - 1..end.line as usize].iter();
+        let mut source: Vec<String> = lines.map(|line| (*line).to_owned()).collect();
+        if !matches!(self.peek(), Tok::Eof)
+            && let Some(last) = source.last_mut()
+        {
+            *last = last.chars().take(end.col as usize - 1).collect();
+        }
+        source[0] = source[0].chars().skip(start.col as usize - 1).collect();
+
+        let types = |name: &str| {
+            let variable = blocks.iter().chain(&unit.globals).find_map(|block| {
+                let found = block.vars.iter().find(|var| var.name == name);
+                found.map(|var| &var.ty)
+            });
+            let own = || result.filter(|(own, _)| *own == name).map(|(_, ty)| ty);
+            let function = || {
+                let found = unit.pous.iter().find(|pou| pou.name == name);
+                found.and_then(|pou| pou.ret.as_ref())
+            };
+            match variable.or_else(own).or_else(function)? {
+                TypeRef::Named(ty, _) => Some(ty.clone()),
+                TypeRef::Array(_, of) => match &**of {
+                    TypeRef::Named(ty, _) => Some(format!("ARRAY [] OF {ty}")),
+                    TypeRef::Array(..) => None,
+                },
+            }
+        };
+        let first = start.line - 1;
+        let converted = il::to_st(&source.join("\n"), self.file, "", il::Exit::Program, &types)
+            .map_err(|e| self.moved(e, |line| first + line))?;
+        let mut text = String::from("VAR\n");
+        for (name, ty) in &converted.hidden {
+            text.push_str(&format!("{name} : {ty};\n"));
+        }
+        text.push_str("END_VAR\n");
+        let head = converted.hidden.len() + 2;
+        text.push_str(&converted.text());
+        // Every statement is a line of its own, at the place of its instruction. A word in it is
+        // where the instructions up to that one have it last, and what is not a word is where
+        // the word before it is.
+        let place = |line: u32| {
+            let at = (line as usize).saturating_sub(head + 1);
+            first + converted.statements.get(at).map_or(1, |(line, _)| *line)
+        };
+        let mut words: HashMap<&str, Vec<Pos>> = HashMap::new();
+        for (tok, pos) in &self.toks[from..self.at] {
+            if let Tok::Word(word) = tok {
+                words.entry(word).or_default().push(*pos);
+            }
+        }
+        let mut toks = tokens(&text, self.file).map_err(|e| self.moved(e, place))?;
+        let mut last = (0, Pos::default());
+        for (tok, pos) in &mut toks {
+            let line = place(pos.line);
+            let word = match tok {
+                Tok::Word(word) => words.get(word.as_str()),
+                _ => None,
+            };
+            let before = word.and_then(|all| {
+                let until = all.partition_point(|at| at.line <= line);
+                all[..until].last()
+            });
+            if let Some(found) = before {
+                last = (pos.line, *found);
+            } else if last.0 != pos.line {
+                last = (pos.line, Pos { line, col: 1 });
+            }
+            *pos = last.1;
+        }
+        let mut inner = Parser {
+            toks,
+            at: 0,
+            file: self.file,
+            lines: Vec::new(),
+            in_case: 0,
+        };
+        blocks.push(inner.var_block()?);
+        let body = inner.stmts()?;
+        match inner.peek() {
+            Tok::Eof => Ok(body),
+            other => Err(inner.error(format!("unexpected {}", other.describe()))),
+        }
+    }
+
+    /// `error` with its line where `place` puts it.
+    fn moved(&self, error: Error, place: impl Fn(u32) -> u32) -> Error {
+        let line = place(error.pos.line);
+        Error::new(self.file, Pos { line, col: 1 }, error.message)
     }
 
     /// The `VAR` blocks at the head of a program; its `VAR_GLOBAL` ones go to the unit.
@@ -619,6 +748,7 @@ impl Parser<'_> {
                     let (name, _, _) = self.name()?;
                     let mut interval_ms = None;
                     let mut priority = None;
+                    let mut single = None;
                     if self.eat(&Tok::LParen) {
                         loop {
                             let (key, _, _) = self.name()?;
@@ -632,6 +762,7 @@ impl Parser<'_> {
                                     priority = Some(*value);
                                     self.next();
                                 }
+                                ("SINGLE", _) => single = Some(self.expr()?),
                                 _ => {
                                     self.expr()?;
                                 }
@@ -647,6 +778,7 @@ impl Parser<'_> {
                         name,
                         interval_ms,
                         priority,
+                        single,
                     });
                 }
                 "PROGRAM" => {
@@ -1275,12 +1407,14 @@ mod tests {
                 Task {
                     name: "FAST".into(),
                     interval_ms: Some(20),
-                    priority: Some(2)
+                    priority: Some(2),
+                    single: None,
                 },
                 Task {
                     name: "SLOW".into(),
                     interval_ms: Some(1000),
-                    priority: None
+                    priority: None,
+                    single: None,
                 }
             ]
         );

@@ -374,6 +374,19 @@ fn the_ways_to_write_a_condition() {
         fires(named, &body("Count := Go * 2; Ready := Count = 2;")),
         only_at_1
     );
+    let list = |text: &str| body(text).replace("ST>", "IL>");
+    assert_eq!(fires(named, &list("LD Go\nEQ 1")), only_at_1);
+    assert_eq!(
+        fires(
+            named,
+            &list("LD Go\nEQ 1\nJMPC yes\nLD FALSE\nST Ready\nRET\nyes: ST Ready")
+        ),
+        only_at_1
+    );
+    assert_eq!(
+        fires(&inline("LD Go\nEQ 1").replace("ST>", "IL>"), ""),
+        only_at_1
+    );
     for point in [
         r#"<connectionPointIn><connection refLocalId="4"/></connectionPointIn>"#,
         r#"<connection refLocalId="4"/>"#,
@@ -395,11 +408,95 @@ fn refused(xml: &str) -> String {
 }
 
 #[test]
+fn an_action_in_instruction_list_returns_to_the_chart() {
+    let chart = [
+        step(1, "A", &[]),
+        transition(2, &[1], "Go = 5"),
+        step(3, "B", &[2]),
+        action(4, 1, "N", "Counting"),
+        action(5, 1, "N", "Out"),
+    ];
+    let actions = r#"<actions><action name="Counting"><body><IL><p><![CDATA[LD Count
+        GE 2
+        RETC
+        LD Count
+        ADD 1
+        ST Count]]></p></IL></body></action></actions>"#;
+    let (mut chart, converted) = Chart::of(&pou("program", actions, &chart));
+    assert_eq!(converted.warnings, Vec::<String>::new());
+    for _ in 0..4 {
+        chart.set("Main.Out", Value::Bool(false));
+        chart.scan();
+    }
+    assert_eq!(chart.machine.watch("Main.Count"), Some(Value::Int(2)));
+    assert!(chart.on("Main.Out"), "the action after it still runs");
+}
+
+/// A macro step after `from`, with the chart `inside`.
+fn macro_step(id: u32, name: &str, from: &[u32], inside: &[String]) -> String {
+    format!(
+        r#"<macroStep localId="{id}" name="{name}">{}<body><SFC>{}</SFC></body></macroStep>"#,
+        inputs(from),
+        inside.concat()
+    )
+}
+
+#[test]
+fn a_macro_step_runs_the_chart_inside_it() {
+    // The ids inside are those of the chart outside, the first step of each chart says it is
+    // the initial one, and one macro step is inside the other.
+    let innermost = [
+        step(1, "C", &[]),
+        transition(2, &[1], "Go = 3"),
+        step(3, "D", &[2]),
+    ];
+    let inside = [
+        step(1, "B", &[]),
+        format!(
+            r#"<transition localId="2">{}<condition><connectionPointIn>
+            <connection refLocalId="9"/></connectionPointIn></condition></transition>"#,
+            inputs(&[1])
+        ),
+        r#"<inVariable localId="9"><expression>Go = 2</expression></inVariable>"#.to_owned(),
+        macro_step(3, "Inner", &[2], &innermost),
+        action(4, 1, "N", "Out"),
+    ];
+    let chart = [
+        step(1, "A", &[]),
+        transition(2, &[1], "Go = 1"),
+        macro_step(3, "Outer", &[2], &inside),
+        transition(4, &[3], "Go = 4"),
+        r#"<jumpStep localId="5" targetName="A"><connectionPointIn>
+            <connection refLocalId="4"/></connectionPointIn></jumpStep>"#
+            .to_owned(),
+    ];
+    let (mut chart, converted) = Chart::of(&pou("program", "", &chart));
+    assert_eq!(converted.warnings, Vec::<String>::new(), "{}", converted.st);
+    let steps = ["A", "B", "C", "D"];
+    // Out of turn, 4 leaves the macro step only from its last step.
+    for (go, active) in [
+        (0, "A"),
+        (1, "B"),
+        (4, "B"),
+        (2, "C"),
+        (4, "C"),
+        (3, "D"),
+        (4, "A"),
+        (1, "B"),
+    ] {
+        chart.set("Main.Go", Value::Int(go));
+        chart.scan();
+        assert_eq!(chart.active("Main", &steps), [active], "Go = {go}");
+        assert_eq!(chart.on("Main.Out"), active == "B");
+    }
+}
+
+#[test]
 fn what_cannot_be_converted_is_said() {
     for (chart, why) in [
         (
             vec![r#"<macroStep localId="1" name="M"/>"#.to_owned()],
-            "macro steps are not supported; the chart of Main was left empty",
+            "a macro step has no chart inside; the chart of Main was left empty",
         ),
         (
             vec![step(2, "A", &[]), transition(3, &[2], "TRUE")],
@@ -408,6 +505,14 @@ fn what_cannot_be_converted_is_said() {
         (
             vec![step(1, "A", &[]), step(2, "B", &[1])],
             "a <step> cannot follow a <step> here",
+        ),
+        (
+            vec![
+                step(1, "A", &[]),
+                transition(2, &[1], "TRUE"),
+                macro_step(3, "M", &[2], &[step(1, "B", &[]), step(2, "C", &[])]),
+            ],
+            "a macro step needs one step that follows nothing, and has 2",
         ),
         (
             vec![step(1, "A", &[]), transition(2, &[], "TRUE")],

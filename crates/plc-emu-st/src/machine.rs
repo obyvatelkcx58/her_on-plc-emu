@@ -111,6 +111,21 @@ pub struct ProgramInfo {
     pub interval_ms: Option<i64>,
     /// The priority of its task, if the task states one: 0 is the highest.
     pub priority: Option<i64>,
+    /// Whether its task has a `SINGLE` variable, whose rising edge runs it.
+    pub event: bool,
+}
+
+/// What the `SINGLE` variable of a program's task says in a scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    /// The task has none: its interval alone counts.
+    None,
+    /// It is off: the program runs at the interval of its task, if that has one.
+    Off,
+    /// It came on since the scan before: the program runs.
+    Rose,
+    /// It is still on: the program waits.
+    On,
 }
 
 #[derive(Debug, Clone)]
@@ -327,7 +342,7 @@ fn int_width(ty: &Option<Type>) -> Option<(u8, bool)> {
 
 /// The type of `left op right`, as far as the operands' types tell. A literal has none and
 /// takes the other operand's.
-fn binary_type(op: BinOp, left: Option<Type>, right: Option<Type>) -> Option<Type> {
+pub(crate) fn binary_type(op: BinOp, left: Option<Type>, right: Option<Type>) -> Option<Type> {
     use BinOp::{Eq, Ge, Gt, Le, Lt, Ne, Pow};
     match op {
         Eq | Ne | Lt | Le | Gt | Ge => return Some(Type::Bool),
@@ -2105,6 +2120,9 @@ struct Program {
     pou: usize,
     frame: Vec<Value>,
     last_ms: Option<i64>,
+    single: Option<Place>,
+    /// What `single` was in the scan before.
+    was_on: bool,
 }
 
 /// Programs ready to run, with their variables.
@@ -2290,18 +2308,29 @@ impl Machine {
                         format!("there is no program {}", instance.program),
                     ));
                 };
-                let (interval_ms, priority) = match &instance.task {
-                    None => (None, None),
+                let (interval_ms, priority, single) = match &instance.task {
+                    None => (None, None, None),
                     Some(task) => match units
                         .iter()
                         .flat_map(|unit| &unit.tasks)
                         .find(|known| known.name == *task)
                     {
-                        Some(task) => (task.interval_ms, task.priority),
+                        Some(task) => (task.interval_ms, task.priority, task.single.as_ref()),
                         None => {
                             return Err(c.error(instance.pos, format!("there is no task {task}")));
                         }
                     },
+                };
+                let single = match single {
+                    None | Some(Expr::Lit(Value::Bool(false), _)) => None,
+                    Some(expr) => {
+                        let (place, _) = c.place(expr)?;
+                        let fixed = |step: &Step| matches!(step, Step::Field(_));
+                        if place.value_type() != Type::Bool || !place.steps.iter().all(fixed) {
+                            return Err(c.error(expr.pos(), "SINGLE takes a variable of type BOOL"));
+                        }
+                        Some(place)
+                    }
                 };
                 programs.push(Program {
                     info: ProgramInfo {
@@ -2309,10 +2338,13 @@ impl Machine {
                         program: c.code.pous[pou].label.clone(),
                         interval_ms,
                         priority,
+                        event: single.is_some(),
                     },
                     pou,
                     frame: c.code.pous[pou].frame.clone(),
                     last_ms: None,
+                    single,
+                    was_on: false,
                 });
             }
         }
@@ -2325,10 +2357,13 @@ impl Machine {
                             program: code.label.clone(),
                             interval_ms: None,
                             priority: None,
+                            event: false,
                         },
                         pou,
                         frame: code.frame.clone(),
                         last_ms: None,
+                        single: None,
+                        was_on: false,
                     });
                 }
             }
@@ -2354,6 +2389,38 @@ impl Machine {
             .iter()
             .map(|program| program.info.clone())
             .collect()
+    }
+
+    /// What the `SINGLE` variables say at the start of a scan, for each of
+    /// [`Machine::programs`]. To be asked once a scan: an edge is seen once.
+    pub fn triggers(&mut self, host: &mut dyn Host) -> Vec<Trigger> {
+        let globals = &self.globals;
+        let trigger = |program: &mut Program| {
+            let Some(place) = &program.single else {
+                return Trigger::None;
+            };
+            let fields = place.steps.iter().filter_map(|step| match step {
+                Step::Field(index) => Some(*index as usize),
+                Step::Index { .. } => None,
+            });
+            let path: Vec<usize> = fields.collect();
+            let value = match place.base {
+                Base::Ext(id) => Some(host.load(id, &path)),
+                Base::Global(slot) => walk(&globals[slot as usize], &path).cloned(),
+                Base::Local(_) => None,
+            };
+            let on = match (place.bit, value) {
+                (Some(bit), Some(Value::Int(word))) => word >> bit & 1 == 1,
+                (_, value) => value.and_then(|value| value.as_bool()).unwrap_or(false),
+            };
+            let was_on = std::mem::replace(&mut program.was_on, on);
+            match (was_on, on) {
+                (_, false) => Trigger::Off,
+                (false, true) => Trigger::Rose,
+                (true, true) => Trigger::On,
+            }
+        };
+        self.programs.iter_mut().map(trigger).collect()
     }
 
     /// A cold start: gives the host the initial values of the variables declared at direct
@@ -2426,6 +2493,7 @@ impl Machine {
         for program in &mut self.programs {
             program.frame = self.code.pous[program.pou].frame.clone();
             program.last_ms = None;
+            program.was_on = false;
         }
     }
 
@@ -2446,6 +2514,7 @@ impl Machine {
                 }
             }
             program.last_ms = None;
+            program.was_on = false;
         }
     }
 

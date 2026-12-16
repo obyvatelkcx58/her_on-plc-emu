@@ -12,19 +12,22 @@
 //!   an `OR`; a coil an assignment (`S` and `R` coils an `IF`); a function an expression; a
 //!   function block a call; edges a hidden `R_TRIG` or `F_TRIG`. Elements are evaluated in
 //!   their execution order where the file gives one, and otherwise top to bottom, left to
-//!   right, each after what it reads. A loop reads the value of the previous scan;
+//!   right, each after what it reads. A loop reads the value of the previous scan. A jump goes
+//!   to its label, forwards or backwards, as [`plc_emu_st::jumps`] says;
 //! - programs and function blocks drawn as a sequential function chart (SFC): every step
 //!   becomes a variable of its name with `X`, whether it is active, and `T`, for how long it
 //!   has been. In a scan the transitions are decided first, all on the steps that were active,
 //!   then the steps change, then the actions run. Among alternatives the transition with the
-//!   lowest `priority` wins, then the leftmost. Conditions are inline ST, named transitions or
-//!   LD and FBD elements on the chart; actions take every qualifier of the standard (`N`, `R`,
-//!   `S`, `L`, `D`, `P`, `SD`, `DS`, `SL`, `P1`, `P0`) and are a boolean variable or a body in
-//!   ST, LD or FBD. A body runs while its action is on, with no extra scan after it goes off.
+//!   lowest `priority` wins, then the leftmost. A macro step runs the chart inside it.
+//!   Conditions are inline ST or IL, named transitions or LD and FBD elements on the chart;
+//!   actions take every qualifier of the standard (`N`, `R`, `S`, `L`, `D`, `P`, `SD`, `DS`,
+//!   `SL`, `P1`, `P0`) and are a boolean variable or a body in ST, IL, LD or FBD. A body runs
+//!   while its action is on, with no extra scan after it goes off;
+//! - POUs in instruction list (IL), as [`plc_emu_st::il`] converts them. A transition in IL
+//!   takes the current result at its end, unless it stores to its own name.
 //!
-//! Instruction list (IL) bodies are not converted, nor is a chart that has macro steps or is
-//! not drawn right: such a POU is kept with its interface and an empty body, and a warning
-//! says so.
+//! A chart that is not drawn right is not converted, nor is IL with a mistake in it: such a POU
+//! is kept with its interface and an empty body, and a warning says so.
 //!
 //! ```
 //! let xml = r#"<project xmlns="http://www.plcopen.org/xml/tc6_0201"><types><dataTypes/><pous>
@@ -39,6 +42,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use plc_emu_st::{
+    il::{self, Exit},
+    jumps,
+};
 use roxmltree::{Document, Node};
 
 mod sfc;
@@ -387,6 +394,13 @@ fn convert_pou(out: &mut Output, pou: Node<'_, '_>) -> Result<()> {
             out.warnings.extend(converted.warnings);
             (converted.statements.join("\n"), converted.hidden)
         }
+        ("IL", Some(list)) => match instructions(pou, list, "", Exit::Program) {
+            Ok(converted) => (converted.statements.join("\n"), converted.hidden),
+            Err(why) => {
+                out.warnings.push(format!("{why}; {name} was left empty"));
+                (String::new(), Vec::new())
+            }
+        },
         ("SFC", Some(chart)) => match sfc::convert(pou, chart, &name, kind) {
             Ok(converted) => {
                 out.warnings.extend(converted.warnings);
@@ -405,11 +419,7 @@ fn convert_pou(out: &mut Output, pou: Node<'_, '_>) -> Result<()> {
             }
         },
         (other, _) => {
-            let what = match other {
-                "IL" => "instruction list (IL)",
-                "none" => "no body",
-                other => other,
-            };
+            let what = if other == "none" { "no body" } else { other };
             out.warnings.push(format!(
                 "{name}: {what} is not supported; it was left empty"
             ));
@@ -449,6 +459,46 @@ fn convert_pou(out: &mut Output, pou: Node<'_, '_>) -> Result<()> {
     Ok(())
 }
 
+/// The statements of the instruction list in `list`, a body of `pou` or a part of it.
+fn instructions(
+    pou: Node<'_, '_>,
+    list: Node<'_, '_>,
+    scope: &str,
+    exit: Exit<'_>,
+) -> Result<Converted> {
+    let name = named(pou)?;
+    let is = |node: Node<'_, '_>, name: &str| {
+        attr(node, "name").is_some_and(|known| known.eq_ignore_ascii_case(name))
+    };
+    let types = |name: &str| {
+        let variable = child(pou, "interface")?
+            .children()
+            .flat_map(|block| children(block, "variable"))
+            .find(|variable| is(*variable, name))
+            .and_then(|variable| child(variable, "type"));
+        let result = || {
+            children(pou.parent()?, "pou")
+                .find(|other| is(*other, name))
+                .and_then(|function| child(child(function, "interface")?, "returnType"))
+        };
+        type_text(variable.or_else(result)?).ok()
+    };
+    let body = il::to_st(&text_of(list), &name, scope, exit, &types).map_err(|error| {
+        let start = list.descendants().find(|n| n.is_text()).unwrap_or(list);
+        let at = start.document().text_pos_at(start.range().start).row;
+        format!(
+            "{name}, line {}: {}",
+            at + error.pos.line - 1,
+            error.message
+        )
+    })?;
+    Ok(Converted {
+        statements: body.statements.into_iter().map(|(_, s)| s).collect(),
+        hidden: body.hidden,
+        warnings: Vec::new(),
+    })
+}
+
 fn convert_configuration(out: &mut Output, configuration: Node<'_, '_>) -> Result<()> {
     let name = named(configuration)?;
     out.line(&format!("CONFIGURATION {name}"));
@@ -466,10 +516,8 @@ fn convert_configuration(out: &mut Output, configuration: Node<'_, '_>) -> Resul
             if let Some(priority) = attr(task, "priority") {
                 settings.push(format!("PRIORITY := {priority}"));
             }
-            if attr(task, "single").is_some() {
-                out.warnings.push(format!(
-                    "task {task_name}: event tasks are not supported; it runs every scan"
-                ));
+            if let Some(single) = attr(task, "single").filter(|s| !s.trim().is_empty()) {
+                settings.push(format!("SINGLE := {}", single.trim()));
             }
             out.line(&format!("    TASK {task_name}({});", settings.join(", ")));
             for instance in children(task, "pouInstance") {
@@ -558,6 +606,8 @@ enum Kind {
     Connector,
     Continuation,
     Return,
+    Jump,
+    Label,
     Unsupported,
 }
 
@@ -581,7 +631,7 @@ struct Element {
     pins_in: Vec<Pin>,
     pins_in_out: Vec<Pin>,
     pins_out: Vec<(String, bool)>,
-    /// Of a connector or a continuation.
+    /// Of a connector, a continuation, a jump or a label.
     label: String,
     line: u32,
 }
@@ -637,6 +687,8 @@ fn element(node: Node<'_, '_>) -> Option<(u32, Element)> {
         "connector" => Kind::Connector,
         "continuation" => Kind::Continuation,
         "return" => Kind::Return,
+        "jump" => Kind::Jump,
+        "label" => Kind::Label,
         "comment" | "error" | "actionBlock" => return None,
         _ => Kind::Unsupported,
     };
@@ -684,7 +736,10 @@ fn element(node: Node<'_, '_>) -> Option<(u32, Element)> {
                     .collect()
             })
             .unwrap_or_default(),
-        label: attr(node, "name").unwrap_or("").to_owned(),
+        label: attr(node, "label")
+            .or(attr(node, "name"))
+            .unwrap_or("")
+            .to_owned(),
         line: line(node),
     };
     Some((id, element))
@@ -793,12 +848,16 @@ type Arguments = (Vec<(String, String)>, Option<String>);
 impl Network<'_> {
     /// Emits everything the network does: coils, written variables, function blocks, returns.
     fn run(&mut self) -> Result<()> {
-        let ordered = self.elements.values().any(|e| e.order > 0);
+        // A jump or a label without an order has only its place to go by.
+        let leads = |e: &Element| matches!(e.kind, Kind::Jump | Kind::Label);
+        let ordered = self.elements.values().any(|e| e.order > 0)
+            && !self.elements.values().any(|e| leads(e) && e.order == 0);
         let mut sinks: Vec<(u32, &Element)> = self
             .elements
             .iter()
             .filter(|(_, e)| match e.kind {
                 Kind::Coil | Kind::OutVariable | Kind::Return => true,
+                Kind::Jump | Kind::Label => true,
                 Kind::InOutVariable => !e.inputs.is_empty(),
                 Kind::Block => e.instance.is_some(),
                 _ => false,
@@ -819,11 +878,58 @@ impl Network<'_> {
                 .then(a.x.total_cmp(&b.x))
                 .then(a_id.cmp(b_id))
         });
+        // The part each label begins: a new one begins after a jump, too.
+        let mut labels = HashMap::new();
+        let mut part = 0;
+        for (_, element) in sinks.iter().filter(|(_, e)| leads(e)) {
+            part += 1;
+            if element.kind == Kind::Label {
+                labels.insert(element.label.to_uppercase(), part);
+            }
+        }
         let sinks: Vec<u32> = sinks.into_iter().map(|(id, _)| id).collect();
+        let next = format!("_ld_{}at", self.scope);
+        let mut parts = Vec::new();
+        let mut made = Vec::new();
         for id in sinks {
-            self.ensure(id)?;
+            let element = self.element(id)?;
+            let (kind, line) = (element.kind, element.line);
+            if kind == Kind::Jump {
+                let (label, inputs) = (element.label.clone(), element.inputs.clone());
+                match labels.get(&label.to_uppercase()) {
+                    Some(to) => {
+                        let power = self.input(&inputs)?;
+                        let steps = jumps::jump(&next, parts.len(), *to).join(" ");
+                        let statement = format!("IF {} THEN {steps} END_IF;", power.text);
+                        self.emit(power.guard, vec![statement]);
+                        made.push((parts.len(), *to));
+                    }
+                    None => self.out.warnings.push(format!(
+                        "{}, line {line}: a jump to {label:?}, which no label is named, was left \
+                         out",
+                        self.pou
+                    )),
+                }
+            }
+            if matches!(kind, Kind::Jump | Kind::Label) {
+                parts.push(self.part());
+            } else {
+                self.ensure(id)?;
+            }
+        }
+        parts.push(self.part());
+        let lines = jumps::arrange(&next, parts, &made);
+        self.out.statements = lines.into_iter().map(|(_, line)| line).collect();
+        if !made.is_empty() {
+            self.out.hidden.push((next, "INT".into()));
         }
         Ok(())
+    }
+
+    /// The statements since the last jump or label.
+    fn part(&mut self) -> Vec<jumps::Line> {
+        let statements = std::mem::take(&mut self.out.statements);
+        statements.into_iter().map(|line| (0, line)).collect()
     }
 
     fn finish(mut self) -> Converted {

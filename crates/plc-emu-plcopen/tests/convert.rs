@@ -46,13 +46,157 @@ fn the_configuration_and_the_warnings() {
     );
     let warnings = converted.warnings.join("\n");
     assert!(
-        warnings.contains("Unused: instruction list (IL) is not supported"),
-        "{warnings}"
-    );
-    assert!(
         warnings.contains("the result of ABS is not used"),
         "{warnings}"
     );
+}
+
+/// A project of one function and one program, whose body is `il`.
+fn listed(il: &str) -> plc_emu_plcopen::Conversion {
+    let variable =
+        |name: &str, ty: &str| format!(r#"<variable name="{name}"><type>{ty}</type></variable>"#);
+    let xml = format!(
+        r#"<project><types><pous>
+        <pou name="Twice" pouType="function"><interface><returnType><INT/></returnType>
+          <inputVars>{}</inputVars></interface>
+          <body><IL><p>LD x
+ADD x
+ST Twice</p></IL></body></pou>
+        <pou name="Main" pouType="program"><interface><localVars>{}{}{}</localVars></interface>
+          <body><IL>
+            <p><![CDATA[{il}]]></p></IL></body></pou></pous></types></project>"#,
+        variable("x", "<INT/>"),
+        variable("n", "<INT/>"),
+        variable("twice2", "<INT/>"),
+        variable("Timer", r#"<derived name="TON"/>"#),
+    );
+    plc_emu_plcopen::to_st(&xml, "list.xml").unwrap()
+}
+
+#[test]
+fn an_instruction_list_runs() {
+    let converted = listed(
+        "LD n (* counts to 3 *)\nGE 3\nJMPC done\nLD n\nADD 1\nST n\nTwice\nST twice2\n\
+         RET\ndone: CAL Timer(IN := TRUE, PT := T#1s)",
+    );
+    assert_eq!(converted.warnings, Vec::<String>::new(), "{}", converted.st);
+    let unit = parse(&converted.st, "list.st").unwrap_or_else(|e| panic!("{e}\n{}", converted.st));
+    let mut machine = Machine::build(&[&unit], &[], &mut NoHost::default())
+        .unwrap_or_else(|e| panic!("{e}\n{}", converted.st));
+    for scan in 0..5 {
+        run(&mut machine, 0, scan * 1000);
+    }
+    assert_eq!(machine.watch("Main.n"), Some(Value::Int(3)));
+    assert_eq!(machine.watch("Main.twice2"), Some(Value::Int(6)));
+    assert_eq!(machine.watch("Main.Timer.Q"), Some(Value::Bool(true)));
+}
+
+#[test]
+fn a_ladder_jumps_to_its_labels() {
+    let coil = |id: u32, y: u32, from: u32, name: &str| {
+        format!(
+            r#"<coil localId="{id}"><position x="300" y="{y}"/><connectionPointIn>
+            <connection refLocalId="{from}"/></connectionPointIn><variable>{name}</variable></coil>"#
+        )
+    };
+    let contact = |id: u32, y: u32, name: &str| {
+        format!(
+            r#"<contact localId="{id}"><position x="100" y="{y}"/><connectionPointIn>
+            <connection refLocalId="1"/></connectionPointIn><variable>{name}</variable></contact>"#
+        )
+    };
+    let jump = |id: u32, y: u32, from: u32, label: &str| {
+        format!(
+            r#"<jump localId="{id}" label="{label}"><position x="300" y="{y}"/><connectionPointIn>
+            <connection refLocalId="{from}"/></connectionPointIn></jump>"#
+        )
+    };
+    let label = |id: u32, y: u32, name: &str| {
+        format!(r#"<label localId="{id}" label="{name}"><position x="10" y="{y}"/></label>"#)
+    };
+    let names = ["skip", "in", "one", "two", "again", "nowhere"];
+    let project = |rungs: &[String]| {
+        let variables: String = names
+            .iter()
+            .map(|n| format!(r#"<variable name="{n}"><type><BOOL/></type></variable>"#))
+            .collect();
+        format!(
+            r#"<project><types><pous><pou name="Main" pouType="program">
+            <interface><localVars>{variables}</localVars></interface><body><LD>
+            <leftPowerRail localId="1"><position x="0" y="0"/></leftPowerRail>{}
+            </LD></body></pou></pous></types></project>"#,
+            rungs.concat()
+        )
+    };
+    let build = |xml: &str| {
+        let converted = plc_emu_plcopen::to_st(xml, "jump.xml").unwrap();
+        let unit =
+            parse(&converted.st, "jump.st").unwrap_or_else(|e| panic!("{e}\n{}", converted.st));
+        let machine = Machine::build(&[&unit], &[], &mut NoHost::default())
+            .unwrap_or_else(|e| panic!("{e}\n{}", converted.st));
+        (machine, converted)
+    };
+
+    // Forwards: the rung between the jump and the label keeps what it had.
+    let (mut machine, converted) = build(&project(&[
+        contact(2, 10, "skip"),
+        jump(3, 10, 2, "End"),
+        contact(4, 20, "in"),
+        coil(5, 20, 4, "one"),
+        label(6, 30, "end"),
+        contact(7, 30, "in"),
+        coil(8, 30, 7, "two"),
+    ]));
+    assert_eq!(converted.warnings, Vec::<String>::new());
+    set(&mut machine, "Main.in", true);
+    set(&mut machine, "Main.skip", true);
+    run(&mut machine, 0, 0);
+    let on = |machine: &Machine, path: &str| machine.watch(path) == Some(Value::Bool(true));
+    assert!(!on(&machine, "Main.one") && on(&machine, "Main.two"));
+    set(&mut machine, "Main.skip", false);
+    run(&mut machine, 0, 50);
+    assert!(on(&machine, "Main.one"));
+
+    // Backwards: the rungs run twice in the scan, until `again` goes off.
+    let (mut machine, _) = build(&project(&[
+        label(2, 10, "top"),
+        contact(3, 10, "one"),
+        coil(4, 10, 3, "two"),
+        contact(5, 20, "in"),
+        coil(6, 20, 5, "one"),
+        contact(7, 30, "again"),
+        contact(8, 40, "nowhere"),
+        coil(9, 35, 8, "again"),
+        jump(10, 30, 7, "top"),
+    ]));
+    set(&mut machine, "Main.in", true);
+    run(&mut machine, 0, 0);
+    assert!(!on(&machine, "Main.two"), "one pass sees the old value");
+    let mut host = NoHost::default();
+    set(&mut machine, "Main.again", true);
+    machine.set_budget(1000);
+    assert!(
+        machine.run(0, &mut host).is_err(),
+        "a loop that never stops is stopped"
+    );
+    assert!(on(&machine, "Main.two"), "the second pass sees the new one");
+
+    let (_, converted) = build(&project(&[contact(2, 10, "in"), jump(3, 10, 2, "Gone")]));
+    assert!(
+        converted.warnings[0].contains("a jump to \"Gone\", which no label is named"),
+        "{:?}",
+        converted.warnings
+    );
+}
+
+#[test]
+fn a_mistake_in_an_instruction_list_leaves_the_program_empty() {
+    let converted = listed("LD n\nJMP nowhere");
+    assert_eq!(
+        converted.warnings,
+        ["Main, line 10: there is no label nowhere; Main was left empty"]
+    );
+    parse(&converted.st, "list.st").unwrap_or_else(|e| panic!("{e}\n{}", converted.st));
 }
 
 #[test]

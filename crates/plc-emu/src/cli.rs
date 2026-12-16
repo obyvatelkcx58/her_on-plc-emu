@@ -108,7 +108,7 @@ enum Command {
         /// The one to print.
         name: Option<String>,
     },
-    /// Print the Structured Text a PLCopen XML file (ladder, FBD, SFC, ST) converts to.
+    /// Print the Structured Text a PLCopen XML file (ladder, FBD, SFC, IL, ST) converts to.
     Convert {
         /// The PLCopen XML file.
         file: PathBuf,
@@ -455,9 +455,11 @@ fn check(files: &[PathBuf]) -> Result<ExitCode> {
             let programs: Vec<String> = station
                 .programs()
                 .iter()
-                .map(|p| match p.interval_ms {
-                    Some(ms) => format!("{} every {ms} ms", p.name),
-                    None => p.name.clone(),
+                .map(|p| match (p.interval_ms, p.event) {
+                    (Some(ms), false) => format!("{} every {ms} ms", p.name),
+                    (Some(ms), true) => format!("{} every {ms} ms and on its event", p.name),
+                    (None, true) => format!("{} on its event", p.name),
+                    (None, false) => p.name.clone(),
                 })
                 .collect();
             println!(

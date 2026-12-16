@@ -1,5 +1,5 @@
-//! IEC 61131-3 Structured Text: a parser and an interpreter that runs programs the way a
-//! controller does, once a scan.
+//! IEC 61131-3 Structured Text, and Instruction List: a parser and an interpreter that runs
+//! programs the way a controller does, once a scan.
 //!
 //! ```
 //! use plc_emu_st::{Machine, NoHost, Value, parse};
@@ -25,10 +25,14 @@
 //! and enumerations, with values named as `Mode#RUN`; every statement of the language; the
 //! standard functions, with those on strings, on dates and on binary coded decimal, and
 //! function blocks (`TON`, `TOF`, `TP`, `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`, `RS`);
-//! and `CONFIGURATION` blocks, for the tasks, their intervals and their priorities: the
-//! programs of the task with the lowest `PRIORITY` come first. What it does not: pointers and
-//! references, methods and interfaces, `ULINT` arithmetic above 2^63. `RETAIN` and `PERSISTENT`
-//! variables keep their values through [`Machine::warm_reset`].
+//! and `CONFIGURATION` blocks, for the tasks, their intervals, their priorities and the
+//! variables whose edge runs them (`SINGLE`): the programs of the task with the lowest
+//! `PRIORITY` come first. What it does not: pointers and references, methods and interfaces,
+//! `ULINT` arithmetic above 2^63. `RETAIN` and `PERSISTENT` variables keep their values through
+//! [`Machine::warm_reset`].
+//!
+//! The body of a program, a function block or a function may be in Instruction List instead,
+//! which [`il`] turns into statements: one that begins with an operator of IL, or with a label.
 //!
 //! A program reaches what is outside it through two traits. [`Resolver`] says, when the
 //! machine is built, what an undeclared name or a direct address (`%MW100`) is; [`Host`] reads
@@ -37,13 +41,15 @@
 
 pub mod ast;
 pub mod builtins;
+pub mod il;
+pub mod jumps;
 pub mod lexer;
 pub mod machine;
 pub mod parser;
 pub mod value;
 
 pub use ast::Unit;
-pub use machine::{Host, Instructions, Machine, NoHost, ProgramInfo, Resolver};
+pub use machine::{Host, Instructions, Machine, NoHost, ProgramInfo, Resolver, Trigger};
 pub use parser::parse;
 pub use value::{Type, Value};
 

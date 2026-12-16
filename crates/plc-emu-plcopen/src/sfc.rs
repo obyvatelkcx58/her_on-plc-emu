@@ -1,12 +1,16 @@
 //! Sequential function charts: steps, transitions and actions to statements.
+//!
+//! A macro step stands for the chart inside it: what leads to it enters the one step there that
+//! follows nothing, and what follows it waits for the one step there that nothing follows.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use roxmltree::Node;
+use plc_emu_st::il::Exit;
+use roxmltree::{Node, NodeId};
 
 use super::{
-    Converted, Link, Result, attr, both, child, children, first_element, flag, graphical, line,
-    links, named, negate, network, text_of, time_literal,
+    Converted, Link, Result, attr, both, child, children, first_element, flag, graphical,
+    instructions, line, links, named, negate, network, text_of, time_literal,
 };
 
 /// The elements of a chart; everything else on it is LD or FBD that feeds its conditions.
@@ -27,8 +31,16 @@ pub(super) fn step_type(pou: &str) -> String {
     format!("{pou}_STEP")
 }
 
+/// An element: the chart it is on, for a macro step has one of its own, and its local id there.
+type Key = (Option<NodeId>, u32);
+
+/// The elements of one chart that are LD or FBD, and what goes into their hidden names.
+type Drawn<'a, 'i> = (Option<NodeId>, String, Vec<Node<'a, 'i>>);
+
 struct Transition<'a, 'i> {
     id: u32,
+    /// The variable that says it fires.
+    flag: String,
     node: Node<'a, 'i>,
     rank: (u32, f64),
     /// The steps that must all be active for it to fire.
@@ -55,7 +67,9 @@ struct Action {
 
 struct Chart<'a, 'i> {
     pou: &'a str,
-    nodes: HashMap<u32, Node<'a, 'i>>,
+    /// The POU itself, for the types of its variables.
+    node: Node<'a, 'i>,
+    nodes: HashMap<Key, Node<'a, 'i>>,
     out: Converted,
 }
 
@@ -70,23 +84,17 @@ pub(super) fn convert<'a, 'i>(
             "{name}: a function keeps nothing from one call to the next, so it cannot be a chart"
         ));
     }
-    let (drawn, others): (Vec<Node>, Vec<Node>) = body
-        .children()
-        .filter(|n| n.is_element())
-        .partition(|n| TAGS.contains(&n.tag_name().name()));
+    let mut drawn = Vec::new();
+    let mut others = Vec::new();
+    gather(body, name, &mut drawn, &mut others)?;
     let mut chart = Chart {
         pou: name,
+        node: pou,
         nodes: HashMap::new(),
         out: Converted::default(),
     };
     for node in &drawn {
-        if node.tag_name().name() == "macroStep" {
-            return Err(format!(
-                "{name}, line {}: macro steps are not supported",
-                line(*node)
-            ));
-        }
-        if chart.nodes.insert(id(*node)?, *node).is_some() {
+        if chart.nodes.insert(key(*node)?, *node).is_some() {
             return Err(format!(
                 "{name}, line {}: two elements have the same local id",
                 line(*node)
@@ -109,7 +117,8 @@ pub(super) fn convert<'a, 'i>(
         if !seen.insert(step_name.to_uppercase()) {
             return Err(format!("{name}: two steps are named {step_name}"));
         }
-        if flag(*step, "initialStep") {
+        // The first step of a macro step waits until something leads there.
+        if flag(*step, "initialStep") && step.parent() == Some(body) {
             initial.push(step_name.clone());
         }
         steps.push(step_name);
@@ -127,7 +136,7 @@ pub(super) fn convert<'a, 'i>(
         ));
     }
     chart.out.statements.extend(lines);
-    chart.decide(pou, &transitions, others)?;
+    chart.decide(pou, &transitions, &others)?;
     chart.change(&steps, &initial, &transitions);
     let mut blocks: Vec<Node> = of("actionBlock").copied().collect();
     blocks.sort_by(|a, b| {
@@ -146,7 +155,7 @@ pub(super) fn convert<'a, 'i>(
         chart.hide(format!("_sfc_out_{step}"), "BOOL");
     }
     for transition in &transitions {
-        chart.hide(format!("_sfc_t{}", transition.id), "BOOL");
+        chart.hide(transition.flag.clone(), "BOOL");
     }
     chart.hide("_sfc_started".into(), "BOOL");
     chart.hide("_sfc_last".into(), "TIME");
@@ -163,11 +172,56 @@ impl<'a, 'i> Chart<'a, 'i> {
         self.out.statements.push(statement);
     }
 
-    fn node(&self, id: u32) -> Result<Node<'a, 'i>> {
+    /// The element `link` starts at, on the chart that `near` is on.
+    fn source(&self, near: Node<'a, 'i>, link: &Link) -> Result<Node<'a, 'i>> {
+        let id = link.from;
         self.nodes
-            .get(&id)
+            .get(&(chart_of(near), id))
             .copied()
             .ok_or_else(|| format!("{}: no step or transition has the local id {id}", self.pou))
+    }
+
+    /// The step that a step or a macro step is entered at, or left at.
+    fn step(&self, node: Node<'a, 'i>, entered: bool) -> Result<Node<'a, 'i>> {
+        if node.tag_name().name() != "macroStep" {
+            return Ok(node);
+        }
+        let inside: Vec<Node> = inside(node)
+            .into_iter()
+            .flat_map(|n| n.children())
+            .collect();
+        let followed: HashSet<u32> = inside
+            .iter()
+            .filter(|n| n.tag_name().name() != "actionBlock")
+            .flat_map(|n| inputs(*n))
+            .map(|link| link.from)
+            .collect();
+        let mut ends = Vec::new();
+        for step in inside {
+            if matches!(step.tag_name().name(), "step" | "macroStep")
+                && (if entered {
+                    inputs(step).is_empty()
+                } else {
+                    !followed.contains(&id(step)?)
+                })
+            {
+                ends.push(step);
+            }
+        }
+        match ends[..] {
+            [step] => self.step(step, entered),
+            _ => Err(format!(
+                "{}, line {}: a macro step needs one step that {}, and has {}",
+                self.pou,
+                line(node),
+                if entered {
+                    "follows nothing"
+                } else {
+                    "nothing follows"
+                },
+                ends.len()
+            )),
+        }
     }
 
     /// The elements tagged `wanted` that lead to `node`, through the lines tagged `through`.
@@ -176,16 +230,18 @@ impl<'a, 'i> Chart<'a, 'i> {
         node: Node<'a, 'i>,
         wanted: &str,
         through: [&str; 2],
-        passed: &mut HashSet<u32>,
-    ) -> Result<Vec<u32>> {
+        passed: &mut HashSet<Key>,
+    ) -> Result<Vec<Node<'a, 'i>>> {
         let mut found = Vec::new();
         for link in inputs(node) {
-            let source = self.node(link.from)?;
+            let source = self.source(node, &link)?;
             let tag = source.tag_name().name();
             if tag == wanted {
-                found.push(link.from);
+                found.push(source);
+            } else if tag == "macroStep" && wanted == "step" {
+                found.push(self.step(source, false)?);
             } else if through.contains(&tag) {
-                if passed.insert(link.from) {
+                if passed.insert(key(source)?) {
                     found.extend(self.before(source, wanted, through, passed)?);
                 }
             } else {
@@ -207,10 +263,10 @@ impl<'a, 'i> Chart<'a, 'i> {
         drawn: &[Node<'a, 'i>],
         steps: &[String],
     ) -> Result<Vec<Transition<'a, 'i>>> {
-        let mut leads: HashMap<u32, Vec<String>> = HashMap::new();
+        let mut leads: HashMap<Key, Vec<String>> = HashMap::new();
         for node in drawn {
             let target = match node.tag_name().name() {
-                "step" => named(*node)?,
+                "step" | "macroStep" => named(self.step(*node, true)?)?,
                 "jumpStep" => {
                     let target = attr(*node, "targetName").unwrap_or("");
                     steps
@@ -233,7 +289,7 @@ impl<'a, 'i> Chart<'a, 'i> {
                 ["selectionConvergence", "simultaneousDivergence"],
                 &mut HashSet::new(),
             )? {
-                let to = leads.entry(transition).or_default();
+                let to = leads.entry(key(transition)?).or_default();
                 if !to.contains(&target) {
                     to.push(target.clone());
                 }
@@ -249,7 +305,7 @@ impl<'a, 'i> Chart<'a, 'i> {
                 ["selectionDivergence", "simultaneousConvergence"],
                 &mut HashSet::new(),
             )? {
-                from.push(named(self.node(step)?)?);
+                from.push(named(step)?);
             }
             if from.is_empty() {
                 return Err(format!(
@@ -265,10 +321,11 @@ impl<'a, 'i> Chart<'a, 'i> {
                 .unwrap_or(u32::MAX);
             transitions.push(Transition {
                 id,
+                flag: format!("_sfc_{}t{id}", scope(*node)),
                 node: *node,
                 rank: (priority, place(*node, "x")),
                 from,
-                to: leads.remove(&id).unwrap_or_default(),
+                to: leads.remove(&key(*node)?).unwrap_or_default(),
             });
         }
         transitions.sort_by(|a, b| {
@@ -286,10 +343,14 @@ impl<'a, 'i> Chart<'a, 'i> {
         &mut self,
         pou: Node<'a, 'i>,
         transitions: &[Transition<'a, 'i>],
-        others: Vec<Node<'a, 'i>>,
+        others: &[Drawn<'a, 'i>],
     ) -> Result<()> {
-        let mut network = network(others.into_iter(), self.pou, "", false)?;
-        network.run()?;
+        let mut networks = HashMap::new();
+        for (chart, scope, nodes) in others {
+            let mut network = network(nodes.iter().copied(), self.pou, scope, false)?;
+            network.run()?;
+            networks.insert(*chart, network);
+        }
         let mut conditions = Vec::new();
         let mut converted: HashSet<String> = HashSet::new();
         for transition in transitions {
@@ -302,9 +363,15 @@ impl<'a, 'i> Chart<'a, 'i> {
             let text = match content.map(|c| (c.tag_name().name(), c)) {
                 Some(("inline", inline)) => match first_element(inline) {
                     Some(st) if st.tag_name().name() == "ST" => expression(&text_of(st)),
+                    Some(list) if list.tag_name().name() == "IL" => {
+                        let name = format!("{}_is", transition.flag);
+                        self.hide(name.clone(), "BOOL");
+                        first = self.condition(list, &name)?;
+                        name
+                    }
                     _ => {
                         return Err(format!(
-                            "{}, line {at}: an inline condition must be ST",
+                            "{}, line {at}: an inline condition must be ST or IL",
                             self.pou
                         ));
                     }
@@ -336,6 +403,17 @@ impl<'a, 'i> Chart<'a, 'i> {
                             }
                             name
                         }
+                        Some(("IL", list)) => {
+                            // Its body goes before every use; its variables are declared once.
+                            let known = self.out.hidden.len();
+                            first = self.condition(list, &name)?;
+                            if converted.insert(name.to_uppercase()) {
+                                self.hide(name.clone(), "BOOL");
+                            } else {
+                                self.out.hidden.truncate(known);
+                            }
+                            name
+                        }
                         Some((other, _)) => {
                             return Err(format!(
                                 "{}: transition {name} is in {other}, which is not supported",
@@ -347,6 +425,9 @@ impl<'a, 'i> Chart<'a, 'i> {
                 Some(("connectionPointIn" | "connection", _)) => {
                     let point = condition.and_then(|c| child(c, "connectionPointIn"));
                     let links = links(point.or(condition));
+                    let network = networks
+                        .get_mut(&chart_of(transition.node))
+                        .ok_or_else(|| format!("{}, line {at}: no chart", self.pou))?;
                     network.wanted.extend(links.iter().map(|l| l.from));
                     let value = network.input(&links)?;
                     both(value.guard, Some(value.text)).unwrap_or_default()
@@ -361,10 +442,15 @@ impl<'a, 'i> Chart<'a, 'i> {
             };
             conditions.push((negate(&text, negated), first));
         }
-        let chart = network.finish();
-        self.out.warnings.extend(chart.warnings);
-        self.out.hidden.extend(chart.hidden);
-        self.out.statements.extend(chart.statements);
+        for network in others
+            .iter()
+            .filter_map(|(chart, ..)| networks.remove(chart))
+        {
+            let chart = network.finish();
+            self.out.warnings.extend(chart.warnings);
+            self.out.hidden.extend(chart.hidden);
+            self.out.statements.extend(chart.statements);
+        }
 
         for (index, (transition, (condition, first))) in
             transitions.iter().zip(conditions).enumerate()
@@ -373,14 +459,14 @@ impl<'a, 'i> Chart<'a, 'i> {
                 transition.from.iter().map(|s| format!("{s}.X")).collect();
             for earlier in &transitions[..index] {
                 if earlier.from.iter().any(|s| transition.from.contains(s)) {
-                    enabled.push(format!("NOT _sfc_t{}", earlier.id));
+                    enabled.push(format!("NOT {}", earlier.flag));
                 }
             }
-            let id = transition.id;
-            self.push(format!("_sfc_t{id} := FALSE;"));
+            let flag = &transition.flag;
+            self.push(format!("{flag} := FALSE;"));
             self.push(format!("IF {} THEN", enabled.join(" AND ")));
             self.out.statements.extend(first);
-            self.push(format!("    _sfc_t{id} := {condition};"));
+            self.push(format!("    {flag} := {condition};"));
             self.push("END_IF;".into());
         }
         Ok(())
@@ -389,10 +475,10 @@ impl<'a, 'i> Chart<'a, 'i> {
     /// Leaves the steps before the transitions that fire, then enters the ones after them.
     fn change(&mut self, steps: &[String], initial: &[String], transitions: &[Transition<'a, 'i>]) {
         let fired = |of: &dyn Fn(&Transition<'a, 'i>) -> bool| {
-            let flags: Vec<String> = transitions
+            let flags: Vec<&str> = transitions
                 .iter()
                 .filter(|t| of(t))
-                .map(|t| format!("_sfc_t{}", t.id))
+                .map(|t| t.flag.as_str())
                 .collect();
             if flags.is_empty() {
                 "FALSE".to_owned()
@@ -422,6 +508,19 @@ impl<'a, 'i> Chart<'a, 'i> {
         self.out.statements.extend(lines);
     }
 
+    /// The statements of a condition in IL, which leave it in `name`.
+    fn condition(&mut self, list: Node<'a, 'i>, name: &str) -> Result<Vec<String>> {
+        let scope = format!("{}_", name.trim_start_matches('_'));
+        self.listed(list, &scope, Exit::Into(name))
+    }
+
+    /// The statements of an IL body of the chart's own.
+    fn listed(&mut self, list: Node<'a, 'i>, scope: &str, exit: Exit<'_>) -> Result<Vec<String>> {
+        let converted = instructions(self.node, list, scope, exit)?;
+        self.out.hidden.extend(converted.hidden);
+        Ok(converted.statements)
+    }
+
     /// The statements of an LD or FBD body of the chart's own.
     fn drawn(&mut self, graphic: Node<'a, 'i>, scope: &str) -> Result<Vec<String>> {
         let converted = graphical(graphic, self.pou, scope, false)?;
@@ -434,6 +533,7 @@ impl<'a, 'i> Chart<'a, 'i> {
         let statements = match body.tag_name().name() {
             "ST" => vec![text_of(body).trim_matches('\n').to_owned()],
             "LD" | "FBD" => self.drawn(body, scope)?,
+            "IL" => self.listed(body, scope, Exit::Body)?,
             other => {
                 return Err(format!(
                     "{}: {what} is in {other}, which is not supported",
@@ -461,7 +561,7 @@ impl<'a, 'i> Chart<'a, 'i> {
         for block in blocks {
             let mut steps = Vec::new();
             for link in inputs(*block) {
-                let step = self.node(link.from)?;
+                let step = self.source(*block, &link)?;
                 if step.tag_name().name() != "step" {
                     return Err(format!(
                         "{}, line {}: an action block must be connected to a step",
@@ -628,6 +728,65 @@ impl<'a, 'i> Chart<'a, 'i> {
         }
         Ok(())
     }
+}
+
+/// The elements of the chart `body`, and of the macro steps on it, to `drawn`; the LD and FBD
+/// of each to `others`.
+fn gather<'a, 'i>(
+    body: Node<'a, 'i>,
+    pou: &str,
+    drawn: &mut Vec<Node<'a, 'i>>,
+    others: &mut Vec<Drawn<'a, 'i>>,
+) -> Result<()> {
+    let (elements, rest): (Vec<Node>, Vec<Node>) = body
+        .children()
+        .filter(|n| n.is_element())
+        .partition(|n| TAGS.contains(&n.tag_name().name()));
+    others.push((Some(body.id()), scope(body), rest));
+    for element in elements {
+        drawn.push(element);
+        if element.tag_name().name() == "macroStep" {
+            let chart = inside(element).ok_or_else(|| {
+                format!(
+                    "{pou}, line {}: a macro step has no chart inside",
+                    line(element)
+                )
+            })?;
+            gather(chart, pou, drawn, others)?;
+        }
+    }
+    Ok(())
+}
+
+/// The chart inside a macro step.
+fn inside<'a, 'i>(macro_step: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
+    child(macro_step, "body")
+        .and_then(first_element)
+        .filter(|chart| chart.tag_name().name() == "SFC")
+}
+
+/// What keeps the hidden names of a chart in a macro step apart from those of the others.
+fn scope(node: Node<'_, '_>) -> String {
+    let mut macros: Vec<String> = node
+        .ancestors()
+        .filter(|n| n.tag_name().name() == "macroStep")
+        .map(
+            |n| match attr(n, "name").filter(|name| is_identifier(name)) {
+                Some(name) => format!("{name}_"),
+                None => format!("m{}_", attr(n, "localId").unwrap_or("")),
+            },
+        )
+        .collect();
+    macros.reverse();
+    macros.concat()
+}
+
+fn chart_of(node: Node<'_, '_>) -> Option<NodeId> {
+    node.parent().map(|chart| chart.id())
+}
+
+fn key(node: Node<'_, '_>) -> Result<Key> {
+    Ok((chart_of(node), id(node)?))
 }
 
 fn id(node: Node<'_, '_>) -> Result<u32> {

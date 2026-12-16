@@ -143,7 +143,7 @@ pub enum TypeDecl {
     },
 }
 
-/// `TASK name(INTERVAL := T#20ms, PRIORITY := 1);` of a configuration.
+/// `TASK name(SINGLE := Start, INTERVAL := T#20ms, PRIORITY := 1);` of a configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Task {
     /// Its name.
@@ -152,6 +152,8 @@ pub struct Task {
     pub interval_ms: Option<i64>,
     /// Its priority, if it states one: 0 is the highest.
     pub priority: Option<i64>,
+    /// The variable whose rising edge runs it.
+    pub single: Option<Expr>,
 }
 
 /// `PROGRAM instance WITH task : type;` of a configuration.

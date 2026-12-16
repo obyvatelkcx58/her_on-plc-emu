@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-16
+
+### Added
+
+- Instruction List (IL), in program files and in PLCopen XML, converted to Structured Text: every operator of the standard with its modifiers, function blocks called with `CAL` or by an input, functions, labels and jumps. `plc-emu check` shows where a mistake is. Before, an IL body from PLCopen XML was left empty with a warning; now it runs.
+- Sequential function charts: macro steps run the chart inside them, and actions, named transitions and conditions may be in IL. Before, a chart with any of these was left empty with a warning; now it runs.
+- Ladder and function block diagrams: a jump goes to its label, forwards or backwards. Before, jumps were left out with a warning; now they count.
+- `GET /api/devices/{name}` shows as `event` whether a program waits for the variable of its task, and `plc-emu check` says so.
+
+### Changed
+
+- A task's `SINGLE` variable counts: the task's programs run once each time the variable goes on, and no longer in every scan. With an `INTERVAL` too, they also run at that interval while the variable is off. The variable may be a global one, a value of the map, a bit or a direct address; `SINGLE := FALSE` is as none. Before, `SINGLE` was read and not used, and an event task of a PLCopen XML project ran in every scan, with a warning.
+
+### Fixed
+
+- A task keeps an `INTERVAL` that is no multiple of the device's scan: it runs at the scan nearest to each of its moments. Before, it ran too often: a task of 50 ms on a scan of 20 ms ran every 40 ms.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added

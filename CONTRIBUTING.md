@@ -8,7 +8,7 @@ See:
 
 ## Purpose
 
-This repository is a PLC emulator: Modbus TCP devices that answer as real controllers do and run their programs, in IEC 61131-3 Structured Text or in ladder and function block diagram from PLCopen XML, so that Modbus masters (SCADA, gateways, data collectors) can be developed and tested without the hardware.
+This repository is a PLC emulator: Modbus TCP devices that answer as real controllers do and run their programs, in IEC 61131-3 Structured Text or Instruction List, or in ladder, function block diagram and sequential function chart from PLCopen XML, so that Modbus masters (SCADA, gateways, data collectors) can be developed and tested without the hardware.
 
 It provides:
 - `crates/plc-emu` - the `plc-emu` command: `run`, `check`, `test`, `probe`, `personalities`, `libraries`, `convert`.
