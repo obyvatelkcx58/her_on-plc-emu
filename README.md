@@ -13,7 +13,7 @@ blocks or a sequential function chart and exported as PLCopen XML, behind a regi
 - **Programs**: Structured Text, run once a scan; ladder (LD), function block diagram (FBD) and
   sequential function chart (SFC) from PLCopen XML, converted to Structured Text.
 - **Register maps** in TOML: Modicon addresses, data types, scale and offset, access, ranges, bit
-  fields, alarms, and arrays of values a line: the cells of a battery, the modules of a rack.
+  fields, alarms, and arrays of values.
 - **Personalities**: generic, Schneider Electric Modicon, Rockwell Logix, GE Fanuc / PACSystems,
   Siemens S7, Beckhoff TwinCAT, CODESYS, OpenPLC: word order, memory, what a gap or a write out of
   range gets, connections, when a request is served, timing, and the processor: a scan takes as
