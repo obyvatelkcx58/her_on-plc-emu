@@ -51,6 +51,7 @@ impl DataType {
     }
 
     /// Whether the value is an integer: bit fields can be taken from it.
+    #[inline]
     pub fn is_integer(self) -> bool {
         !matches!(
             self,
@@ -59,6 +60,7 @@ impl DataType {
     }
 
     /// How many bits a number of the type has: where its bit fields may lie.
+    #[inline]
     pub fn bits(self) -> u16 {
         match self {
             DataType::Int8 | DataType::Uint8 => 8,
@@ -67,6 +69,7 @@ impl DataType {
     }
 
     /// Its name in a register map.
+    #[inline]
     pub fn name(self) -> &'static str {
         match self {
             DataType::Bool => "bool",

@@ -1,0 +1,9 @@
+[advisories]
+# Only reviewed RustSec advisory IDs belong here, e.g. "RUSTSEC-2024-0001".
+ignore = []
+severity_threshold = "high"
+
+[output]
+deny = ["unmaintained"]
+show_tree = false
+quiet = false
