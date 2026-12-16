@@ -3,7 +3,8 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use plc_emu_core::{Answer, Device, EventLog, Personality, RegisterMap, Seconds};
-use plc_emu_modbus::{Endpoint, Options, probe, probe::Outcome, serve};
+use plc_emu_modbus::Endpoint;
+use plc_emu_modbus_tcp::{Options, probe, probe::Outcome, serve};
 use tokio::{net::TcpListener, sync::watch};
 
 const MAP: &str = r#"

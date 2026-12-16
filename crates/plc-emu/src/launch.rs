@@ -1,5 +1,5 @@
 //! A site, running: the thread that scans, a Modbus TCP server for each address its devices
-//! listen at, and the REST API.
+//! listen at, Modbus RTU on each serial line they are on, and the REST API.
 //!
 //! A site started in simulated time has no thread that scans: its time stands still, and its
 //! devices answer with what they hold, until [`Running::advance`] moves it.
@@ -10,9 +10,10 @@
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
+    path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -20,18 +21,25 @@ use std::{
 use anyhow::{Context as _, Result};
 use plc_emu_core::{Comm, Device, Seconds, duration::parse_duration};
 use plc_emu_modbus::Endpoint;
+use plc_emu_modbus_rtu::{Line, Serial};
 use serde::{Deserialize, Deserializer, de::Error as _};
 use tokio::net::TcpListener;
 
-use crate::{api, retain::Keeper, runtime::Runtime, site::Site};
+use crate::{
+    api,
+    link::{self, Link},
+    retain::Keeper,
+    runtime::Runtime,
+    site::Site,
+};
 
 /// Where the servers listen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bind {
     /// At the addresses the site gives.
     AsConfigured,
-    /// At free ports of 127.0.0.1, one for each address the site gives: for tests, which must
-    /// not collide with what else runs.
+    /// At free ports of 127.0.0.1, one for each address the site gives, and at a pseudo-terminal
+    /// for each of its serial ports: for tests, which must not collide with what else runs.
     Ephemeral,
 }
 
@@ -40,8 +48,10 @@ pub enum Bind {
 pub struct Reachable {
     /// Its name.
     pub name: String,
-    /// Where it answers, if it is on the network.
+    /// Where it answers Modbus TCP, if it does.
     pub address: Option<SocketAddr>,
+    /// The serial line on which it answers Modbus RTU, if it does.
+    pub serial: Option<Serial>,
     /// Its unit id.
     pub unit_id: u8,
     /// The device.
@@ -180,6 +190,13 @@ fn pause(wait: Duration, spin: Duration) {
     }
 }
 
+/// A path for a pseudo-terminal that nothing else has.
+fn free_path() -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("plc-emu-{}-{next}", std::process::id()))
+}
+
 /// A running site. Dropping it stops it.
 #[derive(Debug)]
 pub struct Running {
@@ -189,6 +206,8 @@ pub struct Running {
     pub devices: Vec<Reachable>,
     /// Where the REST API listens.
     pub http: Option<SocketAddr>,
+    /// Where the other parts of the site join, if this is its main part.
+    pub link: Option<SocketAddr>,
     /// How much faster than real time the site runs.
     pub time_scale: f64,
     simulated: bool,
@@ -224,9 +243,17 @@ impl Running {
     ) -> Result<Running> {
         let simulated = runtime.is_simulated();
         let mut groups: BTreeMap<SocketAddr, Vec<usize>> = BTreeMap::new();
+        let mut lines: BTreeMap<&str, (&Serial, Vec<usize>)> = BTreeMap::new();
         for (at, station) in runtime.stations.iter().enumerate() {
+            if !station.config.here {
+                continue;
+            }
             if let Some(listen) = station.config.listen {
                 groups.entry(listen).or_default().push(at);
+            }
+            if let Some(serial) = &station.config.serial {
+                let line = lines.entry(&serial.port);
+                line.or_insert((serial, Vec::new())).1.push(at);
             }
         }
         let mut devices: Vec<Reachable> = runtime
@@ -235,40 +262,85 @@ impl Running {
             .map(|s| Reachable {
                 name: s.config.name.clone(),
                 address: None,
+                serial: None,
                 unit_id: s.config.unit_id,
                 device: s.device.clone(),
             })
             .collect();
-        let mut tasks = Vec::new();
-        for (listen, members) in groups {
+        let listen = async |address: SocketAddr| {
             let at = match bind {
-                Bind::AsConfigured => listen,
+                Bind::AsConfigured => address,
                 Bind::Ephemeral => SocketAddr::from(([127, 0, 0, 1], 0)),
             };
             let listener = TcpListener::bind(at)
                 .await
-                .with_context(|| format!("listening at {listen}"))?;
+                .with_context(|| format!("listening at {address}"))?;
             let bound = listener.local_addr()?;
-            let endpoints: Vec<Endpoint> = members
-                .iter()
-                .map(|&member| {
-                    let station = &runtime.stations[member];
-                    devices[member].address = Some(bound);
-                    Endpoint {
-                        unit_id: station.config.unit_id,
-                        device: station.device.clone(),
-                        scans: (!simulated).then(|| station.scans()),
-                    }
-                })
-                .collect();
+            Ok::<_, anyhow::Error>((listener, bound))
+        };
+        let endpoint = |member: usize| {
+            let station = &runtime.stations[member];
+            Endpoint {
+                unit_id: station.config.unit_id,
+                device: station.device.clone(),
+                scans: (!simulated).then(|| station.scans()),
+            }
+        };
+        let mut servers = Vec::new();
+        for (address, members) in groups {
+            let (listener, bound) = listen(address).await?;
+            for &member in &members {
+                devices[member].address = Some(bound);
+            }
+            let endpoints: Vec<Endpoint> = members.into_iter().map(endpoint).collect();
+            servers.push((listener, bound, endpoints));
+        }
+        let mut open = Vec::new();
+        for (configured, members) in lines.into_values() {
+            let serial = match bind {
+                Bind::AsConfigured => configured.clone(),
+                Bind::Ephemeral => configured.clone().on_pseudo_terminal(&free_path()),
+            };
+            let line = Line::open(&serial).with_context(|| format!("opening {configured}"))?;
+            for &member in &members {
+                devices[member].serial = Some(serial.clone());
+            }
+            let endpoints: Vec<Endpoint> = members.into_iter().map(endpoint).collect();
+            open.push((line, serial, endpoints));
+        }
+
+        let runtime = Arc::new(Mutex::new(runtime));
+        let mut tasks = Vec::new();
+        let mut link = None;
+        match &site.link {
+            None => {}
+            Some(Link::Listen(address)) => {
+                let (listener, bound) = listen(*address).await?;
+                link = Some(bound);
+                let shared = Arc::new(link::Shared::new(&runtime));
+                tasks.push(tokio::spawn(link::host(listener, shared)));
+            }
+            // Before the first scan and the first answer: they start from the site's values.
+            Some(Link::Join(address)) => {
+                let shared = Arc::new(link::Shared::new(&runtime));
+                let end = link::join(address, &shared).await;
+                tasks.push(tokio::spawn(link::follow(address.clone(), shared, end)));
+            }
+        }
+        for (listener, bound, endpoints) in servers {
             tasks.push(tokio::spawn(async move {
-                if let Err(error) = plc_emu_modbus::serve(listener, endpoints).await {
+                if let Err(error) = plc_emu_modbus_tcp::serve(listener, endpoints).await {
                     tracing::error!("the Modbus server at {bound} stopped: {error}");
                 }
             }));
         }
-
-        let runtime = Arc::new(Mutex::new(runtime));
+        for (line, serial, endpoints) in open {
+            tasks.push(tokio::spawn(async move {
+                if let Err(error) = line.serve(endpoints).await {
+                    tracing::error!("the serial line {serial} stopped: {error}");
+                }
+            }));
+        }
         // Before the first scan: the programs start from what was kept.
         let keeper = match &site.retain {
             None => None,
@@ -307,14 +379,8 @@ impl Running {
 
         let mut http = None;
         if let Some(address) = site.http {
-            let at = match bind {
-                Bind::AsConfigured => address,
-                Bind::Ephemeral => SocketAddr::from(([127, 0, 0, 1], 0)),
-            };
-            let listener = TcpListener::bind(at)
-                .await
-                .with_context(|| format!("listening at {address}"))?;
-            http = Some(listener.local_addr()?);
+            let (listener, bound) = listen(address).await?;
+            http = Some(bound);
             let state = Arc::new(api::Api {
                 runtime: runtime.clone(),
                 devices: devices.clone(),
@@ -342,6 +408,7 @@ impl Running {
             runtime,
             devices,
             http,
+            link,
             time_scale: site.time_scale,
             simulated,
             stop,

@@ -16,9 +16,10 @@ use plc_emu_st::{Machine, NoHost};
 
 use crate::{
     launch::{Bind, Realtime, Running},
+    link::Link,
     runtime::Runtime,
     scenario,
-    site::Site,
+    site::{self, Site},
     sources::Sources,
 };
 
@@ -26,7 +27,7 @@ use crate::{
 #[command(
     name = "plc-emu",
     version,
-    about = "A PLC emulator: IEC 61131-3 programs, vendor personalities, Modbus TCP"
+    about = "A PLC emulator: IEC 61131-3 programs, vendor personalities, Modbus TCP and RTU"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -42,6 +43,24 @@ enum Command {
         /// Where the REST API listens, instead of what the site says.
         #[arg(long)]
         http: Option<String>,
+        /// Run only these devices, and the rest of the site in other processes, on this host or on
+        /// others: a replicated device's name stands for all its copies. One part of the site,
+        /// the main one, has --link, and every other --join.
+        #[arg(
+            long,
+            value_name = "DEVICE,...",
+            value_delimiter = ',',
+            requires = "part"
+        )]
+        only: Vec<String>,
+        /// Be the main part of the site, which runs the world, and let the others join here, such
+        /// as 0.0.0.0:7084. It has no password: keep it on a network you trust.
+        #[arg(long, value_name = "ADDRESS", group = "part", requires = "only")]
+        link: Option<String>,
+        /// Join the main part of the site, which has --link, at this address, such as
+        /// 10.0.0.1:7084. This part starts once the main one is there.
+        #[arg(long, value_name = "ADDRESS", group = "part", requires = "only")]
+        join: Option<String>,
         /// Run the thread that scans on this CPU alone (Linux).
         #[arg(long, value_name = "N")]
         cpu: Option<usize>,
@@ -193,6 +212,9 @@ async fn run(command: Command) -> Result<ExitCode> {
         Command::Run {
             site,
             http,
+            only,
+            link,
+            join,
             cpu,
             priority,
             spin,
@@ -208,7 +230,18 @@ async fn run(command: Command) -> Result<ExitCode> {
                 spin: Duration::from_secs_f64(spin),
                 lock_memory,
             };
-            serve(&site, http, &realtime).await
+            let link = match (link, join) {
+                (Some(at), _) => Some(Link::Listen(site::address(&at).context("--link")?)),
+                (None, Some(at)) => {
+                    let port = at.rsplit_once(':').map(|(_, port)| port.parse::<u16>());
+                    if !matches!(port, Some(Ok(_))) {
+                        bail!("--join: {at} is not an address such as 10.0.0.1:7084");
+                    }
+                    Some(Link::Join(at))
+                }
+                (None, None) => None,
+            };
+            serve(&site, http, link.map(|link| (only, link)), &realtime).await
         }
         Command::Check { files } => check(&files),
         Command::Probe {
@@ -223,7 +256,7 @@ async fn run(command: Command) -> Result<ExitCode> {
             draft,
         } => {
             let target = target(&address)?;
-            let options = plc_emu_modbus::Options {
+            let options = plc_emu_modbus_tcp::Options {
                 unit,
                 address: register,
                 samples: samples.max(1),
@@ -235,7 +268,7 @@ async fn run(command: Command) -> Result<ExitCode> {
                 connections,
             };
             eprintln!("probing {target}, unit {unit}, with reads only ...");
-            let report = plc_emu_modbus::probe(target, &options).await;
+            let report = plc_emu_modbus_tcp::probe(target, &options).await;
             println!("{report}");
             if let Some(path) = draft {
                 std::fs::write(&path, report.personality())
@@ -369,15 +402,31 @@ fn target(text: &str) -> Result<SocketAddr> {
         .ok_or_else(|| anyhow!("{text} names no address"))
 }
 
-async fn serve(path: &Path, http: Option<String>, realtime: &Realtime) -> Result<ExitCode> {
+async fn serve(
+    path: &Path,
+    http: Option<String>,
+    part: Option<(Vec<String>, Link)>,
+    realtime: &Realtime,
+) -> Result<ExitCode> {
     let mut site = Site::load(path)?;
     if let Some(http) = http {
         site.http = Some(target(&http)?);
     }
+    if let Some((only, link)) = part {
+        site.part(&only, link).context("--only")?;
+    }
     for note in &site.notes {
         tracing::warn!("{note}");
     }
-    let running = Running::start_with(&site, Bind::AsConfigured, realtime).await?;
+    // A part of a site starts once the main one is there: the order to stop may come before.
+    let mut stop = std::pin::pin!(stopped());
+    let running = tokio::select! {
+        running = Running::start_with(&site, Bind::AsConfigured, realtime) => running?,
+        stopped = &mut stop => {
+            stopped?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
     {
         let runtime = running.runtime.lock().unwrap_or_else(|e| e.into_inner());
         for warning in &runtime.warnings {
@@ -394,13 +443,21 @@ async fn serve(path: &Path, http: Option<String>, realtime: &Realtime) -> Result
             }
         );
         for (reach, station) in running.devices.iter().zip(&runtime.stations) {
-            let address = reach.address.map_or("not on the network".to_owned(), |a| {
-                format!("{a} unit {}", reach.unit_id)
-            });
+            if !station.config.here {
+                println!("  {:<16} in another part of the site", reach.name);
+                continue;
+            }
+            let address = reach.address.map(|address| address.to_string());
+            let serial = reach.serial.as_ref().map(|serial| serial.to_string());
+            let places: Vec<String> = address.into_iter().chain(serial).collect();
+            let place = match places.is_empty() {
+                true => "not on the network".to_owned(),
+                false => format!("{} unit {}", places.join(", "), reach.unit_id),
+            };
             println!(
                 "  {:<16} {:<28} {:<18} scan {} ms, {} programs",
                 reach.name,
-                address,
+                place,
                 reach.device.personality().name,
                 station.period_ms(),
                 station.programs().len()
@@ -409,8 +466,11 @@ async fn serve(path: &Path, http: Option<String>, realtime: &Realtime) -> Result
         if let Some(http) = running.http {
             println!("REST API at http://{http}/api/devices");
         }
+        if let Some(link) = running.link {
+            println!("the other parts of the site join at {link}");
+        }
     }
-    stopped().await?;
+    stop.await?;
     println!("stopping");
     drop(running);
     Ok(ExitCode::SUCCESS)

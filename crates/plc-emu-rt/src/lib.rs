@@ -1,7 +1,7 @@
 //! Real-time settings for the thread that scans, on Linux: a CPU of its own ([`pin`]), the
 //! real-time policy `SCHED_FIFO` ([`fifo`]) and the process's memory kept in RAM
-//! ([`lock_memory`]). The only crate of the emulator with unsafe code: the calls to the C library
-//! that make them. On other systems each setting says it is not supported.
+//! ([`lock_memory`]). The calls to the C library that make them are unsafe code. On other systems
+//! each setting says it is not supported.
 //!
 //! None of them makes a kernel that is not a real-time one deterministic: they make a scan start
 //! within tens of microseconds of its moment while the host is idle, and keep it near there while
@@ -117,7 +117,7 @@ mod sys {
     }
 
     /// The limit of locked memory, in bytes; nothing when there is none.
-    pub fn memlock_limit() -> io::Result<Option<u64>> {
+    pub fn memlock_limit() -> io::Result<Option<libc::rlim_t>> {
         let mut limit = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,

@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-12-16
+
+### Added
+
+- Modbus RTU: a device with `serial = { port = "/dev/ttyUSB0" }` answers on a serial line, beside `listen` or in its place, as it does over TCP. Devices that name the same port share its line. The port `pty:PATH` is a pseudo-terminal, which a master on the same host opens at PATH: no hardware is needed. Scenario tests run over RTU too, on pseudo-terminals. See "Serial lines" in the README.
+- `GET /api/devices` shows as `serial` the serial line a device is on.
+- A site in parts: a site can run in several processes, on one host or on more, each with some of its devices. `plc-emu run SITE --only DEVICE,... --link ADDRESS` is the main part, which runs the world, and `--only DEVICE,... --join ADDRESS` another one. The devices still read each other's values and the world's variables by name, so the site, its maps and its programs need no change. Without these options one process runs the whole site, as before. See "A site in parts" in the README.
+- `GET /api/devices` shows with `here` whether a device runs in the part of the site it asks.
+
+### Changed
+
+- The crate `plc-emu-modbus` keeps what a device answers, and its Modbus TCP server and the probe are in the new crate `plc-emu-modbus-tcp`. Modbus RTU is in the new crate `plc-emu-modbus-rtu`, on the `tokio-serial` crate.
+
+### Fixed
+
+- The emulator builds for 32-bit systems again, such as `armv7-unknown-linux-gnueabihf`.
+
 ## [0.9.0] - 2026-12-16
 
 ### Added

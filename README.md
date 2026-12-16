@@ -1,7 +1,7 @@
 # her_on-plc-emu
 
-A PLC emulator for testing Modbus TCP masters (SCADA, gateways, data collectors) against devices
-that answer the way real controllers do.
+A PLC emulator for testing Modbus masters (SCADA, gateways, data collectors), over TCP and over
+serial lines, against devices that answer the way real controllers do.
 
 A plain Modbus simulator answers whatever it is asked. A controller does not: it refuses an address
 its memory does not have, has a word order of its own, serves requests between two scans of its
@@ -19,6 +19,8 @@ register map, with the "personality" of a family of controllers on the wire.
   Siemens S7, Beckhoff TwinCAT, CODESYS, OpenPLC: word order, memory, what a gap or a write out of
   range gets, connections, when a request is served, timing, and the processor: a scan takes as
   long as it would on the real one.
+- **Modbus TCP and RTU**: a device listens at an address, or is on a serial line, of a real port or
+  of a pseudo-terminal that needs no hardware.
 - **A world**: programs that simulate the process the devices control, and that tests move.
 - **Scenario tests** in TOML, run through Modbus as a master would, in real time or in a
   simulated one, in which minutes of a process take a moment and every run goes the same way.
@@ -31,11 +33,13 @@ register map, with the "personality" of a family of controllers on the wire.
   - [Contents](#contents)
   - [Quick start](#quick-start)
   - [Sites](#sites)
+  - [Serial lines](#serial-lines)
   - [Register maps](#register-maps)
   - [Programs](#programs)
   - [Personalities](#personalities)
   - [Timing and the probe](#timing-and-the-probe)
 - [Real time](#real-time)
+  - [A site in parts](#a-site-in-parts)
   - [Scenario tests](#scenario-tests)
   - [REST API](#rest-api)
   - [The example](#the-example)
@@ -61,7 +65,7 @@ The commands:
 
 | Command | What it does |
 | --- | --- |
-| `plc-emu run SITE` | Runs a site: its devices on the network, their programs, the world, the REST API; `--cpu`, `--priority`, `--spin` and `--lock-memory` set its scans for [real time](#real-time) |
+| `plc-emu run SITE` | Runs a site: its devices on the network, their programs, the world, the REST API; `--cpu`, `--priority`, `--spin` and `--lock-memory` set its scans for [real time](#real-time); `--only` with `--link` or `--join` runs [a part of it](#a-site-in-parts) |
 | `plc-emu check FILE...` | Reads a site, or program files (`.st`, PLCopen `.xml`), and says what is wrong; runs nothing |
 | `plc-emu test SCENARIO...` | Runs scenario tests, each against its site on free ports; `--time simulated` or `--time real` runs them all so; `--report FILE` writes how it went as JSON |
 | `plc-emu probe ADDRESS` | Measures a real controller with reads only (functions 1, 2, 3, 4, 17 and 43) |
@@ -90,7 +94,9 @@ scan = "100ms"
 
 [[devices]]
 name = "plc"
-listen = "0.0.0.0:5020"           # left out, the device is not on the network
+listen = "0.0.0.0:5020"           # Modbus TCP
+serial = { port = "/dev/ttyUSB0" }   # Modbus RTU, beside listen or in its place: see Serial lines;
+                                  # without the two the device is not on the network
 unit_id = 1
 personality = "schneider-modicon" # a built-in one, or a file
 maps = ["maps/plc.toml"]
@@ -109,6 +115,47 @@ on_fault = "stop"                 # a program error stops the device (stop), or 
 A replicated device is one program for all its copies; `EMU_INDEX` tells a copy which it is. The
 copies share an address and differ by unit id, as devices behind a gateway do, or take a port
 each with `replicate_by = "port"`.
+
+## Serial lines
+
+A device with `serial` answers Modbus RTU. Devices that name the same port share its line, each
+with a unit id of its own, as on an RS-485 bus:
+
+```toml
+[[devices]]
+name = "drive"
+serial = { port = "/dev/ttyUSB0", baud = 9600, parity = "none", stop_bits = 1 }
+unit_id = 11
+replicate = 3                     # unit ids 11, 12 and 13 on one line
+```
+
+Only `port` is a must. What is left out is as the Modbus specification has it: 19200 baud, `even`
+parity (or `odd`, or `none`), and 1 stop bit, 2 without parity.
+
+The maps, the programs and the personality do what they do over TCP, but for what a serial line has
+no place for: a device answers to its own unit id alone, whatever its personality says of others,
+and `connections` does not count. A write to unit id 0 reaches every device of the line, and none
+answers it. A request with a wrong CRC gets no answer.
+
+**Without hardware.** The port `pty:PATH` is a pseudo-terminal, which the emulator makes when it
+starts: a master on the same host opens PATH (relative to the site's file) as it would a serial
+port. An answer takes as long as it would on a wire of that baud rate. There is no parity bit, and
+some masters, those in Python among them, cannot open a pseudo-terminal with one: let them use
+none, whatever the site says. Windows has no pseudo-terminals.
+
+```toml
+serial = { port = "pty:run/bus" }
+```
+
+**On a real port.** The emulator needs the right to open it, on most Linux systems the group
+`dialout`, and takes it for itself alone. In Docker give the container the port and its group:
+`--device /dev/ttyUSB0 --group-add $(stat -c %g /dev/ttyUSB0)`. An RS-485 adapter has to turn from
+hearing to sending by itself, as those on USB do, and must not give the emulator its own answers
+back: turn its echo off. When an adapter is pulled out, the log says so, the devices of its line
+answer no more and the rest of the site goes on; start the emulator again once it is back.
+
+A [scenario](#scenario-tests) puts each line on a pseudo-terminal of its own, so a test needs no
+hardware and does not touch any, and asks a device that has no `listen` over RTU.
 
 ## Register maps
 
@@ -486,8 +533,62 @@ test a master's timing against a controller.
 The scans of every device of a site, and of its world, run one after another on the one thread,
 in the same order every time. That keeps the values that devices read of each other consistent,
 and a scenario in simulated time identical from run to run. A site whose scans take longer in
-total than its shortest cycle shows overruns. Split it into sites of their own, each in its own
-process and on its own CPU.
+total than its shortest cycle shows overruns. Devices that have nothing to do with each other go
+into sites of their own, each in its own process. Those that read each other's values stay in one
+site, which runs [in parts](#a-site-in-parts).
+
+## A site in parts
+
+A site can run in several processes, on one host or on more, each with some of its devices. The
+site file, the maps and the programs stay as they are: the command line says which part a process
+is. Without these options one process runs the whole site.
+
+```bash
+plc-emu run site.toml --only station,flowmeter,vent --link 0.0.0.0:7084         # the main part
+plc-emu run site.toml --only pump --join 10.0.0.1:7084 --http 127.0.0.1:8081    # another one
+```
+
+| Option | What it does |
+| --- | --- |
+| `--only DEVICE,...` | Runs these devices and no other. The name of a replicated device stands for all its copies, `pump-2` for one of them |
+| `--link ADDRESS` | Makes this the main part: it runs the world, and the others join it here |
+| `--join ADDRESS` | Joins the main part at this address, with the devices named. There can be several such parts |
+
+Every part reads the same site file, and puts its own devices on the network. It holds the values
+of the others too, and the world's global variables, so a program reads `PUMP_1.speed` as if the
+pump ran beside it. A change is in the next part within 20 ms and the time the network takes;
+between two parts that joined it goes through the main one, and takes twice that.
+
+- A part that joins waits for the main one, and starts with the values it has. Either may stop
+  and come back at any time. Meanwhile the values of its devices stay as they were.
+  `GET /api/events` says who joined and who went.
+- Each part scans on a clock of its own. A change from another part may come after the scan of one
+  device and before that of the next: they act on it a scan apart, as devices on a network do,
+  and not in the same cycle as in one process.
+- A value that two parts change at the same moment is, of a device, what the part that runs the
+  device made it, and of the world, what the main part did.
+- `GET /api/devices` says with `here` which devices run in the part it asks. Values can be set at
+  any part. To stop, restart, force or disturb a device, or to set a variable of its programs, ask
+  the part that runs it. The world's variables are set at the main part. Any other part answers
+  409.
+- Every part has a REST API of its own, and its own settings for [real time](#real-time). On one
+  host, give each its own address with `--http`, and its own CPU with `--cpu`.
+- The parts run the same version of the emulator, from the same files. One that does not fit is
+  turned away, and both log why.
+- The link has no password: keep it on a network you trust.
+- The devices of one [serial port](#serial-lines), or of one pseudo-terminal, run in one part: a
+  host opens a port once.
+- A site with `retain` does not run in parts, nor do scenario tests.
+
+```yaml
+services:
+  main:
+    image: IMAGE
+    command: ["run", "/app/site.toml", "--only", "station,flowmeter,vent", "--link", "0.0.0.0:7084"]
+  pumps:
+    image: IMAGE
+    command: ["run", "/app/site.toml", "--only", "pump", "--join", "main:7084"]
+```
 
 ## Scenario tests
 
@@ -597,7 +698,7 @@ parameters and request bodies are exact; responses are described, with examples.
 | Method and path | What it does |
 | --- | --- |
 | `GET /api/health` | The site's name, uptime and devices |
-| `GET /api/devices` | Every device: address, personality, scan, state, counters, the time of its last scan on the emulator and on the hardware, how late its scans start (`late_us`, `max_late_us`, `mean_late_us`, `overruns`) |
+| `GET /api/devices` | Every device: address, serial line, personality, scan, state, counters, the time of its last scan on the emulator and on the hardware, how late its scans start (`late_us`, `max_late_us`, `mean_late_us`, `overruns`), and `here`, whether it runs in this [part of the site](#a-site-in-parts) |
 | `GET /api/devices/{name}` | One device, with its programs, the notes on its maps, its timing, clock and hardware, and the instructions of its last scan |
 | `GET /api/devices/{name}/points` | The values of its maps, in engineering units; a string's, its text; an array's, each element as `name[3]` |
 | `PUT /api/devices/{name}/points/{point}` | `{"value": 12.5}`, or a string's `{"value": "text"}`, sets a value as its program would; `{"force": 12.5}` forces it, `{"force": null}` releases it |
@@ -640,12 +741,16 @@ clone, `make pre-commit-install` installs the hooks of `.pre-commit-config.yaml`
 | `plc-emu-core` | Memory, register maps, the codec, personalities, the device |
 | `plc-emu-st` | Structured Text: the parser and the interpreter; Instruction List to Structured Text |
 | `plc-emu-plcopen` | PLCopen XML (ladder, FBD, SFC, IL, ST) to Structured Text |
-| `plc-emu-modbus` | The Modbus TCP server and the probe |
-| `plc-emu-rt` | The real-time settings of the thread that scans; the only crate with unsafe code |
+| `plc-emu-modbus` | What a device answers to a Modbus request, over TCP and RTU alike |
+| `plc-emu-modbus-tcp` | The Modbus TCP server and the probe |
+| `plc-emu-modbus-rtu` | Modbus RTU: serial ports and pseudo-terminals |
+| `plc-emu-rt` | The real-time settings of the thread that scans |
 | `plc-emu` | Sites, the runtime, scenario tests, the REST API and the command line |
 
-The dependencies: tokio, tokio-modbus, axum, clap, serde, serde_json, toml, thiserror, anyhow,
-tracing, tracing-subscriber, roxmltree, libc, utoipa and utoipa-axum.
+Only `plc-emu-rt` and `plc-emu-modbus-rtu` have unsafe code, the calls to the C library.
+
+The dependencies: tokio, tokio-modbus, tokio-serial, axum, clap, serde, serde_json, toml,
+thiserror, anyhow, tracing, tracing-subscriber, roxmltree, libc, utoipa and utoipa-axum.
 
 A project that keeps its own sites in a repository of its own can ship the emulator under its own
 name. It needs a binary crate with `plc-emu` as a dependency (by path, or git) whose `main` runs

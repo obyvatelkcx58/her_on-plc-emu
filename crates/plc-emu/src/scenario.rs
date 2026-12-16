@@ -116,7 +116,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio_modbus::{
     Slave,
-    client::{Context, Reader as _, Writer as _, tcp},
+    client::{Context, Reader as _, Writer as _, rtu, tcp},
 };
 
 use crate::{
@@ -560,13 +560,19 @@ impl Run<'_> {
             .running
             .device(device)
             .ok_or_else(|| anyhow!("there is no device {device}"))?;
-        let address = reach
-            .address
-            .ok_or_else(|| anyhow!("{device} is not on the network: it has no listen"))?;
         if !self.clients.contains_key(device) {
-            let context = tcp::connect_slave(address, Slave(reach.unit_id))
-                .await
-                .with_context(|| format!("connecting to {device}"))?;
+            let slave = Slave(reach.unit_id);
+            let context = match (reach.address, &reach.serial) {
+                (Some(address), _) => tcp::connect_slave(address, slave).await,
+                (None, Some(serial)) => {
+                    let port = serial.connect();
+                    port.map(|port| rtu::attach_slave(port, slave))
+                }
+                (None, None) => {
+                    bail!("{device} is not on the network: it has no listen and no serial")
+                }
+            };
+            let context = context.with_context(|| format!("connecting to {device}"))?;
             self.clients.insert(device.to_owned(), context);
         }
         Ok(self.clients.get_mut(device).expect("just put in"))

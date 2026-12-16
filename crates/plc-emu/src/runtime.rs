@@ -918,8 +918,9 @@ impl Runtime {
                             machine,
                             bindings,
                             period_ms,
-                            next_ms: 0.0,
-                            running: true,
+                            // In a part that does not run it, it is never due.
+                            next_ms: if config.here { 0.0 } else { f64::INFINITY },
+                            running: config.here,
                             fault: None,
                             scans: 0,
                             late: Lateness::default(),
@@ -947,8 +948,10 @@ impl Runtime {
             let (machine, bindings) = built.map_or((None, Vec::new()), |(m, b)| (Some(m), b));
             let programs = machine.as_ref().map(Machine::programs).unwrap_or_default();
             let period_ms = period(config.scan, &programs, config.personality.scan.0);
-            // Devices do not start in step: each at its own moment of its first period.
-            let next_ms = rng.unit() * period_ms;
+            // Devices do not start in step: each at its own moment of its first period. One that
+            // runs in another part of the site is never due here.
+            let start = rng.unit() * period_ms;
+            let next_ms = if config.here { start } else { f64::INFINITY };
             stations.push(Station {
                 config: config.clone(),
                 device: directory.devices[at].clone(),
@@ -1342,13 +1345,33 @@ impl Runtime {
         Ok(sources.warnings)
     }
 
-    /// A device's program variables, or the world's when `at` is `None`.
+    /// A device's program variables, or the world's when `at` is `None`: only the global ones in
+    /// a part of the site that does not run it.
     pub fn variables(&self, at: Option<usize>) -> Vec<(String, Value)> {
+        if at.is_none() && !self.runs_here(at) {
+            return self.world_globals();
+        }
         let machine = match at {
             Some(at) => self.stations[at].machine.as_ref(),
             None => self.world.as_ref().map(|w| &w.machine),
         };
         machine.map(Machine::variables).unwrap_or_default()
+    }
+
+    /// Whether a device runs in this part of the site, or the world when `at` is `None`.
+    pub fn runs_here(&self, at: Option<usize>) -> bool {
+        match at {
+            Some(at) => self.stations[at].config.here,
+            None => self.world.as_ref().is_none_or(|w| w.config.here),
+        }
+    }
+
+    /// The world's global variables, named as [`Runtime::variables`] names them.
+    pub fn world_globals(&self) -> Vec<(String, Value)> {
+        self.world
+            .as_ref()
+            .map(|w| w.machine.global_variables())
+            .unwrap_or_default()
     }
 
     /// The variables a device's programs keep through a warm restart, or the world's when `at`

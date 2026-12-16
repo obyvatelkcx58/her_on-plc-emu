@@ -969,6 +969,11 @@ impl Image<'_> {
         Ok(())
     }
 
+    /// The raw cell at `register` of `area`.
+    pub fn word(&self, area: Area, register: u16) -> u16 {
+        self.state.memory.get(area, register)
+    }
+
     /// `count` raw cells of `area` from `register`.
     pub fn words(&self, area: Area, register: u16, count: u16) -> Vec<u16> {
         self.state.memory.read(area, register, count)

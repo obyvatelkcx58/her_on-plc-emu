@@ -1,6 +1,6 @@
 [package]
 name = "plc-emu-modbus"
-description = "The emulator's Modbus TCP frontend, and a read-only probe that fingerprints a real controller"
+description = "What an emulated device answers to a Modbus request, over TCP and on a serial line alike"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,7 +12,6 @@ publish.workspace = true
 plc-emu-core.workspace = true
 tokio.workspace = true
 tokio-modbus.workspace = true
-tracing.workspace = true
 
 [lints]
 workspace = true

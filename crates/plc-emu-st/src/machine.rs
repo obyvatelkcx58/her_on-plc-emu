@@ -2586,16 +2586,22 @@ impl Machine {
         }
     }
 
-    /// Every variable with its value: global ones by name, a program's as `Program.name`,
-    /// members and elements as `Program.timer.Q` and `Program.table[3]`. Variables located at
-    /// direct addresses are the host's and are not listed.
-    pub fn variables(&self) -> Vec<(String, Value)> {
+    /// The global variables with their values, named as [`Machine::variables`] names them.
+    pub fn global_variables(&self) -> Vec<(String, Value)> {
         let mut out = Vec::new();
         for (var, value) in self.code.globals.iter().zip(&self.globals) {
             if var.ext.is_none() {
                 self.flatten(&var.label, &var.ty, value, &mut out);
             }
         }
+        out
+    }
+
+    /// Every variable with its value: global ones by name, a program's as `Program.name`,
+    /// members and elements as `Program.timer.Q` and `Program.table[3]`. Variables located at
+    /// direct addresses are the host's and are not listed.
+    pub fn variables(&self) -> Vec<(String, Value)> {
+        let mut out = self.global_variables();
         for program in &self.programs {
             for (var, value) in self.code.pous[program.pou].vars.iter().zip(&program.frame) {
                 if var.ext.is_none() {

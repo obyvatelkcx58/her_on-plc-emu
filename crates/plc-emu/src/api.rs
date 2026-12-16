@@ -5,7 +5,7 @@
 //! | Method and path | What it does |
 //! | --- | --- |
 //! | `GET /api/health` | The site's name, uptime and devices, and how late the world's scans start |
-//! | `GET /api/devices` | Every device: address, personality, scan, state, counters, how late its scans start (`late_us`, `max_late_us`, `mean_late_us`, and `overruns`: the scans so late that a cycle was left out) |
+//! | `GET /api/devices` | Every device: address, serial line, personality, scan, state, counters, how late its scans start (`late_us`, `max_late_us`, `mean_late_us`, and `overruns`: the scans so late that a cycle was left out); `here`: whether it runs in this part of the site |
 //! | `GET /api/devices/{name}` | One device, with its programs and the notes on its maps |
 //! | `GET /api/devices/{name}/points` | The values of its maps, in engineering units; a string's, its text; an array's, each element as `name[3]` |
 //! | `PUT /api/devices/{name}/points/{point}` | `{"value": 12.5}` (`{"value": "text"}` for a string) sets a value as its program would; `{"force": 12.5}` forces it, `{"force": null}` releases it |
@@ -70,6 +70,19 @@ impl Api {
             .iter()
             .position(|d| site::fold(&d.name) == folded)
             .ok_or_else(|| not_found(format!("device {name}")))
+    }
+
+    /// Refuses what only the part of the site that runs a device can do, or the world when `at`
+    /// is `None`.
+    fn must_run_here(&self, at: Option<usize>) -> Result<(), (StatusCode, String)> {
+        if self.runtime().runs_here(at) {
+            return Ok(());
+        }
+        let name = at.map_or("the world", |at| &self.devices[at].name);
+        Err((
+            StatusCode::CONFLICT,
+            format!("{name} runs in another part of the site: ask that one"),
+        ))
     }
 }
 
@@ -173,6 +186,8 @@ fn summary(api: &Api, at: usize, runtime: &Runtime) -> Json_ {
         "description": station.config.description,
         "personality": device.personality().name,
         "address": reach.address.map(|a| a.to_string()),
+        "serial": reach.serial.as_ref().map(|s| s.to_string()),
+        "here": station.config.here,
         "unit_id": reach.unit_id,
         "running": device.running(),
         "fault": station.fault,
@@ -235,9 +250,10 @@ async fn health(State(api): State<Arc<Api>>) -> Reply {
 
 /// Every device.
 ///
-/// Its address, personality, scan, state and counters, the time of its last scan on the emulator
+/// Its address, serial line, personality, scan, state and counters, the time of its last scan on the emulator
 /// and on the hardware, and how late its scans start (`late_us`, `max_late_us`, `mean_late_us`,
-/// and `overruns`: the scans so late that a cycle was left out).
+/// and `overruns`: the scans so late that a cycle was left out). `here` is false for one that
+/// runs in another part of the site: only its values are known here.
 #[utoipa::path(get, path = "/api/devices", tag = "devices", responses(
     (status = 200, description = "The devices, in the order of the site", body = [Object])
 ))]
@@ -318,6 +334,7 @@ async fn points(State(api): State<Arc<Api>>, Path(name): Path<String>) -> Reply 
         (status = 200, description = "The value now", body = Object, example = json!({"name": "flowSet", "value": 12.5})),
         (status = 400, description = "Not a value this point takes"),
         (status = 404, description = "There is no such device or value"),
+        (status = 409, description = "To force it: the device runs in another part of the site"),
     )
 )]
 async fn set_point(
@@ -336,6 +353,7 @@ async fn set_point(
             .or_else(|| v.as_bool().map(|b| f64::from(u8::from(b))))
     };
     if let Some(force) = body.get("force") {
+        api.must_run_here(Some(at))?;
         if let DataType::String(_) = device.tags()[tag].data_type {
             return Err(bad("a string cannot be forced"));
         }
@@ -430,6 +448,7 @@ struct Poke {
 }
 
 fn do_poke(api: &Api, at: Option<usize>, poke: &Poke) -> Reply {
+    api.must_run_here(at)?;
     let value = from_json(&poke.value).map_err(bad)?;
     let mut runtime = api.runtime();
     runtime.poke(at, &poke.path, value).map_err(bad)?;
@@ -444,6 +463,7 @@ fn do_poke(api: &Api, at: Option<usize>, poke: &Poke) -> Reply {
         (status = 200, description = "The variable now", body = Object, example = json!({"path": "Main.mode", "value": 2})),
         (status = 400, description = "There is no such variable, or it does not take the value"),
         (status = 404, description = "There is no such device"),
+        (status = 409, description = "The device runs in another part of the site"),
     )
 )]
 async fn poke(
@@ -459,6 +479,7 @@ async fn poke(
 #[utoipa::path(put, path = "/api/world/variables", tag = "world", request_body = Poke, responses(
     (status = 200, description = "The variable now", body = Object, example = json!({"path": "Tank.inflow", "value": 12.5})),
     (status = 400, description = "There is no such variable, or it does not take the value"),
+    (status = 409, description = "The world runs in the main part of the site"),
 ))]
 async fn world_poke(State(api): State<Arc<Api>>, Json(body): Json<Poke>) -> Reply {
     do_poke(&api, None, &body)
@@ -474,6 +495,7 @@ async fn world_poke(State(api): State<Arc<Api>>, Json(body): Json<Poke>) -> Repl
         (status = 200, description = "How it communicates now", body = Object, example = json!({"comm": "exception 06"})),
         (status = 400, description = "Not a mode"),
         (status = 404, description = "There is no such device"),
+        (status = 409, description = "The device runs in another part of the site"),
     )
 )]
 async fn comm(
@@ -482,6 +504,7 @@ async fn comm(
     Json(body): Json<CommChange>,
 ) -> Reply {
     let at = api.find(&name)?;
+    api.must_run_here(Some(at))?;
     let comm = api.devices[at].disturb(&body).map_err(bad)?;
     Ok(Json(json!({ "comm": comm.to_string() })))
 }
@@ -498,6 +521,7 @@ async fn comm(
         (status = 200, description = "The device, and the warnings of a reload", body = Object),
         (status = 400, description = "The files do not load"),
         (status = 404, description = "There is no such device or action"),
+        (status = 409, description = "The device runs in another part of the site"),
     )
 )]
 async fn action(
@@ -505,6 +529,7 @@ async fn action(
     Path((name, action)): Path<(String, String)>,
 ) -> Reply {
     let at = api.find(&name)?;
+    api.must_run_here(Some(at))?;
     let mut runtime = api.runtime();
     let mut warnings = Vec::new();
     match action.as_str() {
@@ -550,6 +575,79 @@ async fn events(State(api): State<Arc<Api>>, Query(since): Query<Since>) -> Repl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{link::Link, site::Site};
+
+    #[tokio::test]
+    async fn a_part_refuses_what_another_one_has_to_do() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/pumping/site.toml"
+        );
+        let mut site = Site::load(path.as_ref()).unwrap();
+        site.part(&["pump".into()], Link::Join("main:7084".into()))
+            .unwrap();
+        let runtime = Runtime::build(&site).unwrap();
+        let devices = runtime.stations.iter().map(|station| Reachable {
+            name: station.config.name.clone(),
+            address: station.config.listen,
+            serial: None,
+            unit_id: station.config.unit_id,
+            device: station.device.clone(),
+        });
+        let api = Arc::new(Api {
+            devices: devices.collect(),
+            runtime: Arc::new(Mutex::new(runtime)),
+            site: site.name,
+        });
+
+        let act = async |name: &str, what: &str| {
+            let path = Path((name.to_owned(), what.to_owned()));
+            action(State(api.clone()), path).await.map_err(|e| e.0)
+        };
+        assert!(act("pump-1", "reset").await.is_ok());
+        // It would put the initial values in the place of those the station has over there.
+        assert_eq!(act("station", "reset").await.unwrap_err(), 409);
+
+        let put = async |name: &str, point: &str, body: Json_| {
+            let path = Path((name.to_owned(), point.to_owned()));
+            set_point(State(api.clone()), path, Json(body))
+                .await
+                .map_err(|e| e.0)
+        };
+        assert!(
+            put("station", "flowSet", json!({"value": 100}))
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            put("station", "flowSet", json!({"force": 100}))
+                .await
+                .unwrap_err(),
+            409
+        );
+        assert!(
+            put("pump-1", "speedSet", json!({"force": 100}))
+                .await
+                .is_ok()
+        );
+
+        let poke = Poke {
+            path: "DRIVE_FAULT".into(),
+            value: json!(1),
+        };
+        let (status, why) = world_poke(State(api.clone()), Json(poke))
+            .await
+            .unwrap_err();
+        assert_eq!(status, 409);
+        assert_eq!(
+            why,
+            "the world runs in another part of the site: ask that one"
+        );
+        // Nor does it show the variables it does not share, which stand still here.
+        let held = api.runtime().variables(None);
+        assert!(held.iter().any(|(name, _)| name == "DRIVE_FAULT"));
+        assert!(!held.iter().any(|(name, _)| name.contains('.')), "{held:?}");
+    }
 
     #[test]
     fn every_route_is_described() {

@@ -11,7 +11,8 @@ use plc_emu_core::{
     Answer, Comm, Device, EventLog, Personality, RegisterMap, Seconds,
     personality::{Overflow, UnitIdPolicy, UnknownUnit},
 };
-use plc_emu_modbus::{Endpoint, serve};
+use plc_emu_modbus::Endpoint;
+use plc_emu_modbus_tcp::serve;
 use tokio::{net::TcpListener, sync::watch, time::timeout};
 use tokio_modbus::{
     ExceptionCode, Request, Response, Slave,

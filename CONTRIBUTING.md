@@ -8,11 +8,11 @@ See:
 
 ## Purpose
 
-This repository is a PLC emulator: Modbus TCP devices that answer as real controllers do and run their programs, in IEC 61131-3 Structured Text or Instruction List, or in ladder, function block diagram and sequential function chart from PLCopen XML, so that Modbus masters (SCADA, gateways, data collectors) can be developed and tested without the hardware.
+This repository is a PLC emulator: Modbus devices, on TCP and on serial lines, that answer as real controllers do and run their programs, in IEC 61131-3 Structured Text or Instruction List, or in ladder, function block diagram and sequential function chart from PLCopen XML, so that Modbus masters (SCADA, gateways, data collectors) can be developed and tested without the hardware.
 
 It provides:
 - `crates/plc-emu` - the `plc-emu` command: `run`, `check`, `test`, `probe`, `personalities`, `libraries`, `convert`.
-- `crates/plc-emu-core`, `plc-emu-st`, `plc-emu-plcopen`, `plc-emu-modbus`, `plc-emu-rt` - the device, Structured Text, PLCopen XML, the Modbus TCP server and the real-time settings of the scan thread (see the crate table of `README.md`).
+- `crates/plc-emu-core`, `plc-emu-st`, `plc-emu-plcopen`, `plc-emu-modbus`, `plc-emu-modbus-tcp`, `plc-emu-modbus-rtu`, `plc-emu-rt` - the device, Structured Text, PLCopen XML, Modbus and its two frontends, and the real-time settings of the scan thread (see the crate table of `README.md`).
 - `personalities/` - the built-in personalities, one TOML file per family of controllers.
 - `st/` - the built-in libraries of function blocks (`lib:control`).
 - `examples/` - sites to learn from, with their scenario tests: `cargo test` runs them.

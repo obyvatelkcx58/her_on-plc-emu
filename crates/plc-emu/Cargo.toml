@@ -1,6 +1,6 @@
 [package]
 name = "plc-emu"
-description = "A PLC emulator: Structured Text programs, vendor personalities, Modbus TCP"
+description = "A PLC emulator: Structured Text programs, vendor personalities, Modbus TCP and RTU"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,6 +18,8 @@ path = "src/main.rs"
 [dependencies]
 plc-emu-core.workspace = true
 plc-emu-modbus.workspace = true
+plc-emu-modbus-rtu.workspace = true
+plc-emu-modbus-tcp.workspace = true
 plc-emu-plcopen.workspace = true
 plc-emu-rt.workspace = true
 plc-emu-st.workspace = true

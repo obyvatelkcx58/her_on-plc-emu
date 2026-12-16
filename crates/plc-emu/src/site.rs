@@ -18,7 +18,14 @@
 //!
 //! [[devices]]
 //! name = "plc"
-//! listen = "0.0.0.0:5020"           # left out, the device is not on the network
+//! listen = "0.0.0.0:5020"           # Modbus TCP
+//! serial = { port = "/dev/ttyUSB0", baud = 19200, parity = "even", stop_bits = 1 }
+//!                                   # Modbus RTU, beside listen or in its place; without the two
+//!                                   # the device is not on the network. The devices of one port
+//!                                   # share its line. All but the port may be left out: these are
+//!                                   # the defaults, 2 stop bits where parity is "none". The port
+//!                                   # "pty:line" is a pseudo-terminal, which a master on this
+//!                                   # host opens at the path line
 //! unit_id = 1
 //! personality = "schneider-modicon" # a built-in one, or a file
 //! maps = ["maps/plc.toml"]
@@ -36,17 +43,18 @@
 //! ```
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     net::{SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use plc_emu_core::{Access, Personality, RegisterMap, Scalar, Seconds};
+use plc_emu_modbus_rtu::Serial;
 use plc_emu_st::Value;
 use serde::Deserialize;
 
-use crate::sources::program_path;
+use crate::{link::Link, sources::program_path};
 
 /// What a program error does to a device.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -100,6 +108,7 @@ struct RawDevice {
     #[serde(default)]
     description: String,
     listen: Option<String>,
+    serial: Option<Serial>,
     unit_id: Option<u8>,
     personality: Option<String>,
     #[serde(default)]
@@ -141,6 +150,8 @@ pub struct WorldConfig {
     pub scan: f64,
     /// Its global variables, set from the site.
     pub params: Vec<(String, Value)>,
+    /// Whether it runs in this process, and not in another part of the site.
+    pub here: bool,
 }
 
 /// One device of the site, a copy of a replicated one included.
@@ -148,12 +159,16 @@ pub struct WorldConfig {
 pub struct DeviceConfig {
     /// Its name; a copy's ends in `-1`, `-2`, ...
     pub name: String,
+    /// The name the site gives it, which all the copies of a replicated device share.
+    pub group: String,
     /// What it is.
     pub description: String,
     /// Which copy it is, from 1; 1 for a device that is not replicated.
     pub index: u32,
-    /// The address it listens at; `None` when it is not on the network.
+    /// The address it listens at, if it answers Modbus TCP.
     pub listen: Option<SocketAddr>,
+    /// The serial line it is on, if it answers Modbus RTU.
+    pub serial: Option<Serial>,
     /// Its unit id.
     pub unit_id: u8,
     /// How it behaves on the wire, with the site's overrides.
@@ -172,6 +187,8 @@ pub struct DeviceConfig {
     pub access: BTreeMap<String, Access>,
     /// What a program error does.
     pub on_fault: OnFault,
+    /// Whether it runs in this process, and not in another part of the site.
+    pub here: bool,
 }
 
 /// A site, read and checked.
@@ -193,6 +210,8 @@ pub struct Site {
     pub events: usize,
     /// The file that keeps what outlives the emulator: see [`crate::retain`].
     pub retain: Option<PathBuf>,
+    /// How this process meets those that run the rest of the site; `None` when it runs all of it.
+    pub link: Option<Link>,
     /// The world, if any.
     pub world: Option<WorldConfig>,
     /// The devices, the copies of replicated ones included.
@@ -243,6 +262,7 @@ impl Site {
                     .collect(),
                 scan: world.scan.map_or(0.1, |s| s.0).max(0.001),
                 params: params(&world.params).context("[world] params")?,
+                here: true,
             }),
         };
 
@@ -268,6 +288,11 @@ impl Site {
                 .map(address)
                 .transpose()
                 .with_context(|| format!("{place}: listen"))?;
+            let serial = raw
+                .serial
+                .map(|serial| line(serial, base))
+                .transpose()
+                .with_context(|| format!("{place}: serial"))?;
             let unit_id = raw.unit_id.unwrap_or(1);
             let count = raw.replicate.unwrap_or(1);
             if count == 0 {
@@ -304,9 +329,11 @@ impl Site {
                 };
                 devices.push(DeviceConfig {
                     name,
+                    group: raw.name.clone(),
                     description: raw.description.clone(),
                     index,
                     listen,
+                    serial: serial.clone(),
                     unit_id,
                     personality: personality.clone(),
                     maps: maps.clone(),
@@ -316,12 +343,15 @@ impl Site {
                     initial: initial.clone(),
                     access: raw.access.clone(),
                     on_fault: raw.on_fault,
+                    here: true,
                 });
             }
         }
 
         let mut names = HashSet::new();
         let mut places = HashSet::new();
+        let mut lines = HashMap::new();
+        let mut units = HashSet::new();
         for device in &devices {
             if !names.insert(fold(&device.name)) {
                 bail!(
@@ -337,6 +367,24 @@ impl Site {
                     device.unit_id
                 );
             }
+            if let Some(serial) = &device.serial {
+                let line = lines.entry(&serial.port).or_insert(serial).to_string();
+                if line != serial.to_string() {
+                    bail!("one serial port has two settings, {line} and {serial}");
+                }
+                if device.unit_id == 0 {
+                    bail!(
+                        "device {}: on a serial line unit id 0 is all the devices",
+                        device.name
+                    );
+                }
+                if !units.insert((&serial.port, device.unit_id)) {
+                    bail!(
+                        "two devices are on the line {line} with unit id {}",
+                        device.unit_id
+                    );
+                }
+            }
         }
         Ok(Site {
             path: path.to_owned(),
@@ -347,10 +395,42 @@ impl Site {
             time_scale,
             events: raw.site.events.unwrap_or(1000).max(1),
             retain: raw.site.retain.as_deref().map(file),
+            link: None,
             world,
             devices,
             notes,
         })
+    }
+
+    /// Makes this the part of the site that runs the devices `only` names and no other, linked
+    /// to the rest as `link` says: see [`crate::link`]. The name of a replicated device stands
+    /// for all its copies.
+    pub fn part(&mut self, only: &[String], link: Link) -> Result<()> {
+        if self.retain.is_some() {
+            bail!("[site] retain: a site that keeps values does not run in parts");
+        }
+        let goes_by = |device: &DeviceConfig, name: &String| {
+            [&device.name, &device.group]
+                .iter()
+                .any(|own| fold(own) == fold(name))
+        };
+        if let Some(unknown) =
+            (only.iter()).find(|name| !self.devices.iter().any(|device| goes_by(device, name)))
+        {
+            bail!("the site has no device {unknown}");
+        }
+        for device in &mut self.devices {
+            device.here = only.iter().any(|name| goes_by(device, name));
+            if !device.here {
+                device.listen = None;
+                device.programs.clear();
+            }
+        }
+        if let Some(world) = &mut self.world {
+            world.here = matches!(link, Link::Listen(_));
+        }
+        self.link = Some(link);
+        Ok(())
     }
 }
 
@@ -367,7 +447,17 @@ pub fn fold(name: &str) -> String {
         .collect()
 }
 
-fn address(text: &str) -> Result<SocketAddr> {
+/// A serial line as the site gives it, with the path of a pseudo-terminal made whole.
+fn line(serial: Serial, base: &Path) -> Result<Serial> {
+    serial.check().map_err(|e| anyhow!(e))?;
+    let link = serial.pseudo_terminal().map(|link| base.join(link));
+    Ok(match link {
+        None => serial,
+        Some(link) => serial.on_pseudo_terminal(&link),
+    })
+}
+
+pub(crate) fn address(text: &str) -> Result<SocketAddr> {
     text.to_socket_addrs()
         .with_context(|| format!("{text} is not an address such as 0.0.0.0:502"))?
         .next()
@@ -538,6 +628,98 @@ mod tests {
                 .contains(&("NAME".into(), Value::Str("x".into())))
         );
         assert_eq!(pump.initial, [("level".to_owned(), Scalar::Number(55.5))]);
+    }
+
+    #[test]
+    fn devices_on_serial_lines() {
+        let site = site(
+            r#"
+            [[devices]]
+            name = "drive"
+            serial = { port = "pty:run/bus", baud = 9600 }
+            unit_id = 11
+            replicate = 2
+            [[devices]]
+            name = "meter"
+            listen = "127.0.0.1:1502"
+            serial = { port = "/dev/ttyUSB0", parity = "none" }
+            "#,
+        )
+        .unwrap();
+        let line = |at: usize| site.devices[at].serial.as_ref().unwrap();
+        assert_eq!(line(0), line(1));
+        assert_eq!(site.devices[1].unit_id, 12);
+        // Its path starts where the site's file is.
+        let link = site.path.parent().unwrap().join("run/bus");
+        assert_eq!(line(0).pseudo_terminal(), Some(link.as_path()));
+        assert_eq!(line(2).to_string(), "/dev/ttyUSB0 19200 8N2");
+
+        let refused = |first: &str, second: &str| {
+            let text =
+                format!("[[devices]]\nname = \"a\"\n{first}\n[[devices]]\nname = \"b\"\n{second}");
+            format!("{:#}", self::site(&text).unwrap_err())
+        };
+        let line = "serial = { port = \"COM3\" }";
+        let twice = refused(line, line);
+        assert_eq!(
+            twice,
+            "two devices are on the line COM3 19200 8E1 with unit id 1"
+        );
+        let other = refused(
+            line,
+            "serial = { port = \"COM3\", baud = 9600 }\nunit_id = 2",
+        );
+        assert!(other.contains("two settings"), "{other}");
+        let all = refused("", "serial = { port = \"COM3\" }\nunit_id = 0");
+        assert!(all.contains("device b"), "{all}");
+        let bits = refused("serial = { port = \"COM3\", stop_bits = 3 }", "");
+        assert!(bits.contains("device a: serial: stop_bits"), "{bits}");
+    }
+
+    #[test]
+    fn a_part_runs_the_devices_it_names() {
+        let text = r#"
+            [world]
+            programs = ["world.st"]
+            [[devices]]
+            name = "pump"
+            listen = "127.0.0.1:1502"
+            programs = ["pump.st"]
+            replicate = 2
+            [[devices]]
+            name = "main valve"
+            listen = "127.0.0.1:1600"
+            [[devices]]
+            name = "valve-1"
+            listen = "127.0.0.1:1601"
+        "#;
+        let main = || Link::Listen(([127, 0, 0, 1], 7084).into());
+        let other = || Link::Join("10.0.0.1:7084".into());
+        let part = |only: &[&str], link| {
+            let mut site = site(text)?;
+            let only: Vec<String> = only.iter().map(|name| (*name).to_owned()).collect();
+            site.part(&only, link)?;
+            let runs = site.devices.iter().filter(|device| device.here);
+            let runs: Vec<String> = runs.map(|device| device.name.clone()).collect();
+            Ok::<_, anyhow::Error>((site, runs))
+        };
+
+        let (site, runs) = part(&["pump"], other()).unwrap();
+        assert_eq!(runs, ["pump-1", "pump-2"]);
+        assert!(!site.world.unwrap().here);
+        // The rest of the site is there, off the network and without programs.
+        assert_eq!(site.devices.len(), 4);
+        assert!(site.devices[0].listen.is_some() && site.devices[2].listen.is_none());
+        let (site, runs) = part(&["Main_Valve", "pump-2"], main()).unwrap();
+        assert_eq!(runs, ["pump-2", "main valve"]);
+        assert!(site.world.unwrap().here);
+        assert!(site.devices[0].programs.is_empty() && !site.devices[1].programs.is_empty());
+
+        // A name that ends in a number is no copy of one without it.
+        let unknown = part(&["pump", "valve"], main()).unwrap_err();
+        assert_eq!(unknown.to_string(), "the site has no device valve");
+        let mut keeps = self::site("[site]\nretain = \"kept.json\"").unwrap();
+        assert!(keeps.part(&[], main()).is_err());
     }
 
     #[test]
