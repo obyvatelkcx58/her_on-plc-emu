@@ -305,6 +305,49 @@ END_PROGRAM
 //= P.n7 = 3
 //= P.n8 = 5
 
+//# FOR to the last value of its counter, given by a variable, a subrange or a named type
+TYPE
+    Place : INT (1..5);
+    Small : SINT;
+END_TYPE
+PROGRAM P
+VAR
+    s : SINT;
+    top : SINT := 127;
+    u, bottom : USINT;
+    slot : Place;
+    hour : INT (0..23);
+    x : Small;
+    stride : SINT := 5;
+    n1, n2, n3, n4, n5 : INT;
+END_VAR
+    FOR s := 120 TO top DO
+        n1 := n1 + 1;
+    END_FOR;
+    FOR u := 4 TO bottom BY -3 DO
+        n2 := n2 + 1;
+    END_FOR;
+    FOR slot := 1 TO 5 DO
+        n3 := n3 + 1;
+    END_FOR;
+    FOR hour := 23 TO 0 BY -6 DO
+        n4 := n4 + 1;
+    END_FOR;
+    FOR x := 117 TO top BY stride DO
+        n5 := n5 + 1;
+    END_FOR;
+END_PROGRAM
+//= P.s = 127
+//= P.n1 = 8
+//= P.u = 1
+//= P.n2 = 2
+//= P.slot = 5
+//= P.n3 = 5
+//= P.hour = 5
+//= P.n4 = 4
+//= P.x = 127
+//= P.n5 = 3
+
 //# WHILE and REPEAT, EXIT and CONTINUE
 PROGRAM P
 VAR

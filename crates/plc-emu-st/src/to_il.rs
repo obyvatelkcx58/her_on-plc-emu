@@ -18,9 +18,10 @@
 //!
 //! An expression is worked out in the current result, with parentheses where its order needs
 //! them. `IF`, `CASE` and the loops become jumps to labels, `EXIT` and `CONTINUE` too; a `FOR`
-//! keeps its end and its step in variables of its own, unless they are constants. A function
-//! block is called with `CAL`, or by its input (`CU counter`); a function or a method with its
-//! operands, or with named parameters, one a line, when one of them has to be worked out first.
+//! keeps its end and its step in variables of its own, unless they are constants, and is over at
+//! the last value of its counter's type, where one more step would wrap around. A function block is
+//! called with `CAL`, or by its input (`CU counter`); a function or a method with its operands, or
+//! with named parameters, one a line, when one of them has to be worked out first.
 //!
 //! The IL does what the body did, and is no copy of its text: the comments inside the body are
 //! left out, and its literals are written anew, `16#FF` as `255`.
@@ -303,6 +304,13 @@ mod tests {
                 "FOR i := 10 TO 1 BY -1 DO n := n + i; END_FOR;",
                 "LD     10\nST     i\nfor1:\nLD     i\nLT     1\nJMPC   for1_end\nLD     n\n\
                  ADD    i\nST     n\nLD     i\nADD    -1\nST     i\nJMP    for1\nfor1_end:",
+            ),
+            (
+                "FOR i := 1 TO j DO n := i; END_FOR;",
+                "VAR\n    _for1_to : INT;\nEND_VAR\nLD     j\nST     _for1_to\nLD     1\n\
+                 ST     i\nfor1:\nLD     i\nGT     _for1_to\nJMPC   for1_end\nLD     i\n\
+                 ST     n\nLD     i\nGT     32766\nJMPC   for1_end\nLD     i\nADD    1\n\
+                 ST     i\nJMP    for1\nfor1_end:",
             ),
         ] {
             assert_eq!(il(st), expected, "{st}");

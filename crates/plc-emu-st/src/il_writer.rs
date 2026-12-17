@@ -482,6 +482,15 @@ impl<'a> IlWriter<'a> {
         }
     }
 
+    /// The lowest and the highest value of the integer variable `var`, where the file says them.
+    fn limits(&self, var: &Expr) -> Option<(i128, i128)> {
+        match self.names.plain(self.names.type_of(var)?) {
+            TypeRef::Named(name, _) => Type::elementary(&name)?.limits(),
+            TypeRef::Subrange(_, low, high, _) => integer(&low).zip(integer(&high)),
+            _ => None,
+        }
+    }
+
     /// Whether `expr` is a constant: a literal, or a variable declared `CONSTANT`.
     fn is_constant(&self, expr: &Expr) -> bool {
         match expr {
@@ -676,31 +685,40 @@ impl Visitor for IlWriter<'_> {
         let to = self.kept(to, ty, &format!("_for{number}_to"))?;
         let ty = self.type_of(by).or_else(|| self.type_of(var));
         let by = self.kept(by, ty, &format!("_for{number}_by"))?;
-        let past = match integer(&by).map(|by| by.cmp(&0)) {
-            Some(Ordering::Greater) => binary(BinOp::Gt, var, &to),
-            Some(Ordering::Less) => binary(BinOp::Lt, var, &to),
-            Some(Ordering::Equal) => return Err("FOR ... BY 0 never ends".into()),
-            // by > 0 AND var > to OR by < 0 AND var < to
+        let sign = integer(&by).map(|by| by.cmp(&0));
+        if sign == Some(Ordering::Equal) {
+            return Err("FOR ... BY 0 never ends".into());
+        }
+        let beyond = |up: &Expr, down: &Expr| match sign {
+            Some(Ordering::Greater) => binary(BinOp::Gt, var, up),
+            Some(_) => binary(BinOp::Lt, var, down),
+            // by > 0 AND var > up OR by < 0 AND var < down
             None => {
                 let zero = Expr::Lit(Value::Int(0), var.pos());
-                let [up, down] = [BinOp::Gt, BinOp::Lt].map(|op| {
-                    let (moves, past) = (binary(op, &by, &zero), binary(op, var, &to));
-                    binary(BinOp::And, &moves, &past)
+                let [up, down] = [(BinOp::Gt, up), (BinOp::Lt, down)].map(|(op, end)| {
+                    binary(BinOp::And, &binary(op, &by, &zero), &binary(op, var, end))
                 });
                 binary(BinOp::Or, &up, &down)
             }
         };
-        // An end that the counter cannot go past: the loop is over once no value is left.
-        let limits = { self.type_of(var) }
-            .and_then(|ty| Type::elementary(&ty.to_uppercase()))
-            .and_then(|ty| ty.limits());
-        let last = match (integer(&to), integer(&by), limits) {
-            (Some(to), Some(by), Some((low, high))) if !(low..=high).contains(&(to + by)) => {
-                let op = if by > 0 { BinOp::Gt } else { BinOp::Lt };
-                let last = Expr::Lit(value::whole(to - by), var.pos());
-                Some(binary(op, var, &last))
+        let past = beyond(&to, &to);
+        // A step that the type of the counter has no value for is not taken: the loop is over.
+        // Constants show whether there is one.
+        let Some((low, high)) = self.limits(var) else {
+            let var = self.text(var);
+            return Err(format!(
+                "the type of {var} is not known here, for the end of its FOR"
+            ));
+        };
+        let fits = |n: i128| (low..=high).contains(&n);
+        let literal = |n: i128| Expr::Lit(value::whole(n), var.pos());
+        let last = match (integer(&to), integer(&by)) {
+            (Some(to), Some(by)) if fits(to + by) || !fits(to) => None,
+            (_, Some(by)) => Some(beyond(&literal(high - by), &literal(low - by))),
+            (_, None) => {
+                let [up, down] = [high, low].map(|end| binary(BinOp::Sub, &literal(end), &by));
+                Some(beyond(&up, &down))
             }
-            _ => None,
         };
         self.visit_assign(var, &from, pos)?;
         self.label(&top);
