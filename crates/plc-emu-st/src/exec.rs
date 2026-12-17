@@ -625,7 +625,7 @@ impl<'a> Exec<'a> {
                 let value = place.value_type().coerce(value).map_err(wrong)?;
                 let number = self.number_of(part, place.pos)?;
                 let whole = self.read(&at, &place.ty, place.pos)?;
-                part.put(whole, number, value).map_err(wrong)?
+                { part.put(&place.ty, whole, number, value) }.map_err(wrong)?
             }
         };
         let value = place.ty.coerce(value).map_err(wrong)?;

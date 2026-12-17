@@ -285,8 +285,9 @@ impl Part {
         }
     }
 
-    /// `value` with `part` as this part of it.
-    pub fn put(&self, value: Value, number: i64, part: Value) -> Result<Value, String> {
+    /// `value`, of type `ty`, with `part` as this part of it. A character right after the last
+    /// one makes the string longer, if it has room for it.
+    pub fn put(&self, ty: &Type, value: Value, number: i64, part: Value) -> Result<Value, String> {
         match (self, value, part) {
             (Part::Bits { from, width }, value, part) => {
                 let bits = part.bits().unwrap_or(u64::from(part == Value::Bool(true)));
@@ -295,6 +296,15 @@ impl Part {
                 Ok(value::unsigned(kept | (bits << from) & place))
             }
             (Part::Char(_), Value::Str(mut text), Value::Str(c)) => {
+                let length = text.chars().count() as i64;
+                let room = match ty {
+                    Type::Str(text) => text.max.map_or(i64::MAX, i64::from),
+                    _ => length,
+                };
+                if number == length + 1 && number <= room {
+                    text.push_str(&c);
+                    return Ok(Value::Str(text));
+                }
                 let (at, old) = character(&text, number)?;
                 text.replace_range(at..at + old.len_utf8(), &c);
                 Ok(Value::Str(text))

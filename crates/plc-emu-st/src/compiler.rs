@@ -2035,7 +2035,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     }
                     let mut irs = Vec::with_capacity(dims);
                     for index in indices {
-                        irs.push(self.visit_expr(index)?.0);
+                        irs.push(self.subscript(index, i64::MIN, i64::MAX)?);
                     }
                     let size = self.code.size(&elem);
                     place.steps.push(Step::Open { size, indices: irs });
@@ -2045,12 +2045,13 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 }
                 for index in indices {
                     match place.value_type() {
-                        Type::Str(_) => {
-                            let (index, _) = self.visit_expr(index)?;
+                        Type::Str(text) => {
+                            let room = text.max.map_or(i64::MAX, i64::from);
+                            let index = self.subscript(index, 1, room)?;
                             place.part = Some(Part::Char(Box::new(index)));
                         }
                         Type::Array { low, len, elem } => {
-                            let (index, _) = self.visit_expr(index)?;
+                            let index = self.subscript(index, low, low + len as i64 - 1)?;
                             let size = self.code.size(&elem);
                             place.steps.push(Step::Index {
                                 low,
@@ -2061,7 +2062,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                             place.ty = *elem;
                         }
                         Type::Ref(to) => {
-                            let (index, _) = self.visit_expr(index)?;
+                            let index = self.subscript(index, i64::MIN, i64::MAX)?;
                             let size = self.code.size(&to);
                             place.steps.push(Step::Nth { size, index });
                             place.ty = *to;
@@ -4523,6 +4524,27 @@ impl<'u> Compiler<'u, '_> {
             is_block: true,
             ..self.program(format!("{instance}.{path}"), index, cell, call, task)
         })
+    }
+
+    /// An index: an integer, which lies from `low` to `high` if it is a constant.
+    fn subscript(&mut self, index: &Expr, low: i64, high: i64) -> Result<Ir, Error> {
+        let (ir, ty) = self.visit_expr(index)?;
+        let whole = match (&ir, &ty) {
+            (_, Some(ty)) => matches!(ty, Type::Int { .. } | Type::Enum(_)),
+            (Ir::Const(value), None) => matches!(value, Value::Int(_)),
+            (_, None) => true,
+        };
+        if !whole {
+            return Err(self.error(index.pos(), "an index is an integer"));
+        }
+        if let Ir::Const(value) = &ir
+            && let Some(number) = value.as_i64()
+            && !(low..=high).contains(&number)
+        {
+            let problem = format!("index {number} is outside {low}..{high}");
+            return Err(self.error(index.pos(), problem));
+        }
+        Ok(ir)
     }
 
     /// Where a variable is that a path names as program `pou` does, in the instance of it whose

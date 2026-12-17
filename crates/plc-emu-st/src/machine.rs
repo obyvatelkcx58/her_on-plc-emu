@@ -774,7 +774,8 @@ impl Machine {
                 };
                 if let Some(part) = &place.part {
                     let value = place.value_type().coerce(value)?;
-                    let whole = part.put(self.cells[at].clone(), part.number(), value)?;
+                    let whole = self.cells[at].clone();
+                    let whole = part.put(&place.ty, whole, part.number(), value)?;
                     self.put(at, place.ty.coerce(whole)?);
                     return Ok(());
                 }
