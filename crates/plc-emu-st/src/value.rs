@@ -852,7 +852,9 @@ impl Type {
             Type::LReal | Type::LTime | Type::LTod | Type::LDt => 8,
             Type::Ref(_) | Type::Alias(_) | Type::Interface(_) => 8,
             Type::Char(text) => text.unit(),
-            Type::Str(text) if text.coding != Coding::Utf8 => (text.max? as usize + 1) * text.unit(),
+            Type::Str(text) if text.coding != Coding::Utf8 => {
+                (text.max? as usize + 1) * text.unit()
+            }
             _ => return None,
         })
     }
@@ -882,7 +884,9 @@ impl Type {
                 let c = char::from_u32(bits as u32).unwrap_or('\0');
                 return Value::Str(c.into());
             }
-            Type::Int { bits: size, signed, .. } => return fit(bits as i64, *size, *signed),
+            Type::Int {
+                bits: size, signed, ..
+            } => return fit(bits as i64, *size, *signed),
             // The others are numbers with a sign.
             other => wrap(bits as i64, (other.bytes().unwrap_or(8) * 8) as u8, true),
         };

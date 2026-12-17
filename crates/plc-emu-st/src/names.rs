@@ -59,7 +59,9 @@ impl<'a> Names<'a> {
         };
         let class = match &**object {
             Expr::Name(this, _) if this == "THIS" => self.class?,
-            Expr::Name(outer, _) if outer == "SUPER" => self.pou(&self.class?.extends.first()?.0)?,
+            Expr::Name(outer, _) if outer == "SUPER" => {
+                self.pou(&self.class?.extends.first()?.0)?
+            }
             object => match self.plain(self.type_of(object)?) {
                 TypeRef::Named(class, _) => self.pou(&class)?,
                 _ => return None,
@@ -130,7 +132,9 @@ impl<'a> Names<'a> {
                 let this = matches!(&**base, Expr::Name(this, _) if this == "THIS");
                 if this {
                     let vars = self.class?.blocks.iter().flat_map(|block| &block.vars);
-                    return { vars }.find(|var| var.name == *name).map(|var| var.ty.clone());
+                    return { vars }
+                        .find(|var| var.name == *name)
+                        .map(|var| var.ty.clone());
                 }
                 let TypeRef::Named(of, _) = self.plain(self.type_of(base)?) else {
                     return None;

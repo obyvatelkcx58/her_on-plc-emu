@@ -1280,7 +1280,9 @@ impl<'a> Exec<'a> {
         let runs_it =
             |program: &Program| program.is_block && (program.at, program.pou) == (this, class);
         if code.programs.iter().any(runs_it)
-            && !self.program.is_some_and(|program| runs_it(&code.programs[program]))
+            && !self
+                .program
+                .is_some_and(|program| runs_it(&code.programs[program]))
         {
             return Ok(self.results(declared, this, call, false));
         }

@@ -217,7 +217,11 @@ impl Scope {
             namespace = namespace.rsplit_once('.').map_or("", |(outer, _)| outer);
         }
         out.push(name.to_owned());
-        out.extend(self.using.iter().map(|(using, _)| format!("{using}.{name}")));
+        out.extend(
+            self.using
+                .iter()
+                .map(|(using, _)| format!("{using}.{name}")),
+        );
         out
     }
 }

@@ -797,7 +797,8 @@ impl Machine {
     /// Stores a value in a cell, and what shares its bytes takes it.
     fn put(&mut self, at: usize, value: Value) {
         self.cells[at] = value;
-        self.code.share(&self.code.overlaps, 0, &mut self.cells, at, 1);
+        self.code
+            .share(&self.code.overlaps, 0, &mut self.cells, at, 1);
     }
 
     /// The global variables other machines may share: name as spelled, and type.
@@ -867,7 +868,8 @@ impl Machine {
                 Type::Array { .. } => {
                     let size = self.code.size(&ty);
                     self.code.spread(&ty, value, &mut self.cells, at);
-                    self.code.share(&self.code.overlaps, 0, &mut self.cells, at, size);
+                    self.code
+                        .share(&self.code.overlaps, 0, &mut self.cells, at, size);
                 }
                 _ => self.put(at, value),
             }

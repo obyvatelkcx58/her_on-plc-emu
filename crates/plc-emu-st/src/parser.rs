@@ -1169,7 +1169,9 @@ impl<'a> Parser<'a> {
                     Some(At::Direct(direct))
                 }
                 Tok::OpenDirect(location) if !names.is_empty() => Some(At::Open(location)),
-                Tok::Part(bits, number) if in_struct => Some(At::Within(self.offset(bits, number)?)),
+                Tok::Part(bits, number) if in_struct => {
+                    Some(At::Within(self.offset(bits, number)?))
+                }
                 other => {
                     return Err(self.error(format!(
                         "AT takes a direct address such as %MW100, not {}",

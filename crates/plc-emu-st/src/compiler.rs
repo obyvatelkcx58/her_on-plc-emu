@@ -209,9 +209,7 @@ pub(crate) fn fold(ir: &Ir) -> Option<Value> {
         Ir::Unary(op, operand, width, _) => value::unary(*op, fold(operand)?, *width).ok(),
         Ir::Binary(op, left, right, _) => value::binary(*op, fold(left)?, fold(right)?).ok(),
         Ir::Convert(to, operand, _) => value::convert(to, fold(operand)?).ok(),
-        Ir::Transfer(types, operand, _) => {
-            value::transfer(&types.0, &types.1, fold(operand)?).ok()
-        }
+        Ir::Transfer(types, operand, _) => value::transfer(&types.0, &types.1, fold(operand)?).ok(),
         Ir::Builtin(call) if call.function.is_pure() && call.en.is_none() && call.eno.is_none() => {
             let args: Option<Vec<Value>> = call.args.iter().map(fold).collect();
             builtins::pure(call.function, &args?, call.width).ok()
@@ -639,11 +637,9 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     self.name_value(index, value, number, expr.pos())?;
                 }
                 let default = match default {
-                    Some(expr) => Some(self.init_value(
-                        &ty,
-                        &Init::Value(expr.clone()),
-                        expr.pos(),
-                    )?),
+                    Some(expr) => {
+                        Some(self.init_value(&ty, &Init::Value(expr.clone()), expr.pos())?)
+                    }
                     None => { self.namings[index].values.first() }.map(|(_, value)| value.clone()),
                 };
                 if let Some(value) = default {
@@ -750,15 +746,24 @@ impl<'u, 'r> Compiler<'u, 'r> {
             },
             TypeRef::Subrange(name, low, high, pos) => {
                 let base = self.named_type(name, *pos)?;
-                let (Some((least, most)), Type::Int { bits, signed, declared }) =
-                    (base.limits(), &base)
+                let (
+                    Some((least, most)),
+                    Type::Int {
+                        bits,
+                        signed,
+                        declared,
+                    },
+                ) = (base.limits(), &base)
                 else {
                     return Err(self.error(
                         *pos,
                         format!("a subrange is of an integer type, not of {}", base.name()),
                     ));
                 };
-                let (first, last) = (self.const_whole(low, &base)?, self.const_whole(high, &base)?);
+                let (first, last) = (
+                    self.const_whole(low, &base)?,
+                    self.const_whole(high, &base)?,
+                );
                 if last < first || first < least || last > most {
                     return Err(self.error(
                         low.pos(),
@@ -1144,7 +1149,10 @@ impl<'u, 'r> Compiler<'u, 'r> {
             return error(self, "its initial value is for VAR_GLOBAL to give".into());
         }
         if let Some(&slot) = self.global_index.get(&decl.name) {
-            let (ty, global) = (self.resolve_type(&decl.ty)?, &self.code.globals[slot as usize]);
+            let (ty, global) = (
+                self.resolve_type(&decl.ty)?,
+                &self.code.globals[slot as usize],
+            );
             if ty != global.ty {
                 let (ty, of) = (ty.name(), global.ty.name());
                 return error(self, format!("the global variable is {of}, not {ty}"));
@@ -2682,7 +2690,9 @@ impl<'u, 'r> Compiler<'u, 'r> {
             let (operand, ty) = self.visit_expr(value)?;
             let from = match (&to, from.or(ty)) {
                 // A literal such as 1.5 is the REAL or the LREAL that has the bits asked for.
-                (Type::Int { bits: 32, .. }, Some(Type::LReal)) if matches!(value, Expr::Lit(..)) => {
+                (Type::Int { bits: 32, .. }, Some(Type::LReal))
+                    if matches!(value, Expr::Lit(..)) =>
+                {
                     Some(Type::Real)
                 }
                 (_, from) => from.map(|from| from.unlimited()),
@@ -2723,7 +2733,8 @@ impl<'u, 'r> Compiler<'u, 'r> {
             }
             // A character as a number is its code.
             (Some(Type::Char(_)), to) if !matches!(to, Type::Str(_) | Type::Char(_)) => {
-                let code = Ir::Builtin(Box::new(BuiltinCall::new(Builtin::CharCode, *operand, pos)));
+                let code =
+                    Ir::Builtin(Box::new(BuiltinCall::new(Builtin::CharCode, *operand, pos)));
                 Ir::Convert(to.clone(), Box::new(code), pos)
             }
             _ => Ir::Convert(to.clone(), operand, pos),
@@ -3064,7 +3075,9 @@ impl<'u, 'r> Compiler<'u, 'r> {
             Trunc | Round | Floor | Ceil | EmuUnix => None,
         };
         let pure = en.is_none() && eno.is_none() && outs.is_empty();
-        let otherwise = ty.as_ref().map_or(Value::Int(0), |ty| ty.unlimited().zero());
+        let otherwise = ty
+            .as_ref()
+            .map_or(Value::Int(0), |ty| ty.unlimited().zero());
         let ir = Ir::Builtin(Box::new(BuiltinCall {
             function,
             args: irs,
@@ -4853,8 +4866,7 @@ impl<'u> Compiler<'u, '_> {
             .filter(|(place, ..)| matches!(place.ty, Type::Alias(_)))
             .filter_map(|(place, ..)| fixed_cell(place))
             .collect();
-        if let Some(OpenVar { name, area, .. }) =
-            open.iter().find(|var| !given.contains(&var.cell))
+        if let Some(OpenVar { name, area, .. }) = open.iter().find(|var| !given.contains(&var.cell))
         {
             return Err(Error::new(
                 "",
