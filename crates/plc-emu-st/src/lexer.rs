@@ -497,8 +497,7 @@ impl Lexer<'_> {
                 }
                 // What may be a date or a time of day, up to its last digit: a `-` after it is
                 // a subtraction.
-                let body =
-                    self.ahead(|c| c.is_ascii_digit() || matches!(c, '-' | ':' | '.' | '_'));
+                let body = self.ahead(|c| c.is_ascii_digit() || matches!(c, '-' | ':' | '.' | '_'));
                 let body = body.trim_end_matches(|c: char| !c.is_ascii_digit());
                 return match date_literal(&word, body) {
                     Some(Ok(value)) => {

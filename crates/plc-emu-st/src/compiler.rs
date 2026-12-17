@@ -2165,7 +2165,11 @@ impl<'u, 'r> Compiler<'u, 'r> {
             return;
         };
         let mut blocks = Vec::new();
-        blocks_in(&self.code, &self.code.globals[slot as usize].ty, &mut blocks);
+        blocks_in(
+            &self.code,
+            &self.code.globals[slot as usize].ty,
+            &mut blocks,
+        );
         self.calls
             .extend(blocks.into_iter().map(|block| (current, block)));
         if self.resource_index.contains_key(name) {
@@ -2238,8 +2242,8 @@ impl<'u, 'r> Compiler<'u, 'r> {
         self.error(
             pos,
             match (self.within, found.as_slice()) {
+                (_, []) => format!("{name} is not declared"),
                 (Some(within), _) => format!("{} has no {name}", self.resources[within]),
-                (None, []) => format!("{name} is not declared"),
                 (None, found) => format!(
                     "{name} is not the same in {}: say which, as {}.{name}",
                     found.join(" and in "),
@@ -3452,7 +3456,9 @@ impl<'u, 'r> Compiler<'u, 'r> {
             EmuTime => Some(Type::Time),
             Abs | Move | Not | Shl | Shr | Rol | Ror => first.clone(),
             Min | Max | Limit | Sel | Mux => {
-                let given = types.iter().skip(usize::from(matches!(function, Sel | Mux)));
+                let given = types
+                    .iter()
+                    .skip(usize::from(matches!(function, Sel | Mux)));
                 given.flatten().cloned().reduce(|a, b| self.common(a, b))
             }
             Add | Mul | Sub | Div | Mod | And | Or | Xor => {
@@ -3688,7 +3694,8 @@ impl<'u, 'r> Compiler<'u, 'r> {
         if !by_name || given.is_empty() || given.len() >= names.len() {
             return Ok(Vec::new());
         }
-        if let Some((other, value)) = { given.iter() }.find(|(it, _)| !names.iter().any(|n| n == it))
+        if let Some((other, value)) =
+            { given.iter() }.find(|(it, _)| !names.iter().any(|n| n == it))
         {
             return Err(self.error(value.pos(), format!("{name} has no parameter {other}")));
         }
@@ -4398,9 +4405,7 @@ impl Visitor for Compiler<'_, '_> {
                         let value = self.label(value, &ty)?;
                         (value.clone(), value)
                     }
-                    CaseLabel::Range(low, high) => {
-                        (self.label(low, &ty)?, self.label(high, &ty)?)
-                    }
+                    CaseLabel::Range(low, high) => (self.label(low, &ty)?, self.label(high, &ty)?),
                 });
             }
             compiled.push((ranges, self.stmts(body)?));
@@ -5185,10 +5190,13 @@ impl<'u> Compiler<'u, '_> {
         name: &str,
         pos: Pos,
     ) -> Result<TaskOf, Error> {
-        let others = units.iter().flat_map(|unit| &unit.resources).filter(|other| {
-            other.name.is_empty() || other.name.eq_ignore_ascii_case(&of.name)
-        });
-        let mut tasks = std::iter::once(of).chain(others).flat_map(|found| &found.tasks);
+        let others = units
+            .iter()
+            .flat_map(|unit| &unit.resources)
+            .filter(|other| other.name.is_empty() || other.name.eq_ignore_ascii_case(&of.name));
+        let mut tasks = std::iter::once(of)
+            .chain(others)
+            .flat_map(|found| &found.tasks);
         let Some(task) = tasks.find(|known| known.name == name) else {
             return Err(self.error(pos, format!("there is no task {name}")));
         };
@@ -5281,11 +5289,15 @@ impl<'u> Compiler<'u, '_> {
         for found in units.iter().flat_map(|unit| &unit.resources) {
             for instance in &found.instances {
                 let name = instance.name.to_uppercase();
-                named.entry(name).or_default().insert(self.resource(&found.name));
+                named
+                    .entry(name)
+                    .or_default()
+                    .insert(self.resource(&found.name));
             }
         }
         let placed = units.iter().flat_map(|unit| {
-            let of_resource = |found: &'u Resource| found.instances.iter().map(move |at| (found, at));
+            let of_resource =
+                |found: &'u Resource| found.instances.iter().map(move |at| (found, at));
             { unit.resources.iter().flat_map(of_resource) }.map(|found| (*unit, found))
         });
         for (unit, (found, instance)) in placed {
@@ -5297,7 +5309,10 @@ impl<'u> Compiler<'u, '_> {
                 Some(within) => format!("{}.{}", self.resources[within], instance.name),
                 None => instance.name.clone(),
             };
-            if programs.iter().any(|known| known.info.name.eq_ignore_ascii_case(&name)) {
+            if programs
+                .iter()
+                .any(|known| known.info.name.eq_ignore_ascii_case(&name))
+            {
                 let problem = format!("the program {name} is declared twice");
                 return Err(self.error(instance.pos, problem));
             }
@@ -5379,8 +5394,9 @@ impl<'u> Compiler<'u, '_> {
                 ((program.resource, name), (program.at, program.pou))
             })
             .collect();
-        let configurations: Vec<&String> =
-            { units.iter() }.flat_map(|unit| &unit.configurations).collect();
+        let configurations: Vec<&String> = { units.iter() }
+            .flat_map(|unit| &unit.configurations)
+            .collect();
         let mut settings = Vec::new();
         let mut shared: Vec<Shared> = Vec::new();
         for unit in units {

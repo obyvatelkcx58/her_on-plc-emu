@@ -718,7 +718,7 @@ impl Code {
                 let taken = (bits >> (first - from.bit)) & common;
                 let at = &mut cells[start + to.cell];
                 let kept = to.ty.to_bits(at) & !(common << (first - to.bit));
-                *at = to.ty.from_bits(kept | taken << (first - to.bit));
+                *at = to.ty.value_of_bits(kept | taken << (first - to.bit));
             }
         }
     }

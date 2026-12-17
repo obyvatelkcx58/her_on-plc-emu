@@ -876,7 +876,7 @@ impl Type {
     }
 
     /// The value that has these bits: what [`Type::to_bits`] makes of it.
-    pub(crate) fn from_bits(&self, bits: u64) -> Value {
+    pub(crate) fn value_of_bits(&self, bits: u64) -> Value {
         let value = match self {
             Type::Bool => return Value::Bool(bits & 1 == 1),
             Type::Real => return Value::Real(f32::from_bits(bits as u32).into()),
@@ -1097,7 +1097,7 @@ pub(crate) fn copies_bits(from: &Type, to: &Type) -> bool {
 /// `value`, of type `from`, with its bits as the lowest ones of a value of type `to`: the others
 /// are 0.
 pub(crate) fn transfer(from: &Type, to: &Type, value: Value) -> Result<Value, String> {
-    Ok(to.from_bits(from.to_bits(&from.coerce(value)?)))
+    Ok(to.value_of_bits(from.to_bits(&from.coerce(value)?)))
 }
 
 /// The value of a literal of type `ty`, such as `INT#5`: one that the type does not have is an
