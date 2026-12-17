@@ -6,8 +6,8 @@ use crate::{
     Error, Pos,
     ast::{
         Access, AccessPath, Arg, ArrayInit, At, BinOp, CaseLabel, Edge, Expr, Init, Instance,
-        Language, Named, Pou, PouKind, Scope, Setting, Side, Source, Stmt, Task, TypeDecl,
-        TypeKind, TypeRef, UnOp, Unit, VarBlock, VarClass, VarDecl,
+        Language, Named, Pou, PouKind, Resource, Scope, Setting, Side, Source, Stmt, Task,
+        TypeDecl, TypeKind, TypeRef, UnOp, Unit, VarBlock, VarClass, VarDecl,
     },
     chart::{self, Chart},
     il,

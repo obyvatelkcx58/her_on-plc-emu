@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     Error, Pos,
     ast::{
-        self, Access, Arg, ArrayInit, At, BinOp, CaseLabel, Edge, Expr, Init, PouKind, Scope, Side,
-        TypeKind, TypeRef, UnOp, Unit, VarBlock, VarClass, VarDecl,
+        self, Access, Arg, ArrayInit, At, BinOp, CaseLabel, Edge, Expr, Init, PouKind, Resource,
+        Scope, Side, TypeKind, TypeRef, UnOp, Unit, VarBlock, VarClass, VarDecl,
     },
     builtins::{self, Builtin, Operation, StdFb},
     code::{
@@ -2166,7 +2166,8 @@ impl<'u, 'r> Compiler<'u, 'r> {
         };
         let mut blocks = Vec::new();
         blocks_in(&self.code, &self.code.globals[slot as usize].ty, &mut blocks);
-        { self.calls }.extend(blocks.into_iter().map(|block| (current, block)));
+        self.calls
+            .extend(blocks.into_iter().map(|block| (current, block)));
         if self.resource_index.contains_key(name) {
             let place = self.error(pos, "");
             self.uses.push((current, name.to_owned(), place));
@@ -2191,7 +2192,8 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     }
                 }
             }
-            for (pou, name, place) in self.uses.iter().filter(|(pou, ..)| reached.contains(pou)) {
+            let uses = self.uses.iter().filter(|(pou, ..)| reached.contains(pou));
+            for (_, name, place) in uses {
                 let found = &self.resource_index[name];
                 let is_there = match program.resource {
                     Some(resource) => found.iter().any(|(of, _)| *of == resource),
@@ -5289,47 +5291,45 @@ impl<'u> Compiler<'u, '_> {
         for (unit, (found, instance)) in placed {
             self.file = unit.file.clone();
             self.within = self.resource(&found.name);
-            {
-                // Where resources have programs of the same name, theirs is in front of it.
-                let others = &named[&instance.name.to_uppercase()];
-                let name = match self.within.filter(|_| others.len() > 1) {
-                    Some(within) => format!("{}.{}", self.resources[within], instance.name),
-                    None => instance.name.clone(),
-                };
-                if programs.iter().any(|known| known.info.name.eq_ignore_ascii_case(&name)) {
-                    let problem = format!("the program {name} is declared twice");
-                    return Err(self.error(instance.pos, problem));
-                }
-                let Some(&pou) = self
-                    .pou_index
-                    .get(&instance.program)
-                    .filter(|pou| self.code.pous[**pou].kind == PouKind::Program)
-                else {
-                    return Err(self.error(
-                        instance.pos,
-                        format!("there is no program {}", instance.program),
-                    ));
-                };
-                let task = match &instance.task {
-                    Some(task) => self.task(units, found, task, instance.pos)?,
-                    None => (None, None, None),
-                };
-                let home = Place::new(Base::Cell(Root::Global, at), Type::Fb(pou), instance.pos);
-                let call = self.call(
-                    Callee::Block(home),
-                    &instance.name,
-                    &instance.args,
-                    instance.pos,
-                )?;
-                let mut program = self.program(name.clone(), pou, at, call, task);
-                program.keeps = instance.retain == Some(true);
-                programs.push(program);
-                for (block, task) in &instance.blocks {
-                    let task = self.task(units, found, task, instance.pos)?;
-                    programs.push(self.task_block(&name, pou, at, block, task)?);
-                }
-                at += self.code.pous[pou].size;
+            // Where resources have programs of the same name, theirs is in front of it.
+            let others = &named[&instance.name.to_uppercase()];
+            let name = match self.within.filter(|_| others.len() > 1) {
+                Some(within) => format!("{}.{}", self.resources[within], instance.name),
+                None => instance.name.clone(),
+            };
+            if programs.iter().any(|known| known.info.name.eq_ignore_ascii_case(&name)) {
+                let problem = format!("the program {name} is declared twice");
+                return Err(self.error(instance.pos, problem));
             }
+            let Some(&pou) = self
+                .pou_index
+                .get(&instance.program)
+                .filter(|pou| self.code.pous[**pou].kind == PouKind::Program)
+            else {
+                return Err(self.error(
+                    instance.pos,
+                    format!("there is no program {}", instance.program),
+                ));
+            };
+            let task = match &instance.task {
+                Some(task) => self.task(units, found, task, instance.pos)?,
+                None => (None, None, None),
+            };
+            let home = Place::new(Base::Cell(Root::Global, at), Type::Fb(pou), instance.pos);
+            let call = self.call(
+                Callee::Block(home),
+                &instance.name,
+                &instance.args,
+                instance.pos,
+            )?;
+            let mut program = self.program(name.clone(), pou, at, call, task);
+            program.keeps = instance.retain == Some(true);
+            programs.push(program);
+            for (block, task) in &instance.blocks {
+                let task = self.task(units, found, task, instance.pos)?;
+                programs.push(self.task_block(&name, pou, at, block, task)?);
+            }
+            at += self.code.pous[pou].size;
         }
         self.within = None;
         if programs.is_empty() {
