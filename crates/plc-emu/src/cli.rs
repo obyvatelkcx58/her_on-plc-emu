@@ -169,9 +169,9 @@ enum Command {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Language {
     /// Structured Text.
-    St,
+    ST,
     /// Instruction List.
-    Il,
+    IL,
 }
 
 /// Runs the command line of `plc-emu`.
@@ -369,15 +369,15 @@ async fn run(command: Command) -> Result<ExitCode> {
             let mut warnings = Vec::new();
             // No Structured Text begins with a `<`.
             let is_xml = { text.trim_start_matches('\u{feff}').trim_start() }.starts_with('<');
-            let to = to.unwrap_or(if is_xml { Language::St } else { Language::Il });
+            let to = to.unwrap_or(if is_xml { Language::ST } else { Language::IL });
             if is_xml {
                 let st = plc_emu_plcopen::to_st(&text, &name).map_err(|e| anyhow!(e))?;
                 (text, warnings) = (st.st, st.warnings);
                 name.push_str(" (converted)");
-            } else if to == Language::St {
+            } else if to == Language::ST {
                 bail!("{name} is Structured Text already");
             }
-            if to == Language::Il {
+            if to == Language::IL {
                 let il = plc_emu_st::to_il::convert(&text, &name).map_err(|e| anyhow!(e))?;
                 text = il.il;
                 warnings.extend(il.warnings);

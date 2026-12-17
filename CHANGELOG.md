@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Extracted `visitor.rs` file/module.
+- The compiler of Structured Text and the writer of Instruction List, now `il_writer.rs`, go through the syntax tree as a `Visitor`, the trait in `visitor.rs`. It is public: a conversion to another language is a `Visitor` of one's own, as in `tests/visitor.rs` of `plc-emu-st`.
+- Dates are worked out in a simpler way, with the same results.
 
 ## [0.12.0] - 2026-12-17
 

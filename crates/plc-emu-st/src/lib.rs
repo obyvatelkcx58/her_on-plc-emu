@@ -42,7 +42,8 @@
 //!
 //! The body of a program, a function block or a function may be in Instruction List instead,
 //! which [`il`] turns into statements: one that begins with an operator of IL, or with a label.
-//! [`to_il`] goes the other way: it writes the bodies of a file of Structured Text in IL.
+//! [`to_il`] goes the other way: it writes the bodies of a file of Structured Text in IL. A
+//! conversion to another language is a [`visitor`] of one's own.
 //!
 //! A program reaches what is outside it through two traits. [`Resolver`] says, when the
 //! machine is built, what an undeclared name or a direct address (`%MW100`) is; [`Host`] reads
@@ -56,13 +57,14 @@ mod code;
 mod compiler;
 mod exec;
 pub mod il;
+mod il_writer;
 pub mod jumps;
 pub mod lexer;
 pub mod machine;
 pub mod parser;
 pub mod to_il;
 pub mod value;
-mod visitor;
+pub mod visitor;
 
 pub use ast::Unit;
 pub use machine::{Host, Instructions, Machine, NoHost, ProgramInfo, Resolver, Trigger};
@@ -112,18 +114,16 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// A direct address in a program, such as `%MW100`, `%MX3.2` or `%QX0.1`. Where it lives is the
-/// host's business.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A direct address in a program, such as `%MW100`, `%MX3.2`, `%QX0.1` or `%IW2.5.7.1`. Where it
+/// lives is the host's business.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Direct {
     /// `I`, `Q` or `M`.
     pub location: char,
     /// `X`, `B`, `W`, `D` or `L`; `None` when the address gives no size, which means a bit.
     pub size: Option<char>,
-    /// The number after the prefix.
-    pub index: u32,
-    /// The number after the dot, if any.
-    pub bit: Option<u8>,
+    /// The numbers after the prefix, with dots between them: one at least.
+    pub numbers: Vec<u32>,
 }
 
 impl std::fmt::Display for Direct {
@@ -132,10 +132,7 @@ impl std::fmt::Display for Direct {
         if let Some(size) = self.size {
             write!(f, "{size}")?;
         }
-        write!(f, "{}", self.index)?;
-        if let Some(bit) = self.bit {
-            write!(f, ".{bit}")?;
-        }
-        Ok(())
+        let numbers: Vec<String> = self.numbers.iter().map(u32::to_string).collect();
+        f.write_str(&numbers.join("."))
     }
 }

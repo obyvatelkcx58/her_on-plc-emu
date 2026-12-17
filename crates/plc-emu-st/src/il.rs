@@ -31,6 +31,7 @@ use crate::{
     builtins::StdFb,
     compiler::binary_type,
     jumps::{self, Line},
+    lexer::comment_end,
     value::Type,
 };
 
@@ -290,34 +291,26 @@ fn without_comments(source: &str) -> Vec<char> {
                 at += 1;
                 continue;
             }
-            ('(', Some('*')) => "*)",
-            ('/', Some('*')) => "*/",
-            ('/', Some('/')) => "\n",
-            ('{', _) => "}",
+            ('(', Some('*')) => comment_end(&chars, at, ['(', '*'], ['*', ')']),
+            ('/', Some('*')) => comment_end(&chars, at, ['/', '*'], ['*', '/']),
+            ('/', Some('/')) => { chars[at..].iter() }
+                .position(|c| *c == '\n')
+                .map(|len| at + len),
+            ('{', _) => { chars[at..].iter() }
+                .position(|c| *c == '}')
+                .map(|len| at + len + 1),
             _ => {
                 at += 1;
                 continue;
             }
         };
-        let end: Vec<char> = end.chars().collect();
-        let mut depth = 0;
-        while at < chars.len() {
-            let closes = depth > 0 && chars[at..].starts_with(&end);
-            // Only (* *) nests.
-            let opens = depth == 0 || (end == ['*', ')'] && chars[at..].starts_with(&['(', '*']));
-            let len = if closes || opens { end.len() } else { 1 };
-            let to = (at + len).min(chars.len());
-            for c in &mut chars[at..to] {
-                if *c != '\n' {
-                    *c = ' ';
-                }
-            }
-            at = to;
-            depth += i32::from(opens) - i32::from(closes);
-            if depth == 0 {
-                break;
+        let end = end.unwrap_or(chars.len());
+        for c in &mut chars[at..end] {
+            if *c != '\n' {
+                *c = ' ';
             }
         }
+        at = end;
     }
     chars
 }

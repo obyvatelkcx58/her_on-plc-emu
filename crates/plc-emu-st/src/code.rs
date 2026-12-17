@@ -13,7 +13,7 @@ use crate::{
     Pos, ProgramInfo,
     ast::{Access, BinOp, PouKind, UnOp, VarClass},
     builtins::{Builtin, Operation, StdFb},
-    value::{Type, Value},
+    value::{self, Type, Value},
 };
 
 #[derive(Debug, Clone)]
@@ -29,8 +29,9 @@ pub(crate) struct Var {
     pub ext: Option<u32>,
     /// `AT %I*`, the area: its cell refers to the address that `VAR_CONFIG` gives the instance.
     pub open: Option<char>,
-    /// Declared `RETAIN` or `PERSISTENT`.
-    pub retain: bool,
+    /// Declared `RETAIN` or `PERSISTENT`, or `NON_RETAIN`; where it says neither, it does as what
+    /// it is a variable of.
+    pub retain: Option<bool>,
     pub access: Access,
     /// The function block or class that declares it.
     pub owner: Option<usize>,
@@ -99,6 +100,8 @@ pub(crate) struct Pou {
     /// Its inputs of `R_EDGE` and `F_EDGE`: the cell of each, the first of the block that sees
     /// its edge, and that block.
     pub edges: Vec<(usize, usize, StdFb)>,
+    /// The structures with `OVERLAP` in its variables, as those of [`Code::overlaps`].
+    pub overlaps: Vec<(usize, usize)>,
 }
 
 #[derive(Debug)]
@@ -108,6 +111,24 @@ pub(crate) struct Struct {
     pub pos: Pos,
     pub fields: Vec<Var>,
     pub size: usize,
+    /// Where the declaration says its members are, in bits from its start: `AT %B2`.
+    pub within: Vec<Option<u32>>,
+    /// `OVERLAP`: its members share the bytes they have in common.
+    pub overlap: bool,
+    /// The single values in one with `OVERLAP`.
+    pub leaves: Vec<Leaf>,
+}
+
+/// A single value in a structure whose members share their bytes. Each has a cell of its own, and
+/// a store into one goes into the others it shares bits with.
+#[derive(Debug, Clone)]
+pub(crate) struct Leaf {
+    /// Its cell, from the first one of the structure.
+    pub cell: usize,
+    pub ty: Type,
+    /// Its first bit, from the start of the structure, and how many it takes.
+    pub bit: usize,
+    pub bits: usize,
 }
 
 /// A reference that a variable takes as its initial value.
@@ -126,7 +147,6 @@ pub(crate) struct Link {
 pub(crate) struct Code {
     pub pous: Vec<Pou>,
     pub structs: Vec<Struct>,
-    pub enums: Vec<Vec<(String, i64)>>,
     pub globals: Vec<Var>,
     pub programs: Vec<Program>,
     /// The names `VAR_ACCESS` gives variables.
@@ -137,6 +157,9 @@ pub(crate) struct Code {
     pub names: HashMap<u32, String>,
     /// The cells of the global variables and the programs.
     pub memory: usize,
+    /// The structures with `OVERLAP` in the memory that are in no other such one: the first cell
+    /// of each, in order, and its number.
+    pub overlaps: Vec<(usize, usize)>,
 }
 
 /// A program instance.
@@ -148,6 +171,12 @@ pub(crate) struct Program {
     pub at: usize,
     /// The call its task makes.
     pub call: Call,
+    /// Whether it is a function block that a task of its own runs: its variables are those of
+    /// the program it is in.
+    pub is_block: bool,
+    /// Whether its variables that say neither `RETAIN` nor `NON_RETAIN` keep their values through
+    /// a warm restart.
+    pub keeps: bool,
     /// `SINGLE` of its task.
     pub single: Option<Place>,
     /// The programs whose tasks may interrupt it: of a higher priority, run by an interval or
@@ -207,11 +236,72 @@ pub(crate) enum Step {
     Open { size: usize, indices: Vec<Ir> },
 }
 
-/// A part of the integer at a place: so many bits of it, from this one on.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Part {
-    pub from: u8,
-    pub width: u8,
+/// A part of the value at a place.
+#[derive(Debug, Clone)]
+pub(crate) enum Part {
+    /// So many bits of an integer, from this one on.
+    Bits { from: u8, width: u8 },
+    /// A character of a string, the first one being 1.
+    Char(Box<Ir>),
+}
+
+/// Where a character of a text begins, the first one being 1, and what it is.
+fn character(text: &str, number: i64) -> Result<(usize, char), String> {
+    let before = number.checked_sub(1).and_then(|n| usize::try_from(n).ok());
+    { before.and_then(|before| text.char_indices().nth(before)) }.ok_or_else(|| {
+        let length = text.chars().count();
+        format!("there is no character {number} in a string of {length}")
+    })
+}
+
+impl Part {
+    /// The number of the character it is, where that is a constant.
+    pub fn number(&self) -> i64 {
+        match self {
+            Part::Char(number) => match &**number {
+                Ir::Const(number) => number.as_i64().unwrap_or(0),
+                _ => 0,
+            },
+            Part::Bits { .. } => 0,
+        }
+    }
+
+    /// This part of a value; of a string, its character of this number.
+    pub fn of(&self, value: &Value, number: i64) -> Result<Value, String> {
+        match (self, value) {
+            (Part::Bits { from, width }, _) => {
+                let word = value.bits();
+                let word = word.ok_or_else(|| format!("{} has no bits", value.kind()))?;
+                let bits = (word >> from) & value::low_bits((*width).into());
+                Ok(match width {
+                    1 => Value::Bool(bits == 1),
+                    _ => Value::Int(bits as i64),
+                })
+            }
+            (Part::Char(_), Value::Str(text)) => {
+                character(text, number).map(|(_, c)| Value::Str(c.into()))
+            }
+            _ => Err(format!("{} has no characters", value.kind())),
+        }
+    }
+
+    /// `value` with `part` as this part of it.
+    pub fn put(&self, value: Value, number: i64, part: Value) -> Result<Value, String> {
+        match (self, value, part) {
+            (Part::Bits { from, width }, value, part) => {
+                let bits = part.bits().unwrap_or(u64::from(part == Value::Bool(true)));
+                let place = value::low_bits((*width).into()) << from;
+                let kept = value.bits().unwrap_or(0) & !place;
+                Ok(value::unsigned(kept | (bits << from) & place))
+            }
+            (Part::Char(_), Value::Str(mut text), Value::Str(c)) => {
+                let (at, old) = character(&text, number)?;
+                text.replace_range(at..at + old.len_utf8(), &c);
+                Ok(Value::Str(text))
+            }
+            (_, value, _) => Err(format!("{} has no characters", value.kind())),
+        }
+    }
 }
 
 /// Where a value lives: a variable, then the way into it.
@@ -237,13 +327,12 @@ impl Place {
     }
 
     pub fn value_type(&self) -> Type {
-        match self.part {
-            None => self.ty.clone(),
-            Some(Part { width: 1, .. }) => Type::Bool,
-            Some(Part { width, .. }) => Type::Int {
-                bits: width,
-                signed: false,
-            },
+        match (&self.part, &self.ty) {
+            (None, ty) => ty.clone(),
+            (Some(Part::Bits { width: 1, .. }), _) => Type::Bool,
+            (Some(Part::Bits { width, .. }), _) => Type::word(*width),
+            (Some(Part::Char(_)), Type::Str(text)) => Type::Char(*text),
+            (Some(Part::Char(_)), _) => Type::CHAR,
         }
     }
 
@@ -252,9 +341,10 @@ impl Place {
         self.part.is_none() && self.is_steady()
     }
 
-    /// Whether it is the same variable, or the same bits of it, whenever it is asked for.
+    /// Whether it is the same variable, or the same part of it, whenever it is asked for.
     pub fn is_steady(&self) -> bool {
         !matches!(self.base, Base::Deref(_))
+            && !matches!(&self.part, Some(Part::Char(at)) if !matches!(**at, Ir::Const(_)))
             && self.steps.iter().all(|step| match step {
                 Step::Field(_) => true,
                 Step::Index { index, .. } => matches!(index, Ir::Const(_)),
@@ -270,6 +360,8 @@ pub(crate) enum Ir {
     Unary(UnOp, Box<Ir>, Option<(u8, bool)>, Pos),
     Binary(BinOp, Box<Ir>, Box<Ir>, Pos),
     Convert(Type, Box<Ir>, Pos),
+    /// A value of the first type as one of the second that has its bits.
+    Transfer(Box<(Type, Type)>, Box<Ir>, Pos),
     Builtin(Box<BuiltinCall>),
     Call(Box<Call>),
     /// A reference to what is at a place.
@@ -312,7 +404,25 @@ pub(crate) struct BuiltinCall {
     pub eno: Option<Place>,
     /// Where the parts of its value go: `YEAR => y` of `SPLIT_DATE`.
     pub outs: Vec<(usize, Place)>,
+    /// Its value when `EN` is false.
+    pub otherwise: Value,
     pub pos: Pos,
+}
+
+impl BuiltinCall {
+    /// A call that the program does not write as one, with one argument.
+    pub fn new(function: Builtin, arg: Ir, pos: Pos) -> BuiltinCall {
+        BuiltinCall {
+            function,
+            args: vec![arg],
+            width: None,
+            en: None,
+            eno: None,
+            outs: Vec::new(),
+            otherwise: Value::Int(0),
+            pos,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -542,6 +652,44 @@ impl Code {
                 .any(|field| self.has_links(&field.ty)),
             Type::Fb(index) => !self.pous[*index].links.is_empty(),
             _ => false,
+        }
+    }
+
+    /// Gives what was stored in `count` cells from `cell` on to the members of a structure with
+    /// `OVERLAP` that share bits with it, if the cells are in one: `overlaps` are those from cell
+    /// `base` on.
+    pub fn share(
+        &self,
+        overlaps: &[(usize, usize)],
+        base: usize,
+        cells: &mut [Value],
+        cell: usize,
+        count: usize,
+    ) {
+        let after = overlaps.partition_point(|(start, _)| base + start <= cell);
+        let Some(&(start, index)) = after.checked_sub(1).and_then(|at| overlaps.get(at)) else {
+            return;
+        };
+        let (start, shared) = (base + start, &self.structs[index]);
+        let stored = cell - start..cell - start + count;
+        // One stored as a whole has the same bits in all its members.
+        if stored.start >= shared.size || stored.len() >= shared.size {
+            return;
+        }
+        for from in { shared.leaves.iter() }.filter(|leaf| stored.contains(&leaf.cell)) {
+            let bits = from.ty.to_bits(&cells[start + from.cell]);
+            for to in { shared.leaves.iter() }.filter(|leaf| !stored.contains(&leaf.cell)) {
+                let first = from.bit.max(to.bit);
+                let last = (from.bit + from.bits).min(to.bit + to.bits);
+                if first >= last {
+                    continue;
+                }
+                let common = value::low_bits(last - first);
+                let taken = (bits >> (first - from.bit)) & common;
+                let at = &mut cells[start + to.cell];
+                let kept = to.ty.to_bits(at) & !(common << (first - to.bit));
+                *at = to.ty.from_bits(kept | taken << (first - to.bit));
+            }
         }
     }
 

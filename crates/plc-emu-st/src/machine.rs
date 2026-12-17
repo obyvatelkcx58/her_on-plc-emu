@@ -1,11 +1,11 @@
 //! Programs built into a machine, and run a scan at a time.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::Range};
 
 use crate::{
     Direct, Error, Pos,
     ast::Unit,
-    code::{Base, Code, Place, Root, Step},
+    code::{Base, Code, Place, Program, Root, Step, Var},
     compiler,
     exec::{self, Exec, State},
     value::{Address, Type, Value},
@@ -193,6 +193,33 @@ fn is_portable(ty: &Type) -> bool {
     }
 }
 
+/// The cells of variables that a warm restart gives their initial values again. What says
+/// neither `RETAIN` nor `NON_RETAIN` does as what it is in: `keeps`.
+fn forgotten(code: &Code, vars: &[Var], base: usize, keeps: bool, out: &mut Vec<Range<usize>>) {
+    for var in vars {
+        let (keeps, at) = (var.retain.unwrap_or(keeps), base + var.offset);
+        if var.is_linked() && !keeps {
+            out.push(at - 1..at);
+        }
+        forgotten_in(code, &var.ty, at, keeps, out);
+    }
+}
+
+fn forgotten_in(code: &Code, ty: &Type, at: usize, keeps: bool, out: &mut Vec<Range<usize>>) {
+    match ty {
+        Type::Array { len, elem, .. } if !elem.is_elementary() => {
+            let size = code.size(elem);
+            for number in 0..*len {
+                forgotten_in(code, elem, at + number * size, keeps, out);
+            }
+        }
+        Type::Struct(index) => forgotten(code, &code.structs[*index].fields, at, keeps, out),
+        Type::Fb(index) => forgotten(code, &code.pous[*index].vars, at, keeps, out),
+        _ if keeps => {}
+        _ => out.push(at..at + code.size(ty)),
+    }
+}
+
 /// The variables at a cell, the outermost first, by name and type: what a reference that
 /// refers there is shown as.
 type Targets = HashMap<usize, Vec<(String, Type)>>;
@@ -315,45 +342,85 @@ impl Machine {
     /// A warm restart: the variables of the programs and the global ones declared `RETAIN` or
     /// `PERSISTENT` keep their values, the others take their initial values again.
     pub fn warm_reset(&mut self) {
-        let code = &self.code;
-        let mut restore = |at: usize, size: usize| {
-            self.cells[at..at + size].clone_from_slice(&self.initial[at..at + size]);
-        };
-        for var in &code.globals {
-            if !var.retain {
-                restore(var.offset, code.size(&var.ty));
-            }
+        let mut cells = Vec::new();
+        forgotten(&self.code, &self.code.globals, 0, false, &mut cells);
+        for program in self.instances() {
+            let vars = &self.code.pous[program.pou].vars;
+            forgotten(&self.code, vars, program.at, program.keeps, &mut cells);
         }
-        for program in &code.programs {
-            for var in &code.pous[program.pou].vars {
-                if !var.retain {
-                    let link = usize::from(var.is_linked());
-                    restore(program.at + var.offset - link, code.size(&var.ty) + link);
-                }
-            }
+        for range in cells {
+            self.cells[range.clone()].clone_from_slice(&self.initial[range]);
         }
-        self.states = vec![State::default(); code.programs.len()];
+        self.states = vec![State::default(); self.code.programs.len()];
+    }
+
+    /// The program instances, without the function blocks in them that a task of their own runs.
+    fn instances(&self) -> impl Iterator<Item = &Program> {
+        { self.code.programs.iter() }.filter(|program| !program.is_block)
     }
 
     /// The values a warm restart keeps, by their paths as [`Machine::variables`] gives them:
     /// what [`Machine::poke`] gives back to a machine built anew.
     pub fn retained(&self) -> Vec<(String, Value)> {
         let mut out = Vec::new();
-        for var in &self.code.globals {
-            if var.retain && var.is_own() {
-                self.flatten(&var.label, &var.ty, var.offset, None, 0, &mut out);
-            }
-        }
-        for program in &self.code.programs {
-            for var in &self.code.pous[program.pou].vars {
-                if var.retain && var.is_own() && !var.is_hidden() {
-                    let name = format!("{}.{}", program.info.name, var.label);
-                    let at = self.home(var, program.at);
-                    self.flatten(&name, &var.ty, at, None, 0, &mut out);
-                }
-            }
+        self.kept("", &self.code.globals, 0, false, &mut out);
+        for program in self.instances() {
+            let vars = &self.code.pous[program.pou].vars;
+            let name = format!("{}.", program.info.name);
+            self.kept(&name, vars, program.at, program.keeps, &mut out);
         }
         out
+    }
+
+    /// Those of the variables of what begins at cell `base`, which is named `name`.
+    fn kept(
+        &self,
+        name: &str,
+        vars: &[Var],
+        base: usize,
+        keeps: bool,
+        out: &mut Vec<(String, Value)>,
+    ) {
+        for var in vars.iter().filter(|var| var.is_own() && !var.is_hidden()) {
+            let keeps = var.retain.unwrap_or(keeps);
+            let name = format!("{name}{}", var.label);
+            if var.is_linked() {
+                if keeps {
+                    self.flatten(&name, &var.ty, self.home(var, base), None, 0, out);
+                }
+                continue;
+            }
+            self.kept_in(&name, &var.ty, base + var.offset, keeps, out);
+        }
+    }
+
+    fn kept_in(
+        &self,
+        name: &str,
+        ty: &Type,
+        at: usize,
+        keeps: bool,
+        out: &mut Vec<(String, Value)>,
+    ) {
+        match ty {
+            Type::Array { low, len, elem } if !elem.is_elementary() => {
+                let size = self.code.size(elem);
+                for number in 0..*len {
+                    let name = format!("{name}[{}]", low + number as i64);
+                    self.kept_in(&name, elem, at + number * size, keeps, out);
+                }
+            }
+            Type::Struct(index) => {
+                let fields = &self.code.structs[*index].fields;
+                self.kept(&format!("{name}."), fields, at, keeps, out);
+            }
+            Type::Fb(index) => {
+                let vars = &self.code.pous[*index].vars;
+                self.kept(&format!("{name}."), vars, at, keeps, out);
+            }
+            _ if keeps => self.flatten(name, ty, at, None, 0, out),
+            _ => {}
+        }
     }
 
     /// The state `EMU_RANDOM()` starts from; machines with the same one draw the same numbers.
@@ -499,7 +566,7 @@ impl Machine {
                 self.mark(&var.label, &var.ty, var.offset, &mut out);
             }
         }
-        for program in &self.code.programs {
+        for program in self.instances() {
             let ty = Type::Fb(program.pou);
             self.mark(&program.info.name, &ty, program.at, &mut out);
         }
@@ -569,7 +636,7 @@ impl Machine {
                 self.flatten(&var.label, &var.ty, var.offset, targets, 0, &mut out);
             }
         }
-        for program in &self.code.programs {
+        for program in self.instances() {
             for var in &self.code.pous[program.pou].vars {
                 if var.is_own() && !var.is_hidden() {
                     let name = format!("{}.{}", program.info.name, var.label);
@@ -581,18 +648,15 @@ impl Machine {
         }
         for shared in &self.code.shared {
             if let Some(at) = self.fixed(&shared.place) {
-                let Some(part) = shared.place.part else {
+                let Some(part) = &shared.place.part else {
                     let targets = Some(&mut targets);
                     self.flatten(&shared.label, &shared.place.ty, at, targets, 0, &mut out);
                     continue;
                 };
-                let word = self.cells.get(at).and_then(Value::bits).unwrap_or(0);
-                let bits = (word >> part.from) & ((1u64 << part.width) - 1);
-                let value = if part.width == 1 {
-                    Value::Bool(bits == 1)
-                } else {
-                    Value::Int(bits as i64)
-                };
+                // A string may have no such character now.
+                let whole = self.cells.get(at).cloned().unwrap_or_default();
+                let value = part.of(&whole, part.number());
+                let value = value.unwrap_or_else(|_| Value::Str(String::new()));
                 out.push((shared.label.clone(), value));
             }
         }
@@ -691,7 +755,7 @@ impl Machine {
                 found = self.find(&var.label, &var.ty, var.offset, path);
             }
         }
-        for program in &self.code.programs {
+        for program in self.instances() {
             for var in &self.code.pous[program.pou].vars {
                 if found.is_none() && var.is_own() && !var.is_hidden() {
                     let name = format!("{}.{}", program.info.name, var.label);
@@ -704,11 +768,17 @@ impl Machine {
                 if !shared.writable {
                     return Err(format!("{} is READ_ONLY", shared.label));
                 }
-                let at = self.fixed(&shared.place);
-                let Some(at) = at.filter(|_| shared.place.part.is_none()) else {
+                let place = &shared.place;
+                let Some(at) = self.fixed(place) else {
                     return Err(format!("{} is not a variable of the memory", shared.label));
                 };
-                found = Some((at, shared.place.ty.clone()));
+                if let Some(part) = &place.part {
+                    let value = place.value_type().coerce(value)?;
+                    let whole = part.put(self.cells[at].clone(), part.number(), value)?;
+                    self.put(at, place.ty.coerce(whole)?);
+                    return Ok(());
+                }
+                found = Some((at, place.ty.clone()));
             }
         }
         let Some((at, ty)) = found else {
@@ -719,8 +789,14 @@ impl Machine {
                 "{path} is a reference: the program sets what it refers to"
             ));
         }
-        self.cells[at] = ty.coerce(value)?;
+        self.put(at, ty.coerce(value)?);
         Ok(())
+    }
+
+    /// Stores a value in a cell, and what shares its bytes takes it.
+    fn put(&mut self, at: usize, value: Value) {
+        self.cells[at] = value;
+        self.code.share(&self.code.overlaps, 0, &mut self.cells, at, 1);
     }
 
     /// The global variables other machines may share: name as spelled, and type.
@@ -787,8 +863,12 @@ impl Machine {
         let ty = ty.clone();
         if let Ok(value) = ty.coerce(value) {
             match ty {
-                Type::Array { .. } => self.code.spread(&ty, value, &mut self.cells, at),
-                _ => self.cells[at] = value,
+                Type::Array { .. } => {
+                    let size = self.code.size(&ty);
+                    self.code.spread(&ty, value, &mut self.cells, at);
+                    self.code.share(&self.code.overlaps, 0, &mut self.cells, at, size);
+                }
+                _ => self.put(at, value),
             }
         }
     }

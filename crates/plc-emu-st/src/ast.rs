@@ -12,6 +12,8 @@ pub enum TypeRef {
     Named(String, Pos),
     /// `STRING[80]`: a string type by name, and the characters there is room for.
     Sized(String, Box<Expr>, Pos),
+    /// `INT(0..100)`: an integer type by name, and the lowest and the highest value.
+    Subrange(String, Box<Expr>, Box<Expr>, Pos),
     /// `ARRAY[low..high, ...] OF type`.
     Array(Vec<(Expr, Expr)>, Box<TypeRef>),
     /// `ARRAY[*, ...] OF type`: of so many dimensions, whatever their bounds.
@@ -45,7 +47,7 @@ pub enum ArrayInit {
 /// A declared variable.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VarDecl {
-    /// Its name.
+    /// Its name; of one that has none, `VAR AT %MW6 : INT; END_VAR`, its address.
     pub name: String,
     /// Its name as the source spells it.
     pub label: String,
@@ -71,12 +73,14 @@ pub enum Edge {
 }
 
 /// Where a variable is located.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum At {
     /// `AT %MW100`.
     Direct(Direct),
     /// `AT %M*`: in this area, at the address that `VAR_CONFIG` gives.
     Open(char),
+    /// `AT %B2`, `AT %X3.0`: so many bits from the start of the structure it is a member of.
+    Within(u32),
 }
 
 /// Who may reach a variable or a method from outside its function block or class.
@@ -119,8 +123,9 @@ pub struct VarBlock {
     pub class: VarClass,
     /// `CONSTANT`.
     pub constant: bool,
-    /// `RETAIN` or `PERSISTENT`: its variables keep their values through a warm restart.
-    pub retain: bool,
+    /// `RETAIN` or `PERSISTENT`: its variables keep their values through a warm restart; with
+    /// `NON_RETAIN` they do not. Where it says neither, they do as the instance they are in.
+    pub retain: Option<bool>,
     /// `PRIVATE` and the like.
     pub access: Access,
     /// Its variables.
@@ -229,6 +234,8 @@ pub struct Pou {
     pub implements: Vec<Named>,
     /// Its methods.
     pub methods: Vec<Pou>,
+    /// `VAR_ACCESS` of a program.
+    pub shared: Vec<AccessPath>,
     /// Who may call a method.
     pub access: Access,
     /// `FINAL`: nothing extends it, or overrides it.
@@ -269,6 +276,8 @@ pub struct TypeDecl {
 pub enum TypeKind {
     /// `STRUCT ... END_STRUCT`: its fields.
     Struct(Vec<VarDecl>),
+    /// `STRUCT OVERLAP ... END_STRUCT`: its fields share the bytes they have in common.
+    Overlap(Vec<VarDecl>),
     /// `(A, B := 5, C) UINT := B`.
     Enum {
         /// Its values, each with the number it is given, if any.
@@ -298,7 +307,8 @@ pub struct Task {
     pub single: Option<Expr>,
 }
 
-/// `PROGRAM instance WITH task : type(input := x, output => y);` of a configuration.
+/// `PROGRAM instance WITH task : type(input := x, output => y, block WITH other);` of a
+/// configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Instance {
     /// The instance's name.
@@ -309,11 +319,16 @@ pub struct Instance {
     pub program: String,
     /// What its inputs take before each run, and its outputs go to after it.
     pub args: Vec<Arg>,
+    /// The function blocks in it that a task of their own runs, with that task.
+    pub blocks: Vec<(Expr, String)>,
+    /// `RETAIN` or `NON_RETAIN`, if it says.
+    pub retain: Option<bool>,
     /// Where it is declared.
     pub pos: Pos,
 }
 
-/// `name : path : type READ_WRITE;` of `VAR_ACCESS`: a name for a variable wherever it is.
+/// `name : path : type READ_WRITE;` of `VAR_ACCESS`, in a configuration or a program: a name for
+/// a variable wherever it is.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccessPath {
     /// The name, as the source spells it.
@@ -365,8 +380,8 @@ pub struct Unit {
     pub access: Vec<AccessPath>,
     /// `VAR_CONFIG` of its configuration.
     pub settings: Vec<Setting>,
-    /// The namespaces it declares `INTERNAL`, by their full names: what is in one is for the
-    /// namespace around it alone.
+    /// What it declares `INTERNAL`, by full names: namespaces, types, functions, function blocks,
+    /// classes and interfaces. They are for the namespace around them alone.
     pub internal: Vec<String>,
     /// The conditions of its `ASSERT`s as the source writes them, by where each `ASSERT` is.
     pub asserts: Vec<(Pos, String)>,
@@ -457,7 +472,7 @@ pub enum Expr {
     /// `base.3`, `base.%X3`, `base.%B1`: a part of an integer, so many bits wide, the first such
     /// part being 0.
     Part(Box<Expr>, u8, u8, Pos),
-    /// `base[i, j]`
+    /// `base[i, j]`: an element of an array, or a character of a string.
     Index(Box<Expr>, Vec<Expr>, Pos),
     /// `base^`: what a reference refers to.
     Deref(Box<Expr>, Pos),
@@ -525,12 +540,7 @@ impl Expr {
             Expr::Unary(UnOp::Neg, operand, _) => format!("-{}", inner(operand)),
             Expr::Unary(UnOp::Not, operand, _) => format!("NOT {}", inner(operand)),
             Expr::Binary(op, left, right, _) => {
-                let left = match inner(left) {
-                    // ** binds tighter than a sign.
-                    base if *op == BinOp::Pow && base.starts_with('-') => format!("({base})"),
-                    left => left,
-                };
-                format!("{left} {} {}", op.symbol(), inner(right))
+                format!("{} {} {}", inner(left), op.symbol(), inner(right))
             }
             Expr::Call(callee, args, _) => {
                 let args: Vec<String> = { args.iter() }

@@ -152,9 +152,9 @@ const fn counter(up: bool, count: usize) -> [Field; 6] {
     [
         field(if up { "CU" } else { "CD" }, Type::Bool, Input),
         field(if up { "R" } else { "LD" }, Type::Bool, Input),
-        field("PV", Type::Int { bits, signed }, Input),
+        field("PV", Type::int(bits, signed), Input),
         field("Q", Type::Bool, Output),
-        field("CV", Type::Int { bits, signed }, Output),
+        field("CV", Type::int(bits, signed), Output),
         field("M", Type::Bool, Local),
     ]
 }
@@ -165,10 +165,10 @@ const fn both_ways(count: usize) -> [Field; 10] {
         field("CD", Type::Bool, Input),
         field("R", Type::Bool, Input),
         field("LD", Type::Bool, Input),
-        field("PV", Type::Int { bits, signed }, Input),
+        field("PV", Type::int(bits, signed), Input),
         field("QU", Type::Bool, Output),
         field("QD", Type::Bool, Output),
-        field("CV", Type::Int { bits, signed }, Output),
+        field("CV", Type::int(bits, signed), Output),
         field("MU", Type::Bool, Local),
         field("MD", Type::Bool, Local),
     ]
@@ -1397,7 +1397,8 @@ mod tests {
         assert_eq!(call("MUX", &[int(1), int(10), int(20)]), Ok(int(20)));
         assert!(call("MUX", &[int(2), int(10), int(20)]).is_err());
         assert_eq!(call("TRUNC", &[real(-2.7)]), Ok(int(-2)));
-        assert_eq!(call("ROUND", &[real(2.5)]), Ok(int(3)));
+        assert_eq!(call("ROUND", &[real(2.5)]), Ok(int(2)));
+        assert_eq!(call("ROUND", &[real(-3.5)]), Ok(int(-4)));
         assert_eq!(call("ADD", &[int(1), int(2), int(3)]), Ok(int(6)));
         assert_eq!(call("GT", &[int(3), int(2), int(1)]), Ok(Value::Bool(true)));
         assert_eq!(

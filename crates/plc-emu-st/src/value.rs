@@ -82,9 +82,13 @@ impl Default for Value {
     }
 }
 
-/// To the nearest integer, halves away from zero; what is not a number is 0.
+/// To the nearest integer, halves to the even one; what is not a number is 0.
 pub(crate) fn round(x: f64) -> i64 {
-    if x.is_nan() { 0 } else { x.round() as i64 }
+    if x.is_nan() {
+        0
+    } else {
+        x.round_ties_even() as i64
+    }
 }
 
 /// The milliseconds of a day.
@@ -104,6 +108,11 @@ pub(crate) fn whole(n: i128) -> Value {
     i64::try_from(n).map_or_else(|_| unsigned(n as u64), Value::Int)
 }
 
+/// The lowest bits of a number, so many of them, as a mask.
+pub(crate) fn low_bits(count: usize) -> u64 {
+    u64::MAX.checked_shr(64 - count.min(64) as u32).unwrap_or(0)
+}
+
 /// `n` as an integer of so many bits holds it, as a value: what does not fit wraps around.
 pub(crate) fn fit(n: i64, bits: u8, signed: bool) -> Value {
     match (bits, signed) {
@@ -112,10 +121,10 @@ pub(crate) fn fit(n: i64, bits: u8, signed: bool) -> Value {
     }
 }
 
-/// The integer nearest to a real number, halves away from zero; what is not a number is 0.
+/// The integer nearest to a real number, halves to the even one; what is not a number is 0.
 pub(crate) fn nearest(x: f64) -> Value {
     if x >= i64::MAX as f64 {
-        unsigned(x.round() as u64)
+        unsigned(x as u64)
     } else {
         Value::Int(round(x))
     }
@@ -160,13 +169,50 @@ fn timed(clock: Clock, ns: i128, long: bool) -> Result<Value, String> {
 /// The milliseconds from the start of 1970 to the midnight of a day of the calendar, if there
 /// is such a day.
 pub(crate) fn date_of(year: i64, month: i64, day: i64) -> Option<i64> {
-    Some(days_from_civil(year, month, day)? * DAY_MS)
+    let past = usize::try_from(month).ok()?.checked_sub(1)?;
+    let months = months(year);
+    if !(1..=9999).contains(&year) || !(1..=*months.get(past)?).contains(&day) {
+        return None;
+    }
+    let days = new_year(year) + months[..past].iter().sum::<i64>() + day - 1;
+    Some(days * DAY_MS)
 }
 
 /// The year, the month and the day `ms` from the start of 1970 falls on.
 pub(crate) fn date_parts(ms: i64) -> [i64; 3] {
-    let (year, month, day) = civil_from_days(ms.div_euclid(DAY_MS));
+    let days = ms.div_euclid(DAY_MS);
+    // 400 years have 146097 days: by their average, this is the year or the one beside it.
+    let mut year = 1970 + (days * 400).div_euclid(146_097);
+    while new_year(year) > days {
+        year -= 1;
+    }
+    while new_year(year + 1) <= days {
+        year += 1;
+    }
+    let (mut month, mut day) = (1, days - new_year(year) + 1);
+    for length in months(year) {
+        if day <= length {
+            break;
+        }
+        day -= length;
+        month += 1;
+    }
     [year, month, day]
+}
+
+/// How many days each month of a year has.
+fn months(year: i64) -> [i64; 12] {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let february = if leap { 29 } else { 28 };
+    [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+}
+
+/// The days from the start of 1970 to that of a year.
+fn new_year(year: i64) -> i64 {
+    let past = year - 1;
+    let leap_days = past.div_euclid(4) - past.div_euclid(100) + past.div_euclid(400);
+    // The year 1970 starts 719162 days after the year 1.
+    past * 365 + leap_days - 719_162
 }
 
 /// The milliseconds since midnight of a time of day, if there is such a time.
@@ -181,47 +227,6 @@ pub(crate) fn tod_of(hour: i64, minute: i64, second: i64, ms: i64) -> Option<i64
 /// The hour, the minute, the second and the millisecond of `ms` since midnight.
 pub(crate) fn tod_parts(ms: i64) -> [i64; 4] {
     [ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000]
-}
-
-/// The days from the start of 1970 to a day of the calendar, if there is such a day.
-fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let length = match month {
-        2 if leap => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        1..=12 => 31,
-        _ => return None,
-    };
-    if !(1..=9999).contains(&year) || !(1..=length).contains(&day) {
-        return None;
-    }
-    // The year from March on: the leap day is its last one. 146097 days make 400 years.
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let of_era = year.rem_euclid(400);
-    let of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let day_of_era = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
-    Some(era * 146_097 + day_of_era - 719_468)
-}
-
-/// The year, month and day that lie `days` from the start of 1970.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let days = days + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days.rem_euclid(146_097);
-    let of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let of_year = day_of_era - (365 * of_era + of_era / 4 - of_era / 100);
-    let shifted = (5 * of_year + 2) / 153;
-    let day = of_year - (153 * shifted + 2) / 5 + 1;
-    let month = if shifted < 10 {
-        shifted + 3
-    } else {
-        shifted - 9
-    };
-    let year = of_era + era * 400 + i64::from(month <= 2);
-    (year, month, day)
 }
 
 /// `2026-12-16` as the milliseconds to its midnight.
@@ -488,6 +493,11 @@ impl Text {
         Text { max: None, coding }
     }
 
+    /// The bytes of one character on a controller.
+    fn unit(self) -> usize {
+        if self.coding == Coding::Utf16 { 2 } else { 1 }
+    }
+
     /// `s` without the characters there is no room for.
     fn cut(self, mut s: String) -> String {
         let room = self.max.unwrap_or(STRING_LIMIT) as usize;
@@ -502,6 +512,26 @@ impl Text {
     }
 }
 
+/// What the declaration of an integer says besides its bits and its sign. It does not make
+/// another type of it: a `WORD` and a `UINT` go into each other, and so does an `INT(0..100)`
+/// into an `INT`.
+#[derive(Debug, Clone, Default)]
+pub struct Declared {
+    /// A bit string, such as `WORD`, and not a number, such as `UINT`.
+    pub is_word: bool,
+    /// The lowest and the highest value of a subrange, `INT(0..100)`.
+    pub range: Option<Box<(i128, i128)>>,
+    /// The names that its type gives some of its values, by their number in the machine:
+    /// `DWORD (RED := 16#FF0000)`.
+    pub(crate) names: Option<usize>,
+}
+
+impl PartialEq for Declared {
+    fn eq(&self, _: &Declared) -> bool {
+        true
+    }
+}
+
 /// The type of a variable.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Type {
@@ -513,6 +543,8 @@ pub enum Type {
         bits: u8,
         /// Whether it has a sign: `INT` has, `UINT` and `WORD` have not.
         signed: bool,
+        /// Which of the two it is, and its limits.
+        declared: Declared,
     },
     /// `REAL`: 32 bits.
     Real,
@@ -570,45 +602,47 @@ pub enum Type {
 
 impl Type {
     /// `SINT`.
-    pub const SINT: Type = Type::Int {
-        bits: 8,
-        signed: true,
-    };
+    pub const SINT: Type = Type::int(8, true);
     /// `INT`.
-    pub const INT: Type = Type::Int {
-        bits: 16,
-        signed: true,
-    };
+    pub const INT: Type = Type::int(16, true);
     /// `DINT`.
-    pub const DINT: Type = Type::Int {
-        bits: 32,
-        signed: true,
-    };
+    pub const DINT: Type = Type::int(32, true);
     /// `LINT`.
-    pub const LINT: Type = Type::Int {
-        bits: 64,
-        signed: true,
-    };
-    /// `USINT`, `BYTE`.
-    pub const USINT: Type = Type::Int {
-        bits: 8,
-        signed: false,
-    };
-    /// `UINT`, `WORD`.
-    pub const UINT: Type = Type::Int {
-        bits: 16,
-        signed: false,
-    };
-    /// `UDINT`, `DWORD`.
-    pub const UDINT: Type = Type::Int {
-        bits: 32,
-        signed: false,
-    };
-    /// `ULINT`, `LWORD`.
-    pub const ULINT: Type = Type::Int {
-        bits: 64,
-        signed: false,
-    };
+    pub const LINT: Type = Type::int(64, true);
+    /// `USINT`.
+    pub const USINT: Type = Type::int(8, false);
+    /// `UINT`.
+    pub const UINT: Type = Type::int(16, false);
+    /// `UDINT`.
+    pub const UDINT: Type = Type::int(32, false);
+    /// `ULINT`.
+    pub const ULINT: Type = Type::int(64, false);
+
+    /// A number of so many bits.
+    pub const fn int(bits: u8, signed: bool) -> Type {
+        Type::Int {
+            bits,
+            signed,
+            declared: Declared {
+                is_word: false,
+                range: None,
+                names: None,
+            },
+        }
+    }
+
+    /// A bit string of so many bits: `BYTE`, `WORD`, `DWORD`, `LWORD`.
+    pub const fn word(bits: u8) -> Type {
+        Type::Int {
+            bits,
+            signed: false,
+            declared: Declared {
+                is_word: true,
+                range: None,
+                names: None,
+            },
+        }
+    }
 
     /// `STRING`.
     pub const STRING: Type = Type::Str(Text::of(Coding::Byte));
@@ -623,10 +657,14 @@ impl Type {
             "INT" => Type::INT,
             "DINT" => Type::DINT,
             "LINT" => Type::LINT,
-            "USINT" | "BYTE" => Type::USINT,
-            "UINT" | "WORD" => Type::UINT,
-            "UDINT" | "DWORD" => Type::UDINT,
-            "ULINT" | "LWORD" => Type::ULINT,
+            "USINT" => Type::USINT,
+            "UINT" => Type::UINT,
+            "UDINT" => Type::UDINT,
+            "ULINT" => Type::ULINT,
+            "BYTE" => Type::word(8),
+            "WORD" => Type::word(16),
+            "DWORD" => Type::word(32),
+            "LWORD" => Type::word(64),
             "REAL" => Type::Real,
             "LREAL" => Type::LReal,
             "TIME" => Type::Time,
@@ -650,18 +688,29 @@ impl Type {
     pub fn name(&self) -> String {
         match self {
             Type::Bool => "BOOL".into(),
-            Type::Int { bits, signed } => {
-                let name = match (bits, signed) {
-                    (8, true) => "SINT",
-                    (16, true) => "INT",
-                    (32, true) => "DINT",
-                    (_, true) => "LINT",
-                    (8, false) => "USINT",
-                    (16, false) => "UINT",
-                    (32, false) => "UDINT",
-                    (_, false) => "ULINT",
+            Type::Int {
+                bits,
+                signed,
+                declared,
+            } => {
+                let name = match (bits, signed, declared.is_word) {
+                    (8, true, _) => "SINT",
+                    (16, true, _) => "INT",
+                    (32, true, _) => "DINT",
+                    (_, true, _) => "LINT",
+                    (8, _, false) => "USINT",
+                    (16, _, false) => "UINT",
+                    (32, _, false) => "UDINT",
+                    (_, _, false) => "ULINT",
+                    (8, ..) => "BYTE",
+                    (16, ..) => "WORD",
+                    (32, ..) => "DWORD",
+                    _ => "LWORD",
                 };
-                name.into()
+                match declared.range.as_deref() {
+                    Some((low, high)) => format!("{name}({low}..{high})"),
+                    None => name.into(),
+                }
             }
             Type::Real => "REAL".into(),
             Type::LReal => "LREAL".into(),
@@ -711,12 +760,17 @@ impl Type {
         matches!(self, Type::Ref(_) | Type::Alias(_) | Type::Interface(_))
     }
 
-    /// Its value before anything is stored: zero, false, an empty string. A structure or a
-    /// function block comes out empty: its members are the machine's to fill.
+    /// Its value before anything is stored: zero, false, an empty string, the lowest value of a
+    /// subrange. A structure or a function block comes out empty: its members are the machine's
+    /// to fill.
     pub fn zero(&self) -> Value {
         match self {
             Type::Bool => Value::Bool(false),
-            Type::Int { .. } | Type::Enum(_) => Value::Int(0),
+            Type::Int { declared, .. } => match &declared.range {
+                Some(range) => whole(range.0),
+                None => Value::Int(0),
+            },
+            Type::Enum(_) => Value::Int(0),
             Type::Real | Type::LReal => Value::Real(0.0),
             Type::Time => Value::Time(0),
             Type::LTime => Value::LTime(0),
@@ -735,6 +789,106 @@ impl Type {
         }
     }
 
+    /// The lowest and the highest value of an integer type, or of a subrange of one.
+    pub(crate) fn limits(&self) -> Option<(i128, i128)> {
+        let Type::Int {
+            bits,
+            signed,
+            declared,
+        } = self
+        else {
+            return None;
+        };
+        Some(match &declared.range {
+            Some(range) => **range,
+            None if *signed => (-(1 << (bits - 1)), (1 << (bits - 1)) - 1),
+            None => (0, (1 << bits) - 1),
+        })
+    }
+
+    /// Whether a subrange limits its values, or those of its elements.
+    pub(crate) fn is_limited(&self) -> bool {
+        match self {
+            Type::Int { declared, .. } => declared.range.is_some(),
+            Type::Array { elem, .. } => elem.is_limited(),
+            _ => false,
+        }
+    }
+
+    /// Whether a variable of one type may be used as one of the other, which is the same but for
+    /// its limits.
+    pub(crate) fn limits_alike(&self, other: &Type) -> bool {
+        match (self, other) {
+            (Type::Array { elem, .. }, Type::Array { elem: of, .. }) => elem.limits_alike(of),
+            _ => self.limits() == other.limits(),
+        }
+    }
+
+    /// The type without the limits of a subrange: that of what is worked out of its values.
+    pub(crate) fn unlimited(&self) -> Type {
+        match self {
+            Type::Int {
+                bits,
+                signed,
+                declared,
+            } if declared.is_word && !signed => Type::word(*bits),
+            Type::Int { bits, signed, .. } => Type::int(*bits, *signed),
+            Type::Array { low, len, elem } => Type::Array {
+                low: *low,
+                len: *len,
+                elem: Box::new(elem.unlimited()),
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// How many bytes a value of it takes on a controller; `None` where that is the controller's
+    /// own matter, or the matter of what it is made of.
+    pub(crate) fn bytes(&self) -> Option<usize> {
+        Some(match self {
+            Type::Bool => 1,
+            Type::Int { bits, .. } => usize::from(bits / 8),
+            Type::Real | Type::Time | Type::Date | Type::Tod | Type::Dt => 4,
+            Type::LReal | Type::LTime | Type::LTod | Type::LDt => 8,
+            Type::Ref(_) | Type::Alias(_) | Type::Interface(_) => 8,
+            Type::Char(text) => text.unit(),
+            Type::Str(text) if text.coding != Coding::Utf8 => (text.max? as usize + 1) * text.unit(),
+            _ => return None,
+        })
+    }
+
+    /// The bits of one value of it, as the lowest ones of a number: a date is its seconds, a
+    /// character its code.
+    pub(crate) fn to_bits(&self, value: &Value) -> u64 {
+        let bits = match (self, value) {
+            (Type::Real, Value::Real(x)) => u64::from((*x as f32).to_bits()),
+            (_, Value::Real(x)) => x.to_bits(),
+            (_, Value::Str(s)) => s.chars().next().map_or(0, |c| u32::from(c).into()),
+            (_, value) => convert(&Type::LINT, value.clone())
+                .ok()
+                .and_then(|value| value.bits())
+                .unwrap_or(0),
+        };
+        bits & low_bits(self.bytes().unwrap_or(0) * 8)
+    }
+
+    /// The value that has these bits: what [`Type::to_bits`] makes of it.
+    pub(crate) fn from_bits(&self, bits: u64) -> Value {
+        let value = match self {
+            Type::Bool => return Value::Bool(bits & 1 == 1),
+            Type::Real => return Value::Real(f32::from_bits(bits as u32).into()),
+            Type::LReal => return Value::Real(f64::from_bits(bits)),
+            Type::Char(_) => {
+                let c = char::from_u32(bits as u32).unwrap_or('\0');
+                return Value::Str(c.into());
+            }
+            Type::Int { bits: size, signed, .. } => return fit(bits as i64, *size, *signed),
+            // The others are numbers with a sign.
+            other => wrap(bits as i64, (other.bytes().unwrap_or(8) * 8) as u8, true),
+        };
+        convert(self, Value::Int(value)).unwrap_or_else(|_| self.zero())
+    }
+
     /// What a value of time of this type counts, and whether in nanoseconds.
     fn clock(&self) -> Option<(Clock, bool)> {
         Some(match self {
@@ -751,8 +905,9 @@ impl Type {
 
     /// `value` as a variable of this type holds it. An integer wraps to the type's bits, a real
     /// number going into an integer is rounded, a `REAL` keeps 32 bits of precision, a string
-    /// the characters it has room for. Numbers, conditions and durations go into one another; a
-    /// date, a time of day, a string, an array or a structure only into its like.
+    /// the characters it has room for, and what is outside of a subrange is an error. Numbers,
+    /// conditions and durations go into one another; a date, a time of day, a string, an array
+    /// or a structure only into its like.
     pub fn coerce(&self, value: Value) -> Result<Value, String> {
         let mismatch = |value: &Value| format!("{} does not go into {}", value.kind(), self.name());
         Ok(match self {
@@ -761,14 +916,27 @@ impl Type {
                 Value::Int(_) | Value::Big(_) => Value::Bool(value != Value::Int(0)),
                 _ => return Err(mismatch(&value)),
             },
-            Type::Int { bits, signed } => match &value {
-                Value::Int(n) | Value::Time(n) | Value::LTime(n) => fit(*n, *bits, *signed),
-                Value::Big(n) => fit(*n as i64, *bits, *signed),
-                Value::Bool(b) => Value::Int(i64::from(*b)),
-                Value::Real(x) if (*bits, *signed) == (64, false) && *x > 0.0 => nearest(*x),
-                Value::Real(x) => fit(round(*x), *bits, *signed),
-                _ => return Err(mismatch(&value)),
-            },
+            Type::Int {
+                bits,
+                signed,
+                declared,
+            } => {
+                let held = match &value {
+                    Value::Int(n) | Value::Time(n) | Value::LTime(n) => fit(*n, *bits, *signed),
+                    Value::Big(n) => fit(*n as i64, *bits, *signed),
+                    Value::Bool(b) => Value::Int(i64::from(*b)),
+                    Value::Real(x) if (*bits, *signed) == (64, false) && *x > 0.0 => nearest(*x),
+                    Value::Real(x) => fit(round(*x), *bits, *signed),
+                    _ => return Err(mismatch(&value)),
+                };
+                if let Some((low, high)) = declared.range.as_deref() {
+                    let n = exact(&value).or(exact(&held)).unwrap_or(*low);
+                    if !(*low..=*high).contains(&n) {
+                        return Err(format!("{n} is outside {low}..{high}"));
+                    }
+                }
+                held
+            }
             Type::Enum(_) => match &value {
                 Value::Int(_) | Value::Big(_) => value,
                 Value::Bool(b) => Value::Int(i64::from(*b)),
@@ -898,6 +1066,54 @@ pub fn convert(to: &Type, value: Value) -> Result<Value, String> {
             _ => to.coerce(value),
         },
     }
+}
+
+/// Whether the standard has a conversion take the bits of a value and not its number: between a
+/// real number and the bit string of its size, and from a number with a sign to a longer bit
+/// string.
+pub(crate) fn copies_bits(from: &Type, to: &Type) -> bool {
+    let word = |ty: &Type| match ty {
+        Type::Int { bits, declared, .. } if declared.is_word => Some(*bits),
+        _ => None,
+    };
+    match (from, to) {
+        (Type::Real, other) | (other, Type::Real) => word(other) == Some(32),
+        (Type::LReal, other) | (other, Type::LReal) => word(other) == Some(64),
+        (
+            Type::Int {
+                bits, signed: true, ..
+            },
+            to,
+        ) => word(to).is_some_and(|size| size > *bits),
+        _ => false,
+    }
+}
+
+/// `value`, of type `from`, with its bits as the lowest ones of a value of type `to`: the others
+/// are 0.
+pub(crate) fn transfer(from: &Type, to: &Type, value: Value) -> Result<Value, String> {
+    Ok(to.from_bits(from.to_bits(&from.coerce(value)?)))
+}
+
+/// The value of a literal of type `ty`, such as `INT#5`: one that the type does not have is an
+/// error. With `bits`, the literal gives its base, `INT#16#FFFF`, and so the bits of its value.
+pub(crate) fn literal_of(ty: &Type, value: Value, bits: bool) -> Result<Value, String> {
+    let fits = match (ty, &value) {
+        (Type::Bool, Value::Int(n)) => matches!(n, 0 | 1),
+        (Type::Bool, Value::Bool(_)) => true,
+        (_, Value::Bool(_)) | (Type::Int { .. }, Value::Real(_)) => false,
+        (Type::Int { bits: size, .. }, _) => {
+            let n = exact(&value).unwrap_or(0);
+            let (low, high) = ty.limits().unwrap_or_default();
+            (low..=high).contains(&n) || (bits && (0..1 << size).contains(&n))
+        }
+        (Type::Char(_), Value::Int(_)) => return convert(ty, value),
+        _ => true,
+    };
+    if !fits {
+        return Err(format!("{} has no value {value}", ty.name()));
+    }
+    ty.coerce(value)
 }
 
 /// The value of a type a text spells.
@@ -1181,8 +1397,9 @@ mod tests {
         assert_eq!(wrap(300, 8, false), 44);
         assert_eq!(wrap(-1, 64, false), -1);
         assert_eq!(Type::INT.coerce(Value::Int(40000)), Ok(Value::Int(-25536)));
-        assert_eq!(Type::UINT.coerce(Value::Real(2.5)), Ok(Value::Int(3)));
-        assert_eq!(Type::INT.coerce(Value::Real(-2.5)), Ok(Value::Int(-3)));
+        assert_eq!(Type::UINT.coerce(Value::Real(2.5)), Ok(Value::Int(2)));
+        assert_eq!(Type::UINT.coerce(Value::Real(3.5)), Ok(Value::Int(4)));
+        assert_eq!(Type::INT.coerce(Value::Real(-2.5)), Ok(Value::Int(-2)));
         assert_eq!(Type::DINT.coerce(Value::Real(f64::NAN)), Ok(Value::Int(0)));
         assert_eq!(Type::Bool.coerce(Value::Int(2)), Ok(Value::Bool(true)));
         assert!(Type::Bool.coerce(Value::Real(1.0)).is_err());
@@ -1191,12 +1408,13 @@ mod tests {
 
     #[test]
     fn days_of_the_calendar() {
-        assert_eq!(days_from_civil(1970, 1, 1), Some(0));
-        assert_eq!(days_from_civil(2000, 2, 29), Some(11_016));
-        assert_eq!(days_from_civil(2026, 12, 16), Some(20_803));
-        assert_eq!(days_from_civil(1969, 12, 31), Some(-1));
+        let days_of = |year, month, day| date_of(year, month, day).map(|ms| ms / DAY_MS);
+        assert_eq!(days_of(1970, 1, 1), Some(0));
+        assert_eq!(days_of(2000, 2, 29), Some(11_016));
+        assert_eq!(days_of(2026, 12, 16), Some(20_803));
+        assert_eq!(days_of(1969, 12, 31), Some(-1));
         // Every day there and back, over the leap years of four centuries.
-        let mut days = days_from_civil(1899, 12, 31).unwrap();
+        let mut days = days_of(1899, 12, 31).unwrap();
         for year in 1900..=2400 {
             let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
             for (month, length) in [
@@ -1219,19 +1437,15 @@ mod tests {
                 for day in 1..=length {
                     days += 1;
                     let month = month as i64 + 1;
-                    assert_eq!(days_from_civil(year, month, day), Some(days));
-                    assert_eq!(civil_from_days(days), (year, month, day));
+                    assert_eq!(days_of(year, month, day), Some(days));
+                    assert_eq!(date_parts(days * DAY_MS), [year, month, day]);
                 }
             }
         }
         for (year, month, day) in [(2026, 2, 29), (2100, 2, 29), (2026, 13, 1), (2026, 4, 31)] {
-            assert_eq!(
-                days_from_civil(year, month, day),
-                None,
-                "{year}-{month}-{day}"
-            );
+            assert_eq!(days_of(year, month, day), None, "{year}-{month}-{day}");
         }
-        assert_eq!(days_from_civil(0, 1, 1), None);
+        assert_eq!(days_of(0, 1, 1), None);
     }
 
     #[test]

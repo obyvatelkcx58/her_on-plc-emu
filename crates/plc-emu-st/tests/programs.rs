@@ -194,7 +194,7 @@ fn integers_and_reals_behave_as_their_types() {
     assert_eq!(int(&m, "P.rotated"), 0xF00F);
     assert_eq!((int(&m, "P.quotient"), int(&m, "P.remainder")), (3, -1));
     assert_eq!(real(&m, "P.ratio"), 3.5);
-    assert_eq!(int(&m, "P.rounded"), 3);
+    assert_eq!(int(&m, "P.rounded"), 2);
     assert_eq!(real(&m, "P.third"), f64::from(1.0f32 / 3.0));
     assert_eq!(real(&m, "P.long"), 1.0 / 3.0);
     assert_eq!(int(&m, "P.unsigned"), 65535);
@@ -527,10 +527,10 @@ impl Resolver for Bench {
     }
 
     fn direct(&mut self, address: &Direct, ty: Option<&Type>) -> Result<(u32, Type), String> {
-        if address.location == 'I' && address.index > 100 {
+        if address.location == 'I' && address.numbers[0] > 100 {
             return Err("this device has 100 inputs".into());
         }
-        let ty = match (ty, address.size, address.bit) {
+        let ty = match (ty, address.size, address.numbers.get(1)) {
             (Some(ty), _, _) => ty.clone(),
             (None, Some('X') | None, _) | (None, _, Some(_)) => Type::Bool,
             (None, Some('D'), _) => Type::DINT,

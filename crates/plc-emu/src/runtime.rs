@@ -111,6 +111,7 @@ fn to_value(ty: &Type, x: f64) -> Value {
         Type::Int {
             bits: 64,
             signed: false,
+            ..
         } if x >= 9_223_372_036_854_775_808.0 => Value::Big(x.round() as u64),
         Type::Int { .. } => Value::Int(x.round() as i64),
         Type::Real => Value::Real(f64::from(x as f32)),
@@ -257,6 +258,7 @@ fn direct_type(words: u16, bit: bool, declared: Option<&Type>) -> Result<(DataTy
                 Type::Int {
                     bits: 8 | 16,
                     signed: true,
+                    ..
                 },
             ) => DataType::Int16,
             (
@@ -264,6 +266,7 @@ fn direct_type(words: u16, bit: bool, declared: Option<&Type>) -> Result<(DataTy
                 Type::Int {
                     bits: 8 | 16,
                     signed: false,
+                    ..
                 },
             ) => DataType::Uint16,
             (
@@ -271,6 +274,7 @@ fn direct_type(words: u16, bit: bool, declared: Option<&Type>) -> Result<(DataTy
                 Type::Int {
                     bits: 32,
                     signed: true,
+                    ..
                 },
             )
             | (2, Type::Time) => DataType::Int32,
@@ -279,6 +283,7 @@ fn direct_type(words: u16, bit: bool, declared: Option<&Type>) -> Result<(DataTy
                 Type::Int {
                     bits: 32,
                     signed: false,
+                    ..
                 },
             ) => DataType::Uint32,
             (2, Type::Real) => DataType::Float32,
@@ -287,6 +292,7 @@ fn direct_type(words: u16, bit: bool, declared: Option<&Type>) -> Result<(DataTy
                 Type::Int {
                     bits: 64,
                     signed: true,
+                    ..
                 },
             )
             | (4, Type::Time | Type::LTime) => DataType::Int64,
@@ -295,6 +301,7 @@ fn direct_type(words: u16, bit: bool, declared: Option<&Type>) -> Result<(DataTy
                 Type::Int {
                     bits: 64,
                     signed: false,
+                    ..
                 },
             ) => DataType::Uint64,
             (4, Type::LReal) => DataType::Float64,
@@ -444,8 +451,7 @@ impl Resolver for Names<'_> {
         let located = vendor.locate(&DirectAddress {
             location: address.location,
             size: address.size,
-            index: address.index,
-            bit: address.bit,
+            numbers: address.numbers.clone(),
         })?;
         let bit = located.area.is_bits() || located.bit.is_some();
         // An array takes one value of the address's size after another.

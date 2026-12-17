@@ -35,10 +35,10 @@ use std::collections::BTreeMap;
 use crate::{
     Error, Pos,
     ast::{Language, Pou, Unit, VarBlock},
+    il_writer::{Body, IlWriter},
     lexer::{self, Tok},
     machine::{Machine, NoHost},
     parser::parse,
-    visitor::{Body, Visitor},
 };
 
 /// A file with its bodies in IL.
@@ -73,7 +73,7 @@ pub fn convert(source: &str, file: &str) -> Result<Conversion, Error> {
             continue;
         }
         let done = edits.len();
-        let body = Visitor::new(&unit, &spelled, pou, outer).body(&pou.body);
+        let body = IlWriter::new(&unit, &spelled, pou, outer).body(&pou.body);
         let converted = body.and_then(|body| {
             edits.extend(in_place(source, pou, &body));
             let il = parse(&apply(source, &edits), file)

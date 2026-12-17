@@ -884,7 +884,7 @@ clone, `make pre-commit-install` installs the hooks of `.pre-commit-config.yaml`
 | Crate | What it is |
 | --- | --- |
 | `plc-emu-core` | Memory, register maps, the codec, vendors, the device |
-| `plc-emu-st` | Structured Text: the parser and the interpreter; Instruction List to Structured Text |
+| `plc-emu-st` | Structured Text: the parser and the interpreter; Instruction List to Structured Text and back; the `Visitor` of the syntax tree, for conversions of one's own |
 | `plc-emu-plcopen` | PLCopen XML (ladder, FBD, SFC, IL, ST) to Structured Text |
 | `plc-emu-modbus` | What a device answers to a Modbus request, over TCP and RTU alike |
 | `plc-emu-modbus-tcp` | The Modbus TCP server and the probe |

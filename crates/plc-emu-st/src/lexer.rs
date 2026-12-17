@@ -29,12 +29,15 @@ pub enum Tok {
     Direct(Direct),
     /// An address in an area, left open: `%I*`, `%QX*`.
     OpenDirect(char),
-    /// A part of an integer, after a dot: `%X3`, `%B1`, `%W0`: how many bits, and which part.
-    Part(u8, u8),
+    /// A part of an integer, after a dot, or a place in a structure: `%X3`, `%B1`, `%W0`: how
+    /// many bits, and which part.
+    Part(u8, u32),
     /// `:=`
     Assign,
     /// `?=`
     Attempt,
+    /// `?`: of `ST?`, in IL.
+    Question,
     /// `=>`
     Arrow,
     /// `;`
@@ -129,11 +132,42 @@ impl Tok {
             Tok::Le => "<=".into(),
             Tok::Gt => ">".into(),
             Tok::Ge => ">=".into(),
+            Tok::Question => "?".into(),
             Tok::Amp => "&".into(),
             Tok::Caret => "^".into(),
             Tok::Eof => "the end of the file".into(),
         }
     }
+}
+
+/// The place after the comment that begins at `at`, if it ends. A comment may hold others of its
+/// kind; a `/*` that opens more of them than it closes ends at its first `*/`, as it did before
+/// the standard let these nest.
+pub(crate) fn comment_end(
+    chars: &[char],
+    at: usize,
+    opens: [char; 2],
+    closes: [char; 2],
+) -> Option<usize> {
+    let (mut depth, mut here, mut first) = (1, at + 2, None);
+    while here + 1 < chars.len() {
+        let pair = [chars[here], chars[here + 1]];
+        if pair != opens && pair != closes {
+            here += 1;
+            continue;
+        }
+        here += 2;
+        if pair == opens {
+            depth += 1;
+            continue;
+        }
+        first.get_or_insert(here);
+        depth -= 1;
+        if depth == 0 {
+            return Some(here);
+        }
+    }
+    first.filter(|_| opens == ['/', '*'])
 }
 
 struct Lexer<'a> {
@@ -177,7 +211,7 @@ impl Lexer<'_> {
         Error::new(self.file, pos, message)
     }
 
-    /// Skips spaces and comments: `(* *)` (which nest), `/* */`, `//`, and `{ }` pragmas.
+    /// Skips spaces and comments: `(* *)`, `/* */`, `//`, and `{ }` pragmas.
     fn skip(&mut self) -> Result<(), Error> {
         loop {
             match (self.peek(0), self.peek(1)) {
@@ -189,47 +223,13 @@ impl Lexer<'_> {
                         self.bump();
                     }
                 }
-                (Some('('), Some('*')) => {
-                    let start = self.pos();
-                    let mut depth = 0;
-                    loop {
-                        match (self.peek(0), self.peek(1)) {
-                            (Some('('), Some('*')) => {
-                                depth += 1;
-                                self.bump();
-                                self.bump();
-                            }
-                            (Some('*'), Some(')')) => {
-                                depth -= 1;
-                                self.bump();
-                                self.bump();
-                                if depth == 0 {
-                                    break;
-                                }
-                            }
-                            (Some(_), _) => {
-                                self.bump();
-                            }
-                            (None, _) => return Err(self.error(start, "this comment never ends")),
-                        }
-                    }
-                }
-                (Some('/'), Some('*')) => {
-                    let start = self.pos();
-                    self.bump();
-                    self.bump();
-                    loop {
-                        match (self.peek(0), self.peek(1)) {
-                            (Some('*'), Some('/')) => {
-                                self.bump();
-                                self.bump();
-                                break;
-                            }
-                            (Some(_), _) => {
-                                self.bump();
-                            }
-                            (None, _) => return Err(self.error(start, "this comment never ends")),
-                        }
+                (Some(c @ ('(' | '/')), Some('*')) => {
+                    let closes = if c == '(' { ['*', ')'] } else { ['*', '/'] };
+                    let Some(end) = comment_end(&self.chars, self.at, [c, '*'], closes) else {
+                        return Err(self.error(self.pos(), "this comment never ends"));
+                    };
+                    while self.at < end {
+                        self.bump();
                     }
                 }
                 (Some('{'), _) => {
@@ -413,18 +413,21 @@ impl Lexer<'_> {
         }
     }
 
-    /// What comes after `%`: a direct address, `MW100`, `QX0.3`, `M5`, or one left open, `I*`; or
-    /// a part of an integer, `X3`, `B1`.
+    /// What comes after `%`: a direct address, `MW100`, `QX0.3`, `M5`, `IW2.5.7.1`, or one left
+    /// open, `I*`; or a part of an integer, `X3`, `B1`, or `3`, a bit too.
     fn direct(&mut self, pos: Pos) -> Result<Tok, Error> {
         let size = self.peek(0).map(|c| c.to_ascii_uppercase());
-        if let Some((_, bits)) = PARTS.iter().find(|(known, _)| Some(*known) == size)
-            && self.peek(1).is_some_and(|c| c.is_ascii_digit())
-        {
-            self.bump();
+        let part = PARTS.iter().find(|(known, _)| Some(*known) == size);
+        let digit = |at| self.peek(at).is_some_and(|c: char| c.is_ascii_digit());
+        if digit(0) || (part.is_some() && digit(1)) {
+            let bits = part.map_or(1, |(_, bits)| *bits);
+            if part.is_some() {
+                self.bump();
+            }
             let index = self.take_while(|c| c.is_ascii_digit());
             return index
                 .parse()
-                .map(|index| Tok::Part(*bits, index))
+                .map(|index| Tok::Part(bits, index))
                 .map_err(|_| self.error(pos, format!("no integer has a part number {index}")));
         }
         let bad = |lexer: &Lexer| {
@@ -449,19 +452,19 @@ impl Lexer<'_> {
             self.bump();
             return Ok(Tok::OpenDirect(location));
         }
-        let index = self.take_while(|c| c.is_ascii_digit());
-        let index = index.parse().map_err(|_| bad(self))?;
-        let mut bit = None;
-        if self.peek(0) == Some('.') && self.peek(1).is_some_and(|c| c.is_ascii_digit()) {
-            self.bump();
+        let mut numbers = Vec::new();
+        loop {
             let digits = self.take_while(|c| c.is_ascii_digit());
-            bit = Some(digits.parse().map_err(|_| bad(self))?);
+            numbers.push(digits.parse().map_err(|_| bad(self))?);
+            if self.peek(0) != Some('.') || !self.peek(1).is_some_and(|c| c.is_ascii_digit()) {
+                break;
+            }
+            self.bump();
         }
         Ok(Tok::Direct(Direct {
             location,
             size,
-            index,
-            bit,
+            numbers,
         }))
     }
 
@@ -543,10 +546,7 @@ impl Lexer<'_> {
             '/' => Tok::Slash,
             '&' => Tok::Amp,
             '^' => Tok::Caret,
-            '?' if self.peek(0) == Some('=') => {
-                self.bump();
-                Tok::Attempt
-            }
+            '?' => two(self, '=', Tok::Attempt, Tok::Question),
             other => return Err(self.error(pos, format!("unexpected character {other:?}"))),
         };
         Ok((tok, pos))
@@ -757,22 +757,22 @@ mod tests {
 
     #[test]
     fn direct_addresses_and_positions() {
-        let direct = |location, size, index, bit| {
+        let direct = |location, size, numbers: &[u32]| {
+            let numbers = numbers.to_vec();
             Tok::Direct(Direct {
                 location,
                 size,
-                index,
-                bit,
+                numbers,
             })
         };
         assert_eq!(
-            lex("%MW100 %qx0.3 %M5 %MD4 %IW7"),
+            lex("%MW100 %qx0.3 %M5 %MD4 %IW2.5.7.1"),
             [
-                direct('M', Some('W'), 100, None),
-                direct('Q', Some('X'), 0, Some(3)),
-                direct('M', None, 5, None),
-                direct('M', Some('D'), 4, None),
-                direct('I', Some('W'), 7, None)
+                direct('M', Some('W'), &[100]),
+                direct('Q', Some('X'), &[0, 3]),
+                direct('M', None, &[5]),
+                direct('M', Some('D'), &[4]),
+                direct('I', Some('W'), &[2, 5, 7, 1])
             ]
         );
         assert_eq!(
@@ -795,11 +795,10 @@ mod tests {
                 Tok::Word("B".into())
             ]
         );
-        assert!(tokens("w.%X999", "t").is_err());
         let toks = tokens("a\n  b", "t").unwrap();
         assert_eq!(toks[1].1, Pos { line: 2, col: 3 });
-        let error = tokens("a\n  ?", "prog.st").unwrap_err();
-        assert_eq!(error.to_string(), "prog.st:2:3: unexpected character '?'");
+        let error = tokens("a\n  !", "prog.st").unwrap_err();
+        assert_eq!(error.to_string(), "prog.st:2:3: unexpected character '!'");
     }
 
     #[test]

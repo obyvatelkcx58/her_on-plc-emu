@@ -1,7 +1,7 @@
 //! Programs compiled: their names to cells of the memory, their statements to the code a machine
 //! runs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{
     Error, Pos,
@@ -11,13 +11,14 @@ use crate::{
     },
     builtins::{self, Builtin, Operation, StdFb},
     code::{
-        Assert, Base, Bound, BuiltinCall, Call, Callee, Check, Code, Ir, Link, Move, Part, Pass,
-        Place, Pou, Program, Root, Shared, Step, Stmt, Struct, Var,
+        Assert, Base, Bound, BuiltinCall, Call, Callee, Check, Code, Ir, Leaf, Link, Move, Part,
+        Pass, Place, Pou, Program, Root, Shared, Step, Stmt, Struct, Var,
     },
     exec::{Exec, Fault},
     machine::{Instructions, NoHost, ProgramInfo, Resolver},
     parser::dotted,
-    value::{self, Address, Coding, Reference, Text, Type, Value},
+    value::{self, Address, Coding, Declared, Reference, Text, Type, Value},
+    visitor::Visitor,
 };
 
 /// Names that came with version 0.10 or later: a program's own declarations of the same names
@@ -38,10 +39,30 @@ fn filled(ty: &Type, value: Value) -> Value {
     }
 }
 
+/// `value` with nothing but zeros in it: what a structure with `OVERLAP` starts from.
+fn zeros(value: Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.into_iter().map(zeros).collect()),
+        Value::Record(members) => Value::Record(members.into_iter().map(zeros).collect()),
+        Value::Bool(_) => Value::Bool(false),
+        Value::Int(_) | Value::Big(_) => Value::Int(0),
+        Value::Real(_) => Value::Real(0.0),
+        Value::Time(_) => Value::Time(0),
+        Value::LTime(_) => Value::LTime(0),
+        Value::Date(_) => Value::Date(0),
+        Value::Tod(_) => Value::Tod(0),
+        Value::LTod(_) => Value::LTod(0),
+        Value::Dt(_) => Value::Dt(0),
+        Value::LDt(_) => Value::LDt(0),
+        Value::Str(_) => Value::Str("\0".into()),
+        Value::Ref(_) => Value::Ref(None),
+    }
+}
+
 /// The bits and the sign `TO_BIG_ENDIAN` swaps the bytes of, in a value of this type.
 fn byte_width(ty: &Type) -> Option<(u8, bool)> {
     match ty {
-        Type::Int { bits, signed } => Some((*bits, *signed)),
+        Type::Int { bits, signed, .. } => Some((*bits, *signed)),
         Type::Real => Some((32, true)),
         Type::LReal => Some((64, true)),
         Type::Array { elem, .. } => byte_width(elem),
@@ -74,9 +95,58 @@ enum Object {
     This(usize),
     /// The same, as the block it extends sees it: `SUPER`.
     Super(usize),
-    Place(Place),
+    /// What is at a place, and whether it is a constant.
+    Place(Place, bool),
     /// Not an object: the name of a namespace, or of nothing.
     None,
+}
+
+/// A type that gives names to values: an enumeration, or one such as `DWORD (RED := 16#FF0000)`.
+struct Naming {
+    /// Its full name.
+    full: String,
+    /// The type of its variables.
+    ty: Type,
+    /// The integer type its values are kept in.
+    kept: Type,
+    values: Vec<(String, Value)>,
+}
+
+impl Naming {
+    fn value(&self, name: &str) -> Option<&Value> {
+        let found = self.values.iter().find(|(known, _)| known == name);
+        found.map(|(_, value)| value)
+    }
+}
+
+/// The number of the type that gives the values of `ty` names, if one does.
+fn naming_of(ty: &Type) -> Option<usize> {
+    match ty {
+        Type::Enum(index) => Some(*index),
+        Type::Int { declared, .. } => declared.names,
+        _ => None,
+    }
+}
+
+/// Where the members of a structure are on a controller.
+struct Layout {
+    /// The first bit of each from its start, and how many it has.
+    members: Vec<(usize, usize)>,
+    /// The bytes it takes, and those it is aligned to.
+    size: usize,
+    align: usize,
+}
+
+/// What a task says: its interval in milliseconds, its priority, and its `SINGLE` variable.
+type TaskOf = (Option<i64>, Option<i64>, Option<Place>);
+
+/// A variable `AT %I*` of the program instances, or of the global variables.
+struct OpenVar {
+    name: String,
+    area: char,
+    cell: usize,
+    /// The initial value its declaration gives.
+    init: Option<Value>,
 }
 
 pub(crate) struct Compiler<'u, 'r> {
@@ -90,14 +160,18 @@ pub(crate) struct Compiler<'u, 'r> {
     /// Programs, function blocks, functions, classes and interfaces by their full names.
     pub pou_index: HashMap<String, usize>,
     pub global_index: HashMap<String, u32>,
-    pub enum_values: HashMap<String, i64>,
+    /// The types that give names to values: [`Type::Enum`] and [`Declared::names`] have their
+    /// numbers.
+    namings: Vec<Naming>,
+    /// Those that have a value of a name.
+    named: HashMap<String, Vec<usize>>,
     /// The values variables of a declared type start with, where the type says: by its full
     /// name.
     type_defaults: HashMap<String, Value>,
-    /// The values of a type such as `DWORD (RED := 16#FF0000)`, by its full name.
-    named_values: HashMap<String, Vec<(String, Value)>>,
-    /// The namespaces declared `INTERNAL`, by their full names.
+    /// What is declared `INTERNAL`, by full names.
     internal: Vec<String>,
+    /// The global variables that a POU declares `VAR_EXTERNAL CONSTANT`: it may not change them.
+    read_only: HashSet<(usize, String)>,
     /// The conditions of the `ASSERT`s as the source writes them: by file, line and column.
     assert_texts: HashMap<(String, u32, u32), String>,
     externals: HashMap<String, Option<(u32, Type)>>,
@@ -135,6 +209,9 @@ pub(crate) fn fold(ir: &Ir) -> Option<Value> {
         Ir::Unary(op, operand, width, _) => value::unary(*op, fold(operand)?, *width).ok(),
         Ir::Binary(op, left, right, _) => value::binary(*op, fold(left)?, fold(right)?).ok(),
         Ir::Convert(to, operand, _) => value::convert(to, fold(operand)?).ok(),
+        Ir::Transfer(types, operand, _) => {
+            value::transfer(&types.0, &types.1, fold(operand)?).ok()
+        }
         Ir::Builtin(call) if call.function.is_pure() && call.en.is_none() && call.eno.is_none() => {
             let args: Option<Vec<Value>> = call.args.iter().map(fold).collect();
             builtins::pure(call.function, &args?, call.width).ok()
@@ -143,10 +220,21 @@ pub(crate) fn fold(ir: &Ir) -> Option<Value> {
     }
 }
 
-fn int_width(ty: &Option<Type>) -> Option<(u8, bool)> {
+fn int_width(ty: Option<&Type>) -> Option<(u8, bool)> {
     match ty {
-        Some(Type::Int { bits, signed }) => Some((*bits, *signed)),
+        Some(Type::Int { bits, signed, .. }) => Some((*bits, *signed)),
         _ => None,
+    }
+}
+
+/// What `op` makes of an operand of type `ty`: logic leaves a bit string one, arithmetic gives a
+/// number.
+fn result_type(op: BinOp, ty: Type) -> Type {
+    match ty {
+        Type::Int { bits, signed, .. } if !matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) => {
+            Type::int(bits, signed)
+        }
+        other => other.unlimited(),
     }
 }
 
@@ -175,28 +263,17 @@ pub(crate) fn binary_type(op: BinOp, left: Option<Type>, right: Option<Type>) ->
         (Some(Type::Time), _) | (_, Some(Type::Time)) => Some(Type::Time),
         (Some(Type::LReal), _) | (_, Some(Type::LReal)) => Some(Type::LReal),
         (Some(Type::Real), _) | (_, Some(Type::Real)) => Some(Type::Real),
-        (
-            Some(Type::Int {
-                bits: a,
-                signed: sa,
-            }),
-            Some(Type::Int {
-                bits: b,
-                signed: sb,
-            }),
-        ) => Some(if b > a {
-            Type::Int {
-                bits: b,
-                signed: sb,
-            }
-        } else {
-            Type::Int {
-                bits: a,
-                signed: sa,
-            }
-        }),
+        (Some(left @ Type::Int { .. }), Some(right @ Type::Int { .. })) => {
+            let width = |ty: &Type| int_width(Some(ty)).map(|(bits, _)| bits);
+            let wider = if width(&right) > width(&left) {
+                right
+            } else {
+                left
+            };
+            Some(result_type(op, wider))
+        }
         (Some(ty @ (Type::Int { .. } | Type::Bool)), None)
-        | (None, Some(ty @ (Type::Int { .. } | Type::Bool))) => Some(ty),
+        | (None, Some(ty @ (Type::Int { .. } | Type::Bool))) => Some(result_type(op, ty)),
         (Some(Type::Bool), Some(Type::Bool)) => Some(Type::Bool),
         _ => None,
     }
@@ -240,10 +317,11 @@ impl<'u, 'r> Compiler<'u, 'r> {
             pending: HashMap::new(),
             pou_index: HashMap::new(),
             global_index: HashMap::new(),
-            enum_values: HashMap::new(),
+            namings: Vec::new(),
+            named: HashMap::new(),
             type_defaults: HashMap::new(),
-            named_values: HashMap::new(),
             internal: Vec::new(),
+            read_only: HashSet::new(),
             assert_texts: HashMap::new(),
             externals: HashMap::new(),
             resolver,
@@ -279,14 +357,14 @@ impl<'u, 'r> Compiler<'u, 'r> {
         out
     }
 
-    /// Whether the code being compiled may see what has this full name: what is in an
-    /// `INTERNAL` namespace is for the namespace around that one alone.
+    /// Whether the code being compiled may see what has this full name: what is `INTERNAL`, or in
+    /// a namespace that is, is for the namespace around it alone.
     fn may_see(&self, full: &str) -> bool {
         let here = &self.scope.namespace;
-        self.internal.iter().all(|namespace| {
-            let inside =
-                { full.strip_prefix(namespace.as_str()) }.is_some_and(|rest| rest.starts_with('.'));
-            let around = namespace.rsplit_once('.').map_or("", |(around, _)| around);
+        self.internal.iter().all(|internal| {
+            let inside = { full.strip_prefix(internal.as_str()) }
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+            let around = internal.rsplit_once('.').map_or("", |(around, _)| around);
             !inside
                 || around.is_empty()
                 || here == around
@@ -307,19 +385,48 @@ impl<'u, 'r> Compiler<'u, 'r> {
             .find_map(|full| self.pou_index.get(full).copied())
     }
 
-    /// The full name of the type with named values that `name` stands for, if it is one.
-    fn find_named(&self, name: &str) -> Option<String> {
-        { self.full_names(name).into_iter() }.find(|full| self.named_values.contains_key(full))
+    /// The type `name` stands for that gives names to values, if it is one.
+    fn find_naming(&self, name: &str) -> Option<usize> {
+        let names = self.full_names(name);
+        names
+            .iter()
+            .find_map(|full| naming_of(self.types.get(full)?))
     }
 
-    /// The enumeration type `name` stands for, if it is one.
-    fn find_enum(&self, name: &str) -> Option<usize> {
-        self.full_names(name)
-            .iter()
-            .find_map(|full| match self.types.get(full) {
-                Some(Type::Enum(index)) => Some(*index),
-                _ => None,
-            })
+    /// The value a name stands for that a type gives it: the types that the code being compiled
+    /// may name without their namespaces come first, and all of them have to agree.
+    fn named_value(&self, name: &str, pos: Pos) -> Result<Option<Value>, Error> {
+        let all: Vec<&Naming> = { self.named.get(name).into_iter().flatten() }
+            .map(|index| &self.namings[*index])
+            .collect();
+        let is_near = |naming: &&Naming| {
+            let bare = naming.full.rsplit('.').next().unwrap_or_default();
+            self.full_names(bare).contains(&naming.full)
+        };
+        let near: Vec<&Naming> = all.iter().copied().filter(is_near).collect();
+        let found = if near.is_empty() { all } else { near };
+        let value = found.first().and_then(|naming| naming.value(name));
+        if found.iter().any(|naming| naming.value(name) != value) {
+            let types: Vec<&str> = found.iter().map(|naming| naming.full.as_str()).collect();
+            return Err(self.error(
+                pos,
+                format!(
+                    "{name} is a value of {}: say which, as {}#{name}",
+                    types.join(" and of "),
+                    types[0]
+                ),
+            ));
+        }
+        Ok(value.cloned())
+    }
+
+    /// The value that `ty` gives the name `expr` is, if it does and no variable has the name.
+    fn value_named_by(&mut self, ty: &Type, expr: &Expr) -> Option<Value> {
+        let Expr::Name(name, pos) = expr else {
+            return None;
+        };
+        let value = self.namings[naming_of(ty)?].value(name).cloned()?;
+        self.lookup(name, *pos).is_none().then_some(value)
     }
 
     /// The function block, class or program whose variables the code being compiled sees as
@@ -379,69 +486,84 @@ impl<'u, 'r> Compiler<'u, 'r> {
         default: Option<&Expr>,
         pos: Pos,
     ) -> Result<(), Error> {
-        if let Some(base) = base
-            && !matches!(self.resolve_type(base)?, Type::Int { .. })
-        {
+        let kept = match base {
+            Some(base) => self.resolve_type(base)?,
+            None => Type::INT,
+        };
+        if !matches!(kept, Type::Int { .. }) {
             return Err(self.error(
                 pos,
                 "the values of an enumeration are kept in an integer type",
             ));
         }
+        let index = self.namings.len();
+        self.namings.push(Naming {
+            full: name.to_owned(),
+            ty: Type::Enum(index),
+            kept,
+            values: Vec::new(),
+        });
+        self.types.insert(name.to_owned(), Type::Enum(index));
         let mut next = 0i64;
-        let mut list = Vec::new();
         for (value, number) in values {
+            let at = number.as_ref().map_or(pos, Expr::pos);
             if let Some(number) = number {
                 next = self.const_int(number)?;
             }
-            if self
-                .enum_values
-                .insert(value.clone(), next)
-                .is_some_and(|other| other != next)
-            {
-                return Err(self.error(
-                    pos,
-                    format!("{value} is a different number in another enumeration"),
-                ));
-            }
-            list.push((value.clone(), next));
+            self.name_value(index, value, Value::Int(next), at)?;
             next += 1;
         }
-        let number = |value: &str| {
-            list.iter()
-                .find(|(known, _)| known == value)
-                .map(|(_, n)| *n)
-        };
-        let first = match default {
-            Some(Expr::Name(value, at)) => Some(
-                number(value)
-                    .ok_or_else(|| self.error(*at, format!("{name} has no value {value}")))?,
-            ),
-            _ => None,
-        };
-        self.types
-            .insert(name.to_owned(), Type::Enum(self.code.enums.len()));
-        self.code.enums.push(list);
-        let first = match (first, default) {
-            (Some(number), _) => Some(Value::Int(number)),
-            (None, Some(default)) => Some(self.const_value(default)?),
-            (None, None) => None,
-        };
-        if let Some(value) = first {
+        if let Some(default) = default {
+            let value = match self.value_named_by(&Type::Enum(index), default) {
+                Some(value) => value,
+                None => Value::Int(self.const_int(default)?),
+            };
             self.type_defaults.insert(name.to_owned(), value);
         }
         Ok(())
     }
 
+    /// Gives a value of a type with names one of them.
+    fn name_value(
+        &mut self,
+        index: usize,
+        name: &str,
+        value: Value,
+        pos: Pos,
+    ) -> Result<(), Error> {
+        let naming = &mut self.namings[index];
+        let problem = if naming.value(name).is_some() {
+            format!("{} has {name} twice", naming.full)
+        } else if { naming.kept.limits().zip(value::exact(&value)) }
+            .is_some_and(|((low, high), n)| !(low..=high).contains(&n))
+        {
+            format!("{name}: {} has no value {value}", naming.kept.name())
+        } else {
+            naming.values.push((name.to_owned(), value));
+            self.named.entry(name.to_owned()).or_default().push(index);
+            return Ok(());
+        };
+        Err(self.error(pos, problem))
+    }
+
     fn declare_type(&mut self, decl: &'u ast::TypeDecl) -> Result<Type, Error> {
         match &decl.kind {
-            TypeKind::Struct(fields) => {
+            TypeKind::Struct(fields) | TypeKind::Overlap(fields) => {
                 let index = self.code.structs.len();
+                let overlap = matches!(decl.kind, TypeKind::Overlap(_));
+                let within = fields.iter().map(|field| match field.at {
+                    Some(At::Within(bits)) => Some(bits),
+                    _ => None,
+                });
                 self.code.structs.push(Struct {
                     name: decl.name.clone(),
                     file: self.file.clone(),
                     pos: decl.pos,
                     fields: Vec::new(),
                     size: 0,
+                    within: within.collect(),
+                    overlap,
+                    leaves: Vec::new(),
                 });
                 self.types.insert(decl.name.clone(), Type::Struct(index));
                 let mut vars: Vec<Var> = Vec::new();
@@ -451,10 +573,11 @@ impl<'u, 'r> Compiler<'u, 'r> {
                             self.error(field.pos, format!("{} is declared twice", field.label))
                         );
                     }
-                    if field.at.is_some() {
+                    if overlap && field.init.is_some() {
                         return Err(self.error(
                             field.pos,
-                            "a member of a structure has no address of its own",
+                            "a structure with OVERLAP starts from zeros: its members take no \
+                             initial values",
                         ));
                     }
                     if field.edge.is_some() {
@@ -489,42 +612,53 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 Ok(resolved)
             }
             TypeKind::Named(ty, values, default) => {
-                let base = self.resolve_type(ty)?;
-                if !matches!(base, Type::Int { .. }) {
+                let kept = self.resolve_type(ty)?;
+                let index = self.namings.len();
+                let Type::Int {
+                    bits,
+                    signed,
+                    declared,
+                } = &kept
+                else {
                     return Err(self.error(
                         decl.pos,
                         format!(
                             "names are given to the values of an integer type, not of {}",
-                            base.name()
+                            kept.name()
                         ),
                     ));
-                }
-                self.types.insert(decl.name.clone(), base.clone());
-                let mut named = Vec::with_capacity(values.len());
+                };
+                let ty = Type::Int {
+                    bits: *bits,
+                    signed: *signed,
+                    declared: Declared {
+                        names: Some(index),
+                        ..declared.clone()
+                    },
+                };
+                self.types.insert(decl.name.clone(), ty.clone());
+                self.namings.push(Naming {
+                    full: decl.name.clone(),
+                    ty: ty.clone(),
+                    kept,
+                    values: Vec::new(),
+                });
                 for (value, expr) in values {
-                    let number = self.const_value(expr)?;
-                    let number = { base.coerce(number) }
-                        .map_err(|message| self.error(expr.pos(), message))?;
-                    if let Value::Int(n) = number {
-                        self.enum_values.entry(value.clone()).or_insert(n);
-                    }
-                    named.push((value.clone(), number));
+                    let number = value::whole(self.const_whole(expr, &ty)?);
+                    self.name_value(index, value, number, expr.pos())?;
                 }
                 let default = match default {
-                    Some(expr) => {
-                        let value = self.const_value(expr)?;
-                        Some(
-                            base.coerce(value)
-                                .map_err(|message| self.error(expr.pos(), message))?,
-                        )
-                    }
-                    None => named.first().map(|(_, value)| value.clone()),
+                    Some(expr) => Some(self.init_value(
+                        &ty,
+                        &Init::Value(expr.clone()),
+                        expr.pos(),
+                    )?),
+                    None => { self.namings[index].values.first() }.map(|(_, value)| value.clone()),
                 };
                 if let Some(value) = default {
                     self.type_defaults.insert(decl.name.clone(), value);
                 }
-                self.named_values.insert(decl.name.clone(), named);
-                Ok(base)
+                Ok(ty)
             }
             TypeKind::Enum { .. } => {
                 Err(self.error(decl.pos, "this enumeration is already declared"))
@@ -623,6 +757,32 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     format!("{} has no length: a string has", other.name()),
                 )),
             },
+            TypeRef::Subrange(name, low, high, pos) => {
+                let base = self.named_type(name, *pos)?;
+                let (Some((least, most)), Type::Int { bits, signed, declared }) =
+                    (base.limits(), &base)
+                else {
+                    return Err(self.error(
+                        *pos,
+                        format!("a subrange is of an integer type, not of {}", base.name()),
+                    ));
+                };
+                let (first, last) = (self.const_whole(low, &base)?, self.const_whole(high, &base)?);
+                if last < first || first < least || last > most {
+                    return Err(self.error(
+                        low.pos(),
+                        format!("{} has no subrange {first}..{last}", base.name()),
+                    ));
+                }
+                Ok(Type::Int {
+                    bits: *bits,
+                    signed: *signed,
+                    declared: Declared {
+                        range: Some(Box::new((first, last))),
+                        ..declared.clone()
+                    },
+                })
+            }
             TypeRef::Array(dims, elem) => {
                 let mut ty = self.resolve_type(elem)?;
                 for (low, high) in dims.iter().rev() {
@@ -659,6 +819,31 @@ impl<'u, 'r> Compiler<'u, 'r> {
         }
     }
 
+    /// Whether a value of type `ty` is, or has in it, a function block.
+    fn holds_blocks(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Array { elem, .. } => self.holds_blocks(elem),
+            Type::Struct(index) => { self.code.structs[*index].fields.iter() }
+                .any(|field| self.holds_blocks(&field.ty)),
+            Type::Fb(_) | Type::StdFb(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether a value of type `ty` has a variable `AT %I*` in it: what is at its address is not
+    /// in the value.
+    fn holds_open(&self, ty: &Type) -> bool {
+        let open = |vars: &[Var]| {
+            { vars.iter() }.any(|var| var.open.is_some() || self.holds_open(&var.ty))
+        };
+        match ty {
+            Type::Array { elem, .. } => self.holds_open(elem),
+            Type::Struct(index) => open(&self.code.structs[*index].fields),
+            Type::Fb(index) => open(&self.code.pous[*index].vars),
+            _ => false,
+        }
+    }
+
     fn is_null(&mut self, expr: &Expr) -> bool {
         matches!(expr, Expr::Name(name, _) if name == "NULL" && self.lookup("NULL", expr.pos()).is_none())
     }
@@ -689,6 +874,12 @@ impl<'u, 'r> Compiler<'u, 'r> {
         }
         if decl.edge.is_some() && (class != VarClass::Input || ty != Type::Bool) {
             return Err(self.error(decl.pos, "R_EDGE and F_EDGE are for an input of type BOOL"));
+        }
+        if constant && self.holds_blocks(&ty) {
+            return Err(self.error(
+                decl.pos,
+                "a function block is not a constant: what it keeps changes with its calls",
+            ));
         }
         if class != VarClass::InOut
             && let Some(index) = self.abstract_in(&ty)
@@ -731,7 +922,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 (Some(id), None)
             }
             Some(At::Open(location)) => (None, Some(*location)),
-            None => (None, None),
+            Some(At::Within(_)) | None => (None, None),
         };
         Ok((
             Var {
@@ -743,7 +934,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 init,
                 ext,
                 open,
-                retain: false,
+                retain: None,
                 access: Access::Public,
                 owner: None,
                 offset: 0,
@@ -855,7 +1046,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 init,
                 ext: None,
                 open: None,
-                retain: false,
+                retain: None,
                 access: Access::Public,
                 owner: None,
                 offset: 0,
@@ -871,18 +1062,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
         for block in &ast.blocks {
             for decl in &block.vars {
                 if block.class == VarClass::External {
-                    // A global variable declared elsewhere, or something of the host's.
-                    if !self.global_index.contains_key(&decl.name)
-                        && self.external(&decl.name).is_none()
-                    {
-                        return Err(self.error(
-                            decl.pos,
-                            format!(
-                                "VAR_EXTERNAL {}: there is no such global variable",
-                                decl.label
-                            ),
-                        ));
-                    }
+                    self.declare_external(index, decl, block.constant)?;
                     continue;
                 }
                 let (mut var, link) = self.variable(decl, block.class, block.constant)?;
@@ -891,17 +1071,16 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 if of_class {
                     var.owner = Some(index);
                 }
-                if var.open.is_some()
-                    && (!of_class
-                        || matches!(
-                            block.class,
-                            VarClass::Input | VarClass::InOut | VarClass::Output
-                        ))
+                let parameter = matches!(block.class, VarClass::Input | VarClass::InOut);
+                if (var.open.is_some() && block.class == VarClass::Output)
+                    || ((var.open.is_some() || self.holds_open(&var.ty))
+                        && (!of_class || parameter || block.class == VarClass::Temp))
                 {
                     return Err(self.error(
                         decl.pos,
                         "AT %I* is for a variable of a program or a function block, which \
-                         VAR_CONFIG gives an address",
+                         VAR_CONFIG gives an address: not for one that a call passes, or that \
+                         goes with it",
                     ));
                 }
                 if let Some(expr) = link {
@@ -956,6 +1135,34 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 self.push_var(index, var, decl.pos)?;
                 self.push_var(index, seen, decl.pos)?;
             }
+        }
+        Ok(())
+    }
+
+    /// `VAR_EXTERNAL` in a POU: a global variable declared elsewhere, or something of the host's.
+    fn declare_external(
+        &mut self,
+        index: usize,
+        decl: &VarDecl,
+        constant: bool,
+    ) -> Result<(), Error> {
+        let error = |c: &Self, problem: String| {
+            Err(c.error(decl.pos, format!("VAR_EXTERNAL {}: {problem}", decl.label)))
+        };
+        if decl.init.is_some() {
+            return error(self, "its initial value is for VAR_GLOBAL to give".into());
+        }
+        if let Some(&slot) = self.global_index.get(&decl.name) {
+            let (ty, global) = (self.resolve_type(&decl.ty)?, &self.code.globals[slot as usize]);
+            if ty != global.ty {
+                let (ty, of) = (ty.name(), global.ty.name());
+                return error(self, format!("the global variable is {of}, not {ty}"));
+            }
+        } else if self.external(&decl.name).is_none() {
+            return error(self, "there is no such global variable".into());
+        }
+        if constant {
+            self.read_only.insert((index, decl.name.clone()));
         }
         Ok(())
     }
@@ -1234,41 +1441,27 @@ impl<'u, 'r> Compiler<'u, 'r> {
     // ------------------------------------------------------------------------ initial values
 
     pub fn const_value(&mut self, expr: &Expr) -> Result<Value, Error> {
-        let (ir, _) = self.expr(expr)?;
+        let (ir, _) = self.visit_expr(expr)?;
         fold(&ir).ok_or_else(|| self.error(expr.pos(), "this must be a constant"))
     }
 
-    /// `value` of the enumeration `name`, or of the type with named values.
+    /// `value` of the enumeration `name`, or of another type with names for its values.
     fn enum_value(
         &mut self,
         name: &str,
         value: &str,
         pos: Pos,
     ) -> Result<(Ir, Option<Type>), Error> {
-        if self.find_enum(name).is_none() && self.find_named(name).is_none() {
+        if self.find_naming(name).is_none() {
             // A type not looked into yet.
             let _ = self.named_type(name, pos);
         }
-        if let Some(full) = self.find_named(name) {
-            let ty = self.types.get(&full).cloned();
-            let values = self
-                .named_values
-                .get(&full)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            return match values.iter().find(|(known, _)| known == value) {
-                Some((_, number)) => Ok((Ir::Const(number.clone()), ty)),
-                None => Err(self.error(pos, format!("{name} has no value {value}"))),
-            };
-        }
-        let Some(index) = self.find_enum(name) else {
+        let Some(index) = self.find_naming(name) else {
             return Err(self.error(pos, format!("{name} is not an enumeration")));
         };
-        match self.code.enums[index]
-            .iter()
-            .find(|(known, _)| known == value)
-        {
-            Some((_, number)) => Ok((Ir::Const(Value::Int(*number)), Some(Type::Enum(index)))),
+        let naming = &self.namings[index];
+        match naming.value(value) {
+            Some(number) => Ok((Ir::Const(number.clone()), Some(naming.ty.clone()))),
             None => Err(self.error(pos, format!("{name} has no value {value}"))),
         }
     }
@@ -1284,9 +1477,12 @@ impl<'u, 'r> Compiler<'u, 'r> {
         }
     }
 
-    /// An integer constant, of any size: a label of `CASE`.
-    fn const_whole(&mut self, expr: &Expr) -> Result<i128, Error> {
-        let value = self.const_value(expr)?;
+    /// An integer constant of any size, of type `ty`: a label of `CASE`.
+    fn const_whole(&mut self, expr: &Expr, ty: &Type) -> Result<i128, Error> {
+        let value = match self.value_named_by(ty, expr) {
+            Some(value) => value,
+            None => self.const_value(expr)?,
+        };
         value::exact(&value).ok_or_else(|| {
             self.error(
                 expr.pos(),
@@ -1301,22 +1497,21 @@ impl<'u, 'r> Compiler<'u, 'r> {
             return Err(self.error(pos, "this type contains itself"));
         }
         Ok(match ty {
-            Type::Enum(index) => Value::Int(
-                self.code.enums[*index]
-                    .first()
-                    .map_or(0, |(_, number)| *number),
-            ),
+            Type::Enum(index) => { self.namings[*index].values.first() }
+                .map_or(Value::Int(0), |(_, value)| value.clone()),
             Type::Array { len, elem, .. } => {
                 Value::Array(vec![self.default_value(elem, depth + 1, pos)?; *len])
             }
             Type::Struct(index) => {
                 let fields = self.code.structs[*index].fields.clone();
+                let overlap = self.code.structs[*index].overlap;
                 let mut members = Vec::with_capacity(fields.len());
                 for field in &fields {
-                    members.push(match &field.init {
+                    let value = match &field.init {
                         Some(value) => value.clone(),
                         None => self.default_value(&field.ty, depth + 1, pos)?,
-                    });
+                    };
+                    members.push(if overlap { zeros(value) } else { value });
                 }
                 Value::Record(members)
             }
@@ -1383,7 +1578,10 @@ impl<'u, 'r> Compiler<'u, 'r> {
     fn init_value(&mut self, ty: &Type, init: &Init, pos: Pos) -> Result<Value, Error> {
         match init {
             Init::Value(expr) => {
-                let value = self.const_value(expr)?;
+                let value = match self.value_named_by(ty, expr) {
+                    Some(value) => value,
+                    None => self.const_value(expr)?,
+                };
                 ty.coerce(value)
                     .map_err(|message| self.error(expr.pos(), message))
             }
@@ -1404,11 +1602,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                         format!("[ ] is the initial value of an array, not of {}", ty.name()),
                     ));
                 }
-                let total: usize = dims.iter().product();
-                let mut flat = Vec::new();
-                self.init_items(elem, items, &mut flat, total, pos)?;
-                let default = self.default_value(elem, 0, pos)?;
-                flat.resize(total, default);
+                let mut flat = self.init_row(elem, items, &dims, pos)?;
                 for len in dims[1..].iter().rev() {
                     flat = flat
                         .chunks(*len)
@@ -1416,6 +1610,12 @@ impl<'u, 'r> Compiler<'u, 'r> {
                         .collect();
                 }
                 Ok(Value::Array(flat))
+            }
+            Init::Struct(_) if matches!(ty, Type::Struct(index) if self.code.structs[*index].overlap) => {
+                Err(self.error(
+                    pos,
+                    "a structure with OVERLAP starts from zeros: it takes no initial value",
+                ))
             }
             Init::Struct(fields) => {
                 let Value::Record(mut members) = self.default_value(ty, 0, pos)? else {
@@ -1438,18 +1638,37 @@ impl<'u, 'r> Compiler<'u, 'r> {
         }
     }
 
+    /// The elements of an array of these dimensions, one after another: too few values are filled
+    /// up, and the last ones of too many are left out.
+    fn init_row(
+        &mut self,
+        elem: &Type,
+        items: &[ArrayInit],
+        dims: &[usize],
+        pos: Pos,
+    ) -> Result<Vec<Value>, Error> {
+        let mut flat = Vec::new();
+        self.init_items(elem, items, &mut flat, dims, pos)?;
+        let default = self.default_value(elem, 0, pos)?;
+        flat.resize(dims.iter().product(), default);
+        Ok(flat)
+    }
+
     fn init_items(
         &mut self,
         elem: &Type,
         items: &[ArrayInit],
         flat: &mut Vec<Value>,
-        room: usize,
+        dims: &[usize],
         pos: Pos,
     ) -> Result<(), Error> {
+        let room = dims.iter().product();
         for item in items {
             match item {
                 // Rows of a table written as arrays in an array.
-                ArrayInit::One(Init::Array(row)) => self.init_items(elem, row, flat, room, pos)?,
+                ArrayInit::One(Init::Array(row)) if dims.len() > 1 => {
+                    flat.extend(self.init_row(elem, row, &dims[1..], pos)?);
+                }
                 // N(7) with a constant N: 7, so many times over.
                 ArrayInit::One(Init::Value(Expr::Call(count, group, at)))
                     if matches!(&**count, Expr::Name(name, at)
@@ -1478,13 +1697,10 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     if group.is_empty() {
                         once.push(self.default_value(elem, 0, pos)?);
                     } else {
-                        self.init_items(elem, group, &mut once, room, pos)?;
+                        self.init_items(elem, group, &mut once, dims, pos)?;
                     }
                     Self::repeat(flat, &once, count, room);
                 }
-            }
-            if flat.len() > room {
-                return Err(self.error(pos, format!("more than the {room} values the array holds")));
             }
         }
         Ok(())
@@ -1672,12 +1888,11 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 }
             }
         }
+        let read_only = self.is_read_only(name);
         if let Some(&slot) = self.global_index.get(name) {
-            return Some(Self::binding(
-                &self.code.globals[slot as usize],
-                Root::Global,
-                pos,
-            ));
+            let mut found = Self::binding(&self.code.globals[slot as usize], Root::Global, pos);
+            found.constant |= read_only;
+            return Some(found);
         }
         if let Some(&(at, pou)) = self.outside.get(name) {
             return Some(Binding {
@@ -1689,9 +1904,19 @@ impl<'u, 'r> Compiler<'u, 'r> {
         let (id, ty) = self.external(name)?;
         Some(Binding {
             place: Place::new(Base::Ext(id), ty, pos),
-            constant: false,
+            constant: read_only,
             value: None,
         })
+    }
+
+    /// Whether the code being compiled may not change the global variable of this name.
+    fn is_read_only(&self, name: &str) -> bool {
+        let Some(current) = self.current.filter(|_| !self.read_only.is_empty()) else {
+            return false;
+        };
+        let owner = self.code.pous[current].owner;
+        { [Some(current), owner].into_iter().flatten() }
+            .any(|pou| self.read_only.contains(&(pou, name.to_owned())))
     }
 
     /// The variable of the block whose code is being compiled that a name stands for, if it
@@ -1735,6 +1960,10 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 None => Err(self.error(*pos, format!("{name} is not declared"))),
             },
             Expr::Direct(direct, pos) => {
+                // VAR AT %MW6 : INT; END_VAR: the address is the variable's name.
+                if let Some(found) = self.lookup(&direct.to_string(), *pos) {
+                    return Ok((found.place, found.constant));
+                }
                 let (id, ty) = self
                     .resolver
                     .direct(direct, None)
@@ -1754,24 +1983,26 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 {
                     return Ok((found.place, false));
                 }
-                let mut place = match self.object(base)? {
+                let (mut place, constant) = match self.object(base)? {
                     Object::This(class) | Object::Super(class) => {
-                        Place::new(Base::Object, Type::Fb(class), *pos)
+                        let place = Place::new(Base::Object, Type::Fb(class), *pos);
+                        (place, false)
                     }
-                    Object::Place(place) => place,
+                    Object::Place(place, constant) => (place, constant),
                     Object::None => {
                         let name = dotted(base).unwrap_or_default();
                         return Err(self.error(base.pos(), format!("{name} is not declared")));
                     }
                 };
-                let constant = false;
-                self.member(&mut place, field, *pos)?;
-                Ok((place, constant))
+                let itself = self.member(&mut place, field, *pos)?;
+                // What a member refers to is not of what it is a member of.
+                let elsewhere = matches!(place.steps.last(), Some(Step::Through));
+                Ok((place, itself || (constant && !elsewhere)))
             }
             Expr::Part(base, width, index, pos) => {
                 let (mut place, constant) = self.place(base)?;
                 let (from, room) = match (&place.part, &place.ty) {
-                    (Some(part), _) => (part.from, part.width),
+                    (Some(Part::Bits { from, width }), _) => (*from, *width),
                     (None, Type::Int { bits, .. }) => (0, *bits),
                     _ => (0, 0),
                 };
@@ -1786,7 +2017,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                         ),
                     ));
                 }
-                place.part = Some(Part {
+                place.part = Some(Part::Bits {
                     from: from + index * width,
                     width: *width,
                 });
@@ -1795,9 +2026,6 @@ impl<'u, 'r> Compiler<'u, 'r> {
             }
             Expr::Index(base, indices, pos) => {
                 let (mut place, constant) = self.place(base)?;
-                if place.part.is_some() {
-                    return Err(self.error(*pos, "a bit has no elements"));
-                }
                 if let Type::Open { dims, elem } = place.ty.clone() {
                     if indices.len() != dims {
                         return Err(self.error(
@@ -1807,7 +2035,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     }
                     let mut irs = Vec::with_capacity(dims);
                     for index in indices {
-                        irs.push(self.expr(index)?.0);
+                        irs.push(self.visit_expr(index)?.0);
                     }
                     let size = self.code.size(&elem);
                     place.steps.push(Step::Open { size, indices: irs });
@@ -1816,9 +2044,13 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     return Ok((place, constant));
                 }
                 for index in indices {
-                    match place.ty.clone() {
+                    match place.value_type() {
+                        Type::Str(_) => {
+                            let (index, _) = self.visit_expr(index)?;
+                            place.part = Some(Part::Char(Box::new(index)));
+                        }
                         Type::Array { low, len, elem } => {
-                            let (index, _) = self.expr(index)?;
+                            let (index, _) = self.visit_expr(index)?;
                             let size = self.code.size(&elem);
                             place.steps.push(Step::Index {
                                 low,
@@ -1829,7 +2061,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                             place.ty = *elem;
                         }
                         Type::Ref(to) => {
-                            let (index, _) = self.expr(index)?;
+                            let (index, _) = self.visit_expr(index)?;
                             let size = self.code.size(&to);
                             place.steps.push(Step::Nth { size, index });
                             place.ty = *to;
@@ -1858,7 +2090,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     place.steps.push(Step::Follow);
                     place
                 } else {
-                    let (ir, ty) = self.expr(base)?;
+                    let (ir, ty) = self.visit_expr(base)?;
                     let mut place = Place::new(Base::Deref(Box::new(ir)), Type::Bool, *pos);
                     place.ty = ty.unwrap_or(Type::Bool);
                     place
@@ -1929,11 +2161,12 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 return Ok(Object::None);
             }
         }
-        Ok(Object::Place(self.place(base)?.0))
+        let (place, constant) = self.place(base)?;
+        Ok(Object::Place(place, constant))
     }
 
-    /// Moves a place to its member `name`.
-    fn member(&mut self, place: &mut Place, field: &str, pos: Pos) -> Result<(), Error> {
+    /// Moves a place to its member `name`: whether that one is declared a constant.
+    fn member(&mut self, place: &mut Place, field: &str, pos: Pos) -> Result<bool, Error> {
         let missing = || format!("there is no {field} in it");
         if place.part.is_some() {
             return Err(self.error(pos, missing()));
@@ -1945,6 +2178,9 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     return Err(self.error(pos, missing()));
                 };
                 place.steps.push(Step::Field(var.offset));
+                if var.open.is_some() {
+                    place.steps.push(Step::Through);
+                }
                 place.ty = var.ty.clone();
                 if let Type::Alias(to) = &var.ty {
                     place.steps.push(Step::Through);
@@ -1961,7 +2197,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 if let Some(id) = var.ext {
                     // Every instance has it at the same address.
                     *place = Place::new(Base::Ext(id), var.ty, pos);
-                    return Ok(());
+                    return Ok(var.constant);
                 }
                 if var.is_linked() {
                     place.steps.push(Step::Field(var.offset - 1));
@@ -1977,6 +2213,8 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     place.steps.push(Step::Through);
                     place.ty = (**to).clone();
                 }
+                place.pos = pos;
+                return Ok(var.constant);
             }
             Type::StdFb(kind) => {
                 let Some(at) = kind.field(field) else {
@@ -1988,6 +2226,24 @@ impl<'u, 'r> Compiler<'u, 'r> {
             _ => return Err(self.error(pos, missing())),
         }
         place.pos = pos;
+        Ok(false)
+    }
+
+    /// Whether what is at a place can be read as one value.
+    fn is_value(&self, ty: &Type, pos: Pos) -> Result<(), Error> {
+        if matches!(ty, Type::Open { .. }) {
+            return Err(self.error(
+                pos,
+                "an ARRAY[*] is used element by element: it is the caller's array",
+            ));
+        }
+        if self.holds_open(ty) {
+            return Err(self.error(
+                pos,
+                "what has a variable AT %I* in it is used member by member: each is at an \
+                 address of its own",
+            ));
+        }
         Ok(())
     }
 
@@ -2121,11 +2377,20 @@ impl<'u, 'r> Compiler<'u, 'r> {
             }
             return Ok(Ir::Refer(Box::new(place)));
         }
-        let (mut ir, ty) = self.expr(value)?;
+        if let Some(value) = self.value_named_by(to, value) {
+            return Ok(Ir::Const(value));
+        }
+        let (mut ir, ty) = self.visit_expr(value)?;
         if let Some(ty) = &ty
             && !self.assignable(to, ty)
         {
             return Err(self.error(pos, format!("{} does not go into {}", ty.name(), to.name())));
+        }
+        // What is outside of a subrange is told here where it is a constant.
+        if to.is_limited()
+            && let Ir::Const(value) = &ir
+        {
+            { to.coerce(value.clone()) }.map_err(|message| self.error(pos, message))?;
         }
         // The bytes of a string, as many as the array they go into holds.
         if let (Type::Array { len, .. }, Ir::Builtin(call)) = (to, &mut ir)
@@ -2172,195 +2437,26 @@ impl<'u, 'r> Compiler<'u, 'r> {
         Ok(matches!(place.ty, Type::Fb(_)).then_some(place))
     }
 
-    /// An expression compiled, and its type as far as the program tells.
-    pub fn expr(&mut self, expr: &Expr) -> Result<(Ir, Option<Type>), Error> {
-        match expr {
-            Expr::Lit(value, _) => {
-                let ty = match value {
-                    Value::Bool(_) => Some(Type::Bool),
-                    Value::Big(_) => Some(Type::ULINT),
-                    Value::Real(_) => Some(Type::LReal),
-                    Value::Time(_) => Some(Type::Time),
-                    Value::LTime(_) => Some(Type::LTime),
-                    Value::Date(_) => Some(Type::Date),
-                    Value::Tod(_) => Some(Type::Tod),
-                    Value::LTod(_) => Some(Type::LTod),
-                    Value::Dt(_) => Some(Type::Dt),
-                    Value::LDt(_) => Some(Type::LDt),
-                    Value::Str(s) if s.chars().count() == 1 => Some(Type::CHAR),
-                    Value::Str(_) => Some(Type::STRING),
-                    _ => None,
-                };
-                Ok((Ir::Const(value.clone()), ty))
-            }
-            Expr::Typed(name, value, _) => Ok((Ir::Const(value.clone()), Type::elementary(name))),
-            Expr::Name(name, pos) => {
-                if let Some(found) = self.lookup(name, *pos) {
-                    self.hidden(name, *pos)?;
-                    let ty = found.place.value_type();
-                    if matches!(ty, Type::Open { .. }) {
-                        return Err(self.error(
-                            *pos,
-                            "an ARRAY[*] is used element by element: it is the caller's array",
-                        ));
-                    }
-                    let ir = match found.value {
-                        Some(value) => Ir::Const(value),
-                        None => Ir::Load(Box::new(found.place)),
-                    };
-                    return Ok((ir, Some(ty)));
-                }
-                if name == "NULL" {
-                    return Ok((Ir::Const(Value::Ref(None)), None));
-                }
-                if name == "THIS"
-                    && let Some(class) = self.context_class()
-                {
-                    return Ok((Ir::This, Some(Type::Ref(Box::new(Type::Fb(class))))));
-                }
-                if let Some(callee) = self.property(None, name, Side::Get, *pos)? {
-                    return self.call_expr(&callee, &[], *pos);
-                }
-                match self.enum_values.get(name) {
-                    Some(number) => Ok((Ir::Const(Value::Int(*number)), None)),
-                    None => Err(self.error(*pos, format!("{name} is not declared"))),
-                }
-            }
-            Expr::Member(base, value, pos)
-                if matches!(&**base, Expr::Name(name, _)
-                    if (self.find_enum(name).is_some() || self.find_named(name).is_some())
-                        && self.lookup(name, *pos).is_none()) =>
-            {
-                // A value named with its enumeration: Mode.RUN
-                let Expr::Name(name, _) = &**base else {
-                    return Err(self.error(*pos, "not an enumeration"));
-                };
-                self.enum_value(name, value, *pos)
-            }
-            Expr::EnumValue(name, value, pos) => self.enum_value(name, value, *pos),
-            Expr::Direct(..)
-            | Expr::Member(..)
-            | Expr::Part(..)
-            | Expr::Index(..)
-            | Expr::Deref(..) => {
-                if let Expr::Member(base, field, at) = expr
-                    && let Some(callee) = self.property(Some(base), field, Side::Get, *at)?
-                {
-                    return self.call_expr(&callee, &[], *at);
-                }
-                let (place, _) = self.place(expr)?;
-                let ty = place.value_type();
-                if matches!(ty, Type::Open { .. }) {
-                    return Err(self.error(
-                        expr.pos(),
-                        "an ARRAY[*] is used element by element: it is the caller's array",
-                    ));
-                }
-                Ok((Ir::Load(Box::new(place)), Some(ty)))
-            }
-            Expr::Unary(op, operand, pos) => {
-                let (operand, ty) = self.expr(operand)?;
-                let width = if *op == UnOp::Not {
-                    int_width(&ty)
-                } else {
-                    None
-                };
-                let ir = Ir::Unary(*op, Box::new(operand), width, *pos);
-                Ok((fold(&ir).map_or(ir, Ir::Const), ty))
-            }
-            Expr::Binary(op, left, right, pos) => self.binary(*op, left, right, *pos),
-            Expr::Call(callee, args, pos) => self.call_expr(callee, args, *pos),
-        }
-    }
-
-    fn binary(
-        &mut self,
-        op: BinOp,
-        left: &Expr,
-        right: &Expr,
-        pos: Pos,
-    ) -> Result<(Ir, Option<Type>), Error> {
-        let (mut left, left_type) = self.expr(left)?;
-        let (mut right, right_type) = self.expr(right)?;
-        let is_ref = |ty: &Option<Type>| ty.as_ref().is_some_and(Type::is_reference);
-        // A pointer so many bytes on, or back; one to an array, from its first element.
-        if let (BinOp::Add | BinOp::Sub, Some(Type::Ref(to))) = (op, &left_type)
-            && matches!(right_type, Some(Type::Int { .. }) | None)
-        {
-            let (mut to, mut dims) = (&**to, 0);
-            while let Type::Array { elem, .. } = to {
-                (to, dims) = (elem, dims + 1);
-            }
-            let stride = (self.bytes(to, pos)?.0, self.code.size(to));
-            let pointer = if dims > 0 {
-                Ir::First(Box::new(left), dims)
-            } else {
-                left
-            };
-            let ty = Type::Ref(Box::new(to.clone()));
-            let ir = Ir::Move(Box::new(Move {
-                pointer,
-                bytes: right,
-                back: op == BinOp::Sub,
-                stride,
-                pos,
-            }));
-            return Ok((ir, Some(ty)));
-        }
-        // 0 stands for NULL beside a reference.
-        if matches!(op, BinOp::Eq | BinOp::Ne) {
-            let zero = |ir: &Ir| matches!(ir, Ir::Const(Value::Int(0)));
-            if is_ref(&left_type) && zero(&right) {
-                right = Ir::Const(Value::Ref(None));
-            }
-            if is_ref(&right_type) && zero(&left) {
-                left = Ir::Const(Value::Ref(None));
-            }
-        }
-        let ir = Ir::Binary(op, Box::new(left), Box::new(right), pos);
-        Ok((
-            fold(&ir).map_or(ir, Ir::Const),
-            binary_type(op, left_type, right_type),
-        ))
-    }
-
     /// The size of a value of type `ty` on a controller, in bytes, and the bytes it is aligned
     /// to.
     fn bytes(&self, ty: &Type, pos: Pos) -> Result<(usize, usize), Error> {
+        if let Some(size) = ty.bytes() {
+            let align = match ty {
+                Type::Str(text) if text.coding == Coding::Utf16 => 2,
+                Type::Str(_) => 1,
+                _ => size,
+            };
+            return Ok((size, align));
+        }
         Ok(match ty {
-            Type::Bool => (1, 1),
-            Type::Char(text) if text.coding == Coding::Utf16 => (2, 2),
-            Type::Char(_) => (1, 1),
-            Type::Int { bits, .. } => (usize::from(*bits / 8), usize::from(*bits / 8)),
-            Type::Real | Type::Time | Type::Date | Type::Tod | Type::Dt => (4, 4),
-            Type::LReal
-            | Type::LTime
-            | Type::LTod
-            | Type::LDt
-            | Type::Ref(_)
-            | Type::Alias(_)
-            | Type::Interface(_) => (8, 8),
-            Type::Str(Text {
-                max: Some(max),
-                coding: Coding::Byte,
-            }) => (*max as usize + 1, 1),
-            Type::Str(Text {
-                max: Some(max),
-                coding: Coding::Utf16,
-            }) => (2 * (*max as usize + 1), 2),
-            Type::Enum(_) => (2, 2),
+            Type::Enum(index) => self.bytes(&self.namings[*index].kept, pos)?,
             Type::Array { len, elem, .. } => {
                 let (size, align) = self.bytes(elem, pos)?;
                 (len * size, align)
             }
             Type::Struct(index) => {
-                let (mut at, mut most) = (0usize, 1usize);
-                for field in &self.code.structs[*index].fields {
-                    let (size, align) = self.bytes(&field.ty, pos)?;
-                    at = at.div_ceil(align) * align + size;
-                    most = most.max(align);
-                }
-                (at.div_ceil(most) * most, most)
+                let layout = self.layout(*index, pos)?;
+                (layout.size, layout.align)
             }
             Type::Str(_) => {
                 return Err(self.error(
@@ -2372,7 +2468,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     ),
                 ));
             }
-            Type::Fb(_) | Type::StdFb(_) | Type::Open { .. } => {
+            _ => {
                 return Err(self.error(
                     pos,
                     format!(
@@ -2383,6 +2479,118 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 ));
             }
         })
+    }
+
+    /// Where the members of a structure are on a controller: at the places its declaration gives
+    /// them; otherwise one after another, or with `OVERLAP` all at its start.
+    fn layout(&self, index: usize, pos: Pos) -> Result<Layout, Error> {
+        let found = &self.code.structs[index];
+        let is_placed = found.overlap || found.within.iter().any(Option::is_some);
+        let mut layout = Layout {
+            members: Vec::with_capacity(found.fields.len()),
+            size: 0,
+            align: 1,
+        };
+        for (field, within) in found.fields.iter().zip(&found.within) {
+            let (size, align) = self.bytes(&field.ty, pos)?;
+            let bits = match (&field.ty, within) {
+                (Type::Bool, Some(_)) => 1,
+                _ => size * 8,
+            };
+            let first = match within {
+                Some(within) => *within as usize,
+                None if found.overlap => 0,
+                None => layout.size.next_multiple_of(align) * 8,
+            };
+            layout.members.push((first, bits));
+            layout.size = layout.size.max((first + bits).div_ceil(8));
+            if !is_placed {
+                layout.align = layout.align.max(align);
+            }
+        }
+        layout.size = layout.size.next_multiple_of(layout.align);
+        Ok(layout)
+    }
+
+    /// The single values in a value of type `ty` that begins at a cell and at a bit of a
+    /// structure with `OVERLAP`.
+    fn leaves(
+        &self,
+        ty: &Type,
+        cell: usize,
+        (bit, bits): (usize, usize),
+        pos: Pos,
+        out: &mut Vec<Leaf>,
+    ) -> Result<(), Error> {
+        match ty {
+            Type::Enum(index) => {
+                self.leaves(&self.namings[*index].kept, cell, (bit, bits), pos, out)?;
+            }
+            Type::Array { len, elem, .. } => {
+                let (size, cells) = (self.bytes(elem, pos)?.0 * 8, self.code.size(elem));
+                for number in 0..*len {
+                    let bit = bit + number * size;
+                    self.leaves(elem, cell + number * cells, (bit, size), pos, out)?;
+                }
+            }
+            Type::Struct(index) => {
+                let members = self.layout(*index, pos)?.members;
+                for (field, (at, bits)) in self.code.structs[*index].fields.iter().zip(members) {
+                    if field.open.is_some() {
+                        return Err(self.error(pos, "a member AT %I* shares no bytes: OVERLAP"));
+                    }
+                    self.leaves(&field.ty, cell + field.offset, (bit + at, bits), pos, out)?;
+                }
+            }
+            _ if ty.is_reference() || matches!(ty, Type::Str(_)) || ty.bytes().is_none() => {
+                return Err(self.error(
+                    pos,
+                    format!("{} shares its bytes with nothing: OVERLAP", ty.name()),
+                ));
+            }
+            _ => out.push(Leaf {
+                cell,
+                ty: ty.unlimited(),
+                bit,
+                bits,
+            }),
+        }
+        Ok(())
+    }
+
+    /// Finds what shares its bytes in the structures with `OVERLAP`, and whether the members of
+    /// the others keep to their own.
+    pub fn share_bytes(&mut self) -> Result<(), Error> {
+        for index in 0..self.code.structs.len() {
+            let found = &self.code.structs[index];
+            self.file = found.file.clone();
+            if found.overlap {
+                let mut leaves = Vec::new();
+                self.leaves(&Type::Struct(index), 0, (0, 0), found.pos, &mut leaves)?;
+                self.code.structs[index].leaves = leaves;
+                continue;
+            }
+            // A member whose size is the controller's may be as long as it likes.
+            let Ok(layout) = self.layout(index, found.pos) else {
+                continue;
+            };
+            let mut members: Vec<((usize, usize), &Var)> =
+                layout.members.into_iter().zip(&found.fields).collect();
+            members.sort_by_key(|((bit, _), _)| *bit);
+            for pair in members.windows(2) {
+                let (((bit, bits), first), ((next, _), second)) = (pair[0], pair[1]);
+                if bit + bits > next {
+                    return Err(self.error(
+                        found.pos,
+                        format!(
+                            "{}: {} and {} share bytes, which STRUCT OVERLAP allows",
+                            found.name, first.label, second.label
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn call_expr(
@@ -2479,22 +2687,15 @@ impl<'u, 'r> Compiler<'u, 'r> {
             else {
                 return Err(self.error(pos, format!("{name} takes one argument")));
             };
-            let (mut operand, ty) = self.expr(value)?;
-            // A character as a number is its code.
-            let is_char = |ty: &Option<Type>| matches!(ty, Some(Type::Char(_)));
-            let of_char = is_char(&from) || (from.is_none() && is_char(&ty));
-            if of_char && !matches!(to, Type::Str(_) | Type::Char(_)) {
-                operand = Ir::Builtin(Box::new(BuiltinCall {
-                    function: Builtin::CharCode,
-                    args: vec![operand],
-                    width: None,
-                    en: None,
-                    eno: None,
-                    outs: Vec::new(),
-                    pos,
-                }));
-            }
-            let ir = Ir::Convert(to.clone(), Box::new(operand), pos);
+            let (operand, ty) = self.visit_expr(value)?;
+            let from = match (&to, from.or(ty)) {
+                // A literal such as 1.5 is the REAL or the LREAL that has the bits asked for.
+                (Type::Int { bits: 32, .. }, Some(Type::LReal)) if matches!(value, Expr::Lit(..)) => {
+                    Some(Type::Real)
+                }
+                (_, from) => from.map(|from| from.unlimited()),
+            };
+            let ir = Self::converted(operand, from.as_ref(), &to, pos);
             return Ok((fold(&ir).map_or(ir, Ir::Const), Some(to)));
         }
         if let Some(function) = Builtin::lookup(&name).or_else(|| Builtin::newer(&name)) {
@@ -2508,6 +2709,32 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 Err(self.error(pos, no_value))
             }
             _ => Err(self.error(pos, format!("{name} is not a function"))),
+        }
+    }
+
+    /// `operand`, of type `from` where that is known, converted to `to`.
+    fn converted(operand: Ir, from: Option<&Type>, to: &Type, pos: Pos) -> Ir {
+        let operand = Box::new(operand);
+        match (from, to) {
+            (Some(from), to) if value::copies_bits(from, to) => {
+                Ir::Transfer(Box::new((from.clone(), to.clone())), operand, pos)
+            }
+            // The lowest bit of a bit string; a number is true when it is not 0.
+            (Some(Type::Int { declared, .. }), Type::Bool) if declared.is_word => {
+                let one = Box::new(Ir::Const(Value::Int(1)));
+                let lowest = Ir::Binary(BinOp::And, operand, one, pos);
+                Ir::Convert(Type::Bool, Box::new(lowest), pos)
+            }
+            (Some(Type::Real | Type::LReal), Type::Bool) => {
+                let zero = Box::new(Ir::Const(Value::Int(0)));
+                Ir::Binary(BinOp::Ne, operand, zero, pos)
+            }
+            // A character as a number is its code.
+            (Some(Type::Char(_)), to) if !matches!(to, Type::Str(_) | Type::Char(_)) => {
+                let code = Ir::Builtin(Box::new(BuiltinCall::new(Builtin::CharCode, *operand, pos)));
+                Ir::Convert(to.clone(), Box::new(code), pos)
+            }
+            _ => Ir::Convert(to.clone(), operand, pos),
         }
     }
 
@@ -2540,17 +2767,9 @@ impl<'u, 'r> Compiler<'u, 'r> {
         };
         let operand = match &from {
             Some(ty) => self.value_for(ty, value, value.pos())?,
-            None => self.expr(value)?.0,
+            None => self.visit_expr(value)?.0,
         };
-        let truncated = Ir::Builtin(Box::new(BuiltinCall {
-            function: Builtin::Trunc,
-            args: vec![operand],
-            width: None,
-            en: None,
-            eno: None,
-            outs: Vec::new(),
-            pos,
-        }));
+        let truncated = Ir::Builtin(Box::new(BuiltinCall::new(Builtin::Trunc, operand, pos)));
         let ir = Ir::Convert(to.clone(), Box::new(truncated), pos);
         Ok(Some((fold(&ir).map_or(ir, Ir::Const), Some(to))))
     }
@@ -2589,7 +2808,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     return Err(self.error(of.pos(), "a constant has no reference"));
                 }
                 if place.part.is_some() {
-                    return Err(self.error(of.pos(), "a bit has no reference"));
+                    return Err(self.error(of.pos(), "a part of a value has no reference"));
                 }
                 if matches!(place.ty, Type::Open { .. }) {
                     return Err(self.error(
@@ -2621,7 +2840,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 let ty = if named {
                     self.place(of)?.0.value_type()
                 } else {
-                    self.expr(of)?.1.unwrap_or(Type::STRING)
+                    self.visit_expr(of)?.1.unwrap_or(Type::STRING)
                 };
                 let Type::Str(text) = ty else {
                     return Err(self.error(
@@ -2703,6 +2922,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
         typed: Option<Type>,
         pos: Pos,
     ) -> Result<(Ir, Option<Type>), Error> {
+        self.given_once(args, name)?;
         // Arguments by name fall into the order the positional ones have.
         let mut ordered: Vec<(u32, &Expr)> = Vec::new();
         let (mut en, mut eno) = (None, None);
@@ -2721,7 +2941,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 }
                 (None, Some(value)) => ordered.push((at as u32, value)),
                 (Some(parameter), Some(value)) if parameter == "EN" && !arg.output => {
-                    en = Some(self.expr(value)?.0);
+                    en = Some(self.visit_expr(value)?.0);
                 }
                 (Some(parameter), value) if parameter == "ENO" && arg.output => {
                     eno = match value {
@@ -2765,7 +2985,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     types.push(Some(ty.clone()));
                 }
                 _ => {
-                    let (ir, ty) = self.expr(value)?;
+                    let (ir, ty) = self.visit_expr(value)?;
                     irs.push(ir);
                     types.push(ty);
                 }
@@ -2799,7 +3019,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     ));
                 }
             },
-            _ => int_width(&first),
+            _ => int_width(first.as_ref()),
         };
         let ty = match function {
             Gt | Ge | Eq | Le | Lt | Ne | EmuLog | IsValid | IsValidBcd => Some(Type::Bool),
@@ -2852,6 +3072,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
             Trunc | Round | Floor | Ceil | EmuUnix => None,
         };
         let pure = en.is_none() && eno.is_none() && outs.is_empty();
+        let otherwise = ty.as_ref().map_or(Value::Int(0), |ty| ty.unlimited().zero());
         let ir = Ir::Builtin(Box::new(BuiltinCall {
             function,
             args: irs,
@@ -2859,6 +3080,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
             en,
             eno,
             outs,
+            otherwise,
             pos,
         }));
         let (ir, ty) = match typed {
@@ -2877,6 +3099,19 @@ impl<'u, 'r> Compiler<'u, 'r> {
         ))
     }
 
+    /// Whether no parameter is named twice in the arguments of a call.
+    fn given_once(&self, args: &[Arg], name: &str) -> Result<(), Error> {
+        for (at, arg) in args.iter().enumerate() {
+            if let Some(parameter) = &arg.name
+                && { args[..at].iter() }.any(|other| other.name.as_ref() == Some(parameter))
+            {
+                let problem = format!("{name} is given {parameter} twice");
+                return Err(self.error(arg.pos, problem));
+            }
+        }
+        Ok(())
+    }
+
     /// The callee of the side of property `name` of the class that `base` is of, or of the
     /// running one, if it has such a property.
     fn property(
@@ -2891,7 +3126,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
             None => self.context_class(),
             Some(base) => match self.object(base)? {
                 Object::This(class) | Object::Super(class) => Some(class),
-                Object::Place(place) => match place.ty {
+                Object::Place(place, _) => match place.ty {
                     Type::Fb(class) | Type::Interface(class) => Some(class),
                     _ => None,
                 },
@@ -2940,8 +3175,8 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 left,
                 right,
                 _,
-            ) => Check::Compare(*op, self.expr(left)?.0, self.expr(right)?.0),
-            _ => Check::Holds(self.expr(condition)?.0),
+            ) => Check::Compare(*op, self.visit_expr(left)?.0, self.visit_expr(right)?.0),
+            _ => Check::Holds(self.visit_expr(condition)?.0),
         };
         let text = {
             self.assert_texts
@@ -2995,7 +3230,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     let callee = Callee::Method(None, Bound::To(method));
                     return self.call(callee, &label, args, pos).map(Some);
                 }
-                Object::Place(mut place) => match &place.ty {
+                Object::Place(mut place, _) => match &place.ty {
                     Type::Fb(class) => {
                         let class = *class;
                         if !self.code.pous[class].methods.contains_key(name) {
@@ -3097,8 +3332,10 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     (pou.params.clone(), vars.collect(), by_position)
                 }
             };
+        self.given_once(args, name)?;
         let mut call = Call::new(callee, pos);
         let mut next = 0;
+        let mut given = Vec::with_capacity(args.len());
         for arg in args {
             let slot = match &arg.name {
                 None => {
@@ -3118,7 +3355,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     // Every block has EN and ENO, declared or not.
                     _ if parameter == "EN" && !arg.output => {
                         if let Some(value) = &arg.value {
-                            call.en = Some(self.expr(value)?.0);
+                            call.en = Some(self.visit_expr(value)?.0);
                         }
                         continue;
                     }
@@ -3137,6 +3374,10 @@ impl<'u, 'r> Compiler<'u, 'r> {
             };
             let (parameter, class, ty) = &vars[slot as usize];
             let (parameter, class, ty) = (parameter.clone(), *class, ty.clone());
+            if given.contains(&slot) {
+                return Err(self.error(arg.pos, format!("{name} is given {parameter} twice")));
+            }
+            given.push(slot);
             let number = if by_position {
                 params.iter().position(|known| *known == slot).unwrap_or(0) as u32
             } else {
@@ -3180,7 +3421,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     let ir = match self.value_for(&ty, value, arg.pos) {
                         Ok(ir) => ir,
                         Err(error) if error.message.contains(" does not go into ") => {
-                            let (_, from) = self.expr(value)?;
+                            let (_, from) = self.visit_expr(value)?;
                             let from = from.unwrap_or(Type::Bool);
                             return Err(self.error(arg.pos, mismatch(&from, &ty)));
                         }
@@ -3238,7 +3479,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
         let linked = place.part.is_none()
             && match (ty, &place.ty) {
                 (Type::Fb(a), Type::Fb(b)) => self.code.is_a(*b, *a),
-                (to, from) => to == from,
+                (to, from) => to == from && to.limits_alike(from),
             };
         Ok((place, if linked { Pass::Link } else { Pass::Copy }))
     }
@@ -3246,248 +3487,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
     // ----------------------------------------------------------------------------- statements
 
     pub fn stmts(&mut self, list: &[ast::Stmt]) -> Result<Vec<Stmt>, Error> {
-        list.iter().map(|stmt| self.stmt(stmt)).collect()
-    }
-
-    fn stmt(&mut self, stmt: &ast::Stmt) -> Result<Stmt, Error> {
-        Ok(match stmt {
-            ast::Stmt::Assign(target, value, pos) => {
-                let setter = match target {
-                    Expr::Name(name, at) => self.property(None, name, Side::Set, *at)?,
-                    Expr::Member(base, name, at) => {
-                        self.property(Some(base), name, Side::Set, *at)?
-                    }
-                    _ => None,
-                };
-                if let Some(callee) = setter {
-                    let arg = Arg {
-                        name: None,
-                        output: false,
-                        negated: false,
-                        value: Some(value.clone()),
-                        pos: *pos,
-                    };
-                    return match self.method_call(&callee, &[arg], *pos)? {
-                        Some(call) => Ok(Stmt::Invoke(call)),
-                        None => Err(self.error(*pos, "this property cannot be set here")),
-                    };
-                }
-                let place = self.target(target)?;
-                let ir = self.value_for(&place.value_type(), value, *pos)?;
-                Stmt::Assign(place, ir)
-            }
-            ast::Stmt::Refer(target, value, pos) => {
-                let mut place = self.target(target)?;
-                if matches!(place.steps.last(), Some(Step::Through)) {
-                    place.steps.pop();
-                    place.ty = Type::Alias(Box::new(place.ty));
-                }
-                let (Type::Alias(to) | Type::Ref(to)) = place.ty.clone() else {
-                    return Err(self.error(*pos, "REF= sets a REFERENCE TO"));
-                };
-                let (source, constant) = self.place(value)?;
-                if constant {
-                    return Err(self.error(value.pos(), "a constant has no reference"));
-                }
-                if source.part.is_some() {
-                    return Err(self.error(value.pos(), "a bit has no reference"));
-                }
-                if !self.refers_alike(&to, &source.ty) {
-                    return Err(self.error(
-                        *pos,
-                        format!("{} does not go into {}", source.ty.name(), place.ty.name()),
-                    ));
-                }
-                Stmt::Assign(place, Ir::Refer(Box::new(source)))
-            }
-            ast::Stmt::Attempt(target, value, pos) => {
-                let place = self.target(target)?;
-                let into = match &place.ty {
-                    Type::Ref(to) => match **to {
-                        Type::Fb(class) => Some(class),
-                        _ => None,
-                    },
-                    Type::Interface(interface) => Some(*interface),
-                    _ => None,
-                };
-                let Some(into) = into else {
-                    return Err(self.error(
-                        *pos,
-                        format!(
-                            "?= sets a reference to a function block or an interface, not {}",
-                            place.ty.name()
-                        ),
-                    ));
-                };
-                let ir = match self.instance_of(value)? {
-                    Some(place) => Ir::Refer(Box::new(place)),
-                    None => {
-                        let (ir, ty) = self.expr(value)?;
-                        if ty.as_ref().is_some_and(|ty| !ty.is_reference()) {
-                            return Err(
-                                self.error(*pos, "?= takes a reference, an interface or an object")
-                            );
-                        }
-                        ir
-                    }
-                };
-                Stmt::Assign(place, Ir::Attempt(Box::new(ir), into))
-            }
-            ast::Stmt::Call(call, pos) => {
-                let Expr::Call(callee, args, _) = call else {
-                    return Err(self.error(*pos, "this is not a call"));
-                };
-                let own = |c: &Self, word: &str| {
-                    matches!(&**callee, Expr::Name(name, _) if name.ends_with(word))
-                        && c.find_pou(dotted(callee).as_deref().unwrap_or_default())
-                            .is_none()
-                };
-                if own(self, "ASSERT")
-                    && matches!(&**callee, Expr::Name(name, _) if name == "ASSERT")
-                {
-                    return self.assertion(args, *pos);
-                }
-                // STRING_TO_ARRAY_OF_BYTE(text, bytes): the bytes of the text into the array.
-                if own(self, "_TO_ARRAY_OF_BYTE")
-                    && let [text, into] = args.as_slice()
-                    && let (None, Some(bytes)) = (&into.name, &into.value)
-                {
-                    let place = self.target(bytes)?;
-                    let call = Expr::Call(callee.clone(), vec![text.clone()], *pos);
-                    let is_bytes = matches!(&place.ty, Type::Array { elem, .. }
-                        if matches!(**elem, Type::Int { bits: 8, .. }));
-                    if !is_bytes {
-                        return Err(self.error(
-                            bytes.pos(),
-                            format!("{} is not an array of bytes", place.ty.name()),
-                        ));
-                    }
-                    let ir = self.value_for(&place.ty.clone(), &call, *pos)?;
-                    return Ok(Stmt::Assign(place, ir));
-                }
-                if of_this(callee, "SUPER") && self.lookup("SUPER", *pos).is_none() {
-                    let Some(class) = self.context_class() else {
-                        return Err(self
-                            .error(*pos, "SUPER is for the code of a function block or a class"));
-                    };
-                    let base = self.code.pous[class].base;
-                    let Some(base) = base.filter(|base| {
-                        self.code.pous[*base].kind == PouKind::FunctionBlock
-                            && self.code.pous[class].kind == PouKind::FunctionBlock
-                    }) else {
-                        return Err(self.error(
-                            *pos,
-                            format!(
-                                "SUPER(): {} extends no function block",
-                                self.code.pous[class].label
-                            ),
-                        ));
-                    };
-                    return Ok(Stmt::Invoke(self.call(
-                        Callee::Super(base),
-                        "SUPER",
-                        args,
-                        *pos,
-                    )?));
-                }
-                if let Some(call) = self.method_call(callee, args, *pos)? {
-                    return Ok(Stmt::Invoke(call));
-                }
-                let function = dotted(callee).filter(|name| {
-                    let first = name.split('.').next().unwrap_or_default();
-                    name.contains('.')
-                        && self.lookup(first, *pos).is_none()
-                        && self.find_pou(name).is_some()
-                });
-                let instance = function.is_none()
-                    && match &**callee {
-                        Expr::Name(name, at) => self.lookup(name, *at).is_some_and(|found| {
-                            matches!(found.place.ty, Type::Fb(_) | Type::StdFb(_))
-                        }),
-                        Expr::Member(..) | Expr::Index(..) | Expr::Deref(..) => true,
-                        _ => false,
-                    };
-                if !instance {
-                    return Ok(Stmt::Eval(self.call_expr(callee, args, *pos)?.0));
-                }
-                let (place, _) = self.place(callee)?;
-                let target = match &place.ty {
-                    Type::Fb(index) if self.code.pous[*index].kind == PouKind::Class => {
-                        return Err(self.error(
-                            *pos,
-                            "a class has no statements of its own: call its methods",
-                        ));
-                    }
-                    Type::Fb(_) => Callee::Block(place),
-                    Type::StdFb(kind) => Callee::Std(*kind, place),
-                    other => {
-                        return Err(self.error(*pos, format!("{} cannot be called", other.name())));
-                    }
-                };
-                Stmt::Invoke(self.call(target, "the function block", args, *pos)?)
-            }
-            ast::Stmt::If(arms, otherwise) => {
-                let mut compiled = Vec::with_capacity(arms.len());
-                for (condition, body) in arms {
-                    compiled.push((self.expr(condition)?.0, self.stmts(body)?));
-                }
-                Stmt::If(compiled, self.stmts(otherwise)?)
-            }
-            ast::Stmt::Case(selector, arms, otherwise, pos) => {
-                let selector = self.expr(selector)?.0;
-                let mut compiled = Vec::with_capacity(arms.len());
-                for (labels, body) in arms {
-                    let mut ranges = Vec::with_capacity(labels.len());
-                    for label in labels {
-                        ranges.push(match label {
-                            CaseLabel::One(value) => {
-                                let value = self.const_whole(value)?;
-                                (value, value)
-                            }
-                            CaseLabel::Range(low, high) => {
-                                (self.const_whole(low)?, self.const_whole(high)?)
-                            }
-                        });
-                    }
-                    compiled.push((ranges, self.stmts(body)?));
-                }
-                Stmt::Case(selector, compiled, self.stmts(otherwise)?, *pos)
-            }
-            ast::Stmt::For {
-                var,
-                from,
-                to,
-                by,
-                body,
-                pos,
-            } => {
-                let var = self.target(var)?;
-                if !matches!(var.value_type(), Type::Int { .. }) {
-                    return Err(self.error(*pos, "FOR counts with an integer variable"));
-                }
-                let by = match by {
-                    Some(by) => Some(self.expr(by)?.0),
-                    None => None,
-                };
-                Stmt::For {
-                    var,
-                    from: self.expr(from)?.0,
-                    to: self.expr(to)?.0,
-                    by,
-                    body: self.stmts(body)?,
-                    pos: *pos,
-                }
-            }
-            ast::Stmt::While(condition, body, pos) => {
-                Stmt::While(self.expr(condition)?.0, self.stmts(body)?, *pos)
-            }
-            ast::Stmt::Repeat(body, condition, pos) => {
-                Stmt::Repeat(self.stmts(body)?, self.expr(condition)?.0, *pos)
-            }
-            ast::Stmt::Exit(_) => Stmt::Exit,
-            ast::Stmt::Continue(_) => Stmt::Continue,
-            ast::Stmt::Return(_) => Stmt::Return,
-        })
+        list.iter().map(|stmt| self.visit_stmt(stmt)).collect()
     }
 
     // ---------------------------------------------------------------- initial references
@@ -3544,6 +3544,431 @@ impl<'u, 'r> Compiler<'u, 'r> {
     }
 }
 
+/// Compiles a statement, or an expression together with its type as far as the program tells.
+impl Visitor for Compiler<'_, '_> {
+    type StmtOutput = Result<Stmt, Error>;
+    type ExprOutput = Result<(Ir, Option<Type>), Error>;
+
+    // ------------------------------------------------------------------------- statements
+
+    fn visit_assign(&mut self, target: &Expr, value: &Expr, pos: Pos) -> Self::StmtOutput {
+        let setter = match target {
+            Expr::Name(name, at) => self.property(None, name, Side::Set, *at)?,
+            Expr::Member(base, name, at) => self.property(Some(base), name, Side::Set, *at)?,
+            _ => None,
+        };
+        if let Some(callee) = setter {
+            let arg = Arg {
+                name: None,
+                output: false,
+                negated: false,
+                value: Some(value.clone()),
+                pos,
+            };
+            return match self.method_call(&callee, &[arg], pos)? {
+                Some(call) => Ok(Stmt::Invoke(call)),
+                None => Err(self.error(pos, "this property cannot be set here")),
+            };
+        }
+        let place = self.target(target)?;
+        let ir = self.value_for(&place.value_type(), value, pos)?;
+        Ok(Stmt::Assign(place, ir))
+    }
+
+    fn visit_refer(&mut self, target: &Expr, value: &Expr, pos: Pos) -> Self::StmtOutput {
+        let mut place = self.target(target)?;
+        if matches!(place.steps.last(), Some(Step::Through)) {
+            place.steps.pop();
+            place.ty = Type::Alias(Box::new(place.ty));
+        }
+        let (Type::Alias(to) | Type::Ref(to)) = place.ty.clone() else {
+            return Err(self.error(pos, "REF= sets a REFERENCE TO"));
+        };
+        let (source, constant) = self.place(value)?;
+        if constant {
+            return Err(self.error(value.pos(), "a constant has no reference"));
+        }
+        if source.part.is_some() {
+            return Err(self.error(value.pos(), "a part of a value has no reference"));
+        }
+        if !self.refers_alike(&to, &source.ty) {
+            return Err(self.error(
+                pos,
+                format!("{} does not go into {}", source.ty.name(), place.ty.name()),
+            ));
+        }
+        Ok(Stmt::Assign(place, Ir::Refer(Box::new(source))))
+    }
+
+    fn visit_attempt(&mut self, target: &Expr, value: &Expr, pos: Pos) -> Self::StmtOutput {
+        let place = self.target(target)?;
+        let into = match &place.ty {
+            Type::Ref(to) => match **to {
+                Type::Fb(class) => Some(class),
+                _ => None,
+            },
+            Type::Interface(interface) => Some(*interface),
+            _ => None,
+        };
+        let Some(into) = into else {
+            return Err(self.error(
+                pos,
+                format!(
+                    "?= sets a reference to a function block or an interface, not {}",
+                    place.ty.name()
+                ),
+            ));
+        };
+        let ir = match self.instance_of(value)? {
+            Some(place) => Ir::Refer(Box::new(place)),
+            None => {
+                let (ir, ty) = self.visit_expr(value)?;
+                if ty.as_ref().is_some_and(|ty| !ty.is_reference()) {
+                    return Err(self.error(pos, "?= takes a reference, an interface or an object"));
+                }
+                ir
+            }
+        };
+        Ok(Stmt::Assign(place, Ir::Attempt(Box::new(ir), into)))
+    }
+
+    fn visit_call_stmt(&mut self, call: &Expr, pos: Pos) -> Self::StmtOutput {
+        let Expr::Call(callee, args, _) = call else {
+            return Err(self.error(pos, "this is not a call"));
+        };
+        let own = |c: &Self, word: &str| {
+            matches!(&**callee, Expr::Name(name, _) if name.ends_with(word))
+                && c.find_pou(dotted(callee).as_deref().unwrap_or_default())
+                    .is_none()
+        };
+        if own(self, "ASSERT") && matches!(&**callee, Expr::Name(name, _) if name == "ASSERT") {
+            return self.assertion(args, pos);
+        }
+        // STRING_TO_ARRAY_OF_BYTE(text, bytes): the bytes of the text into the array.
+        if own(self, "_TO_ARRAY_OF_BYTE")
+            && let [text, into] = args.as_slice()
+            && let (None, Some(bytes)) = (&into.name, &into.value)
+        {
+            let place = self.target(bytes)?;
+            let call = Expr::Call(callee.clone(), vec![text.clone()], pos);
+            let is_bytes = matches!(&place.ty, Type::Array { elem, .. }
+                if matches!(**elem, Type::Int { bits: 8, .. }));
+            if !is_bytes {
+                return Err(self.error(
+                    bytes.pos(),
+                    format!("{} is not an array of bytes", place.ty.name()),
+                ));
+            }
+            let ir = self.value_for(&place.ty.clone(), &call, pos)?;
+            return Ok(Stmt::Assign(place, ir));
+        }
+        if of_this(callee, "SUPER") && self.lookup("SUPER", pos).is_none() {
+            let Some(class) = self.context_class() else {
+                return Err(self.error(pos, "SUPER is for the code of a function block or a class"));
+            };
+            let base = self.code.pous[class].base;
+            let Some(base) = base.filter(|base| {
+                self.code.pous[*base].kind == PouKind::FunctionBlock
+                    && self.code.pous[class].kind == PouKind::FunctionBlock
+            }) else {
+                return Err(self.error(
+                    pos,
+                    format!(
+                        "SUPER(): {} extends no function block",
+                        self.code.pous[class].label
+                    ),
+                ));
+            };
+            return Ok(Stmt::Invoke(self.call(
+                Callee::Super(base),
+                "SUPER",
+                args,
+                pos,
+            )?));
+        }
+        if let Some(call) = self.method_call(callee, args, pos)? {
+            return Ok(Stmt::Invoke(call));
+        }
+        let function = dotted(callee).filter(|name| {
+            let first = name.split('.').next().unwrap_or_default();
+            name.contains('.') && self.lookup(first, pos).is_none() && self.find_pou(name).is_some()
+        });
+        let instance = function.is_none()
+            && match &**callee {
+                Expr::Name(name, at) => self
+                    .lookup(name, *at)
+                    .is_some_and(|found| matches!(found.place.ty, Type::Fb(_) | Type::StdFb(_))),
+                Expr::Member(..) | Expr::Index(..) | Expr::Deref(..) => true,
+                _ => false,
+            };
+        if !instance {
+            return Ok(Stmt::Eval(self.call_expr(callee, args, pos)?.0));
+        }
+        let (place, _) = self.place(callee)?;
+        let target = match &place.ty {
+            Type::Fb(index) if self.code.pous[*index].kind == PouKind::Class => {
+                return Err(self.error(
+                    pos,
+                    "a class has no statements of its own: call its methods",
+                ));
+            }
+            Type::Fb(_) => Callee::Block(place),
+            Type::StdFb(kind) => Callee::Std(*kind, place),
+            other => {
+                return Err(self.error(pos, format!("{} cannot be called", other.name())));
+            }
+        };
+        Ok(Stmt::Invoke(self.call(
+            target,
+            "the function block",
+            args,
+            pos,
+        )?))
+    }
+
+    fn visit_if(
+        &mut self,
+        arms: &[(Expr, Vec<ast::Stmt>)],
+        otherwise: &[ast::Stmt],
+    ) -> Self::StmtOutput {
+        let mut compiled = Vec::with_capacity(arms.len());
+        for (condition, body) in arms {
+            compiled.push((self.visit_expr(condition)?.0, self.stmts(body)?));
+        }
+        Ok(Stmt::If(compiled, self.stmts(otherwise)?))
+    }
+
+    fn visit_case(
+        &mut self,
+        selector: &Expr,
+        arms: &[(Vec<CaseLabel>, Vec<ast::Stmt>)],
+        otherwise: &[ast::Stmt],
+        pos: Pos,
+    ) -> Self::StmtOutput {
+        let (selector, ty) = self.visit_expr(selector)?;
+        let ty = ty.unwrap_or(Type::LINT);
+        let mut compiled = Vec::with_capacity(arms.len());
+        for (labels, body) in arms {
+            let mut ranges = Vec::with_capacity(labels.len());
+            for label in labels {
+                ranges.push(match label {
+                    CaseLabel::One(value) => {
+                        let value = self.const_whole(value, &ty)?;
+                        (value, value)
+                    }
+                    CaseLabel::Range(low, high) => {
+                        (self.const_whole(low, &ty)?, self.const_whole(high, &ty)?)
+                    }
+                });
+            }
+            compiled.push((ranges, self.stmts(body)?));
+        }
+        Ok(Stmt::Case(selector, compiled, self.stmts(otherwise)?, pos))
+    }
+
+    fn visit_for(
+        &mut self,
+        var: &Expr,
+        from: &Expr,
+        to: &Expr,
+        by: Option<&Expr>,
+        body: &[ast::Stmt],
+        pos: Pos,
+    ) -> Self::StmtOutput {
+        let var = self.target(var)?;
+        if !matches!(var.value_type(), Type::Int { .. }) {
+            return Err(self.error(pos, "FOR counts with an integer variable"));
+        }
+        let by = match by {
+            Some(by) => Some(self.visit_expr(by)?.0),
+            None => None,
+        };
+        Ok(Stmt::For {
+            var,
+            from: self.visit_expr(from)?.0,
+            to: self.visit_expr(to)?.0,
+            by,
+            body: self.stmts(body)?,
+            pos,
+        })
+    }
+
+    fn visit_while(&mut self, condition: &Expr, body: &[ast::Stmt], pos: Pos) -> Self::StmtOutput {
+        Ok(Stmt::While(
+            self.visit_expr(condition)?.0,
+            self.stmts(body)?,
+            pos,
+        ))
+    }
+
+    fn visit_repeat(&mut self, body: &[ast::Stmt], condition: &Expr, pos: Pos) -> Self::StmtOutput {
+        Ok(Stmt::Repeat(
+            self.stmts(body)?,
+            self.visit_expr(condition)?.0,
+            pos,
+        ))
+    }
+
+    fn visit_exit(&mut self) -> Self::StmtOutput {
+        Ok(Stmt::Exit)
+    }
+
+    fn visit_continue(&mut self) -> Self::StmtOutput {
+        Ok(Stmt::Continue)
+    }
+
+    fn visit_return(&mut self) -> Self::StmtOutput {
+        Ok(Stmt::Return)
+    }
+
+    // ------------------------------------------------------------------------ expressions
+
+    fn visit_operand(&mut self, expr: &Expr) -> Self::ExprOutput {
+        let (place, _) = self.place(expr)?;
+        let ty = place.value_type();
+        self.is_value(&ty, expr.pos())?;
+        Ok((Ir::Load(Box::new(place)), Some(ty)))
+    }
+
+    fn visit_literal(&mut self, _: &Expr, value: &Value) -> Self::ExprOutput {
+        let ty = match value {
+            Value::Bool(_) => Some(Type::Bool),
+            Value::Big(_) => Some(Type::ULINT),
+            Value::Real(_) => Some(Type::LReal),
+            Value::Time(_) => Some(Type::Time),
+            Value::LTime(_) => Some(Type::LTime),
+            Value::Date(_) => Some(Type::Date),
+            Value::Tod(_) => Some(Type::Tod),
+            Value::LTod(_) => Some(Type::LTod),
+            Value::Dt(_) => Some(Type::Dt),
+            Value::LDt(_) => Some(Type::LDt),
+            Value::Str(s) if s.chars().count() == 1 => Some(Type::CHAR),
+            Value::Str(_) => Some(Type::STRING),
+            _ => None,
+        };
+        Ok((Ir::Const(value.clone()), ty))
+    }
+
+    fn visit_typed(&mut self, _: &Expr, ty: &str, value: &Value) -> Self::ExprOutput {
+        Ok((Ir::Const(value.clone()), Type::elementary(ty)))
+    }
+
+    fn visit_name(&mut self, expr: &Expr, name: &str) -> Self::ExprOutput {
+        let pos = expr.pos();
+        if let Some(found) = self.lookup(name, pos) {
+            self.hidden(name, pos)?;
+            let ty = found.place.value_type();
+            self.is_value(&ty, pos)?;
+            let ir = match found.value {
+                Some(value) => Ir::Const(value),
+                None => Ir::Load(Box::new(found.place)),
+            };
+            return Ok((ir, Some(ty)));
+        }
+        if name == "NULL" {
+            return Ok((Ir::Const(Value::Ref(None)), None));
+        }
+        if name == "THIS"
+            && let Some(class) = self.context_class()
+        {
+            return Ok((Ir::This, Some(Type::Ref(Box::new(Type::Fb(class))))));
+        }
+        if let Some(callee) = self.property(None, name, Side::Get, pos)? {
+            return self.call_expr(&callee, &[], pos);
+        }
+        match self.named_value(name, pos)? {
+            Some(value) => Ok((Ir::Const(value), None)),
+            None => Err(self.error(pos, format!("{name} is not declared"))),
+        }
+    }
+
+    fn visit_enum_value(&mut self, expr: &Expr, ty: &str, value: &str) -> Self::ExprOutput {
+        self.enum_value(ty, value, expr.pos())
+    }
+
+    fn visit_member(&mut self, expr: &Expr, base: &Expr, field: &str) -> Self::ExprOutput {
+        let pos = expr.pos();
+        // A value named with its enumeration: Mode.RUN
+        if let Expr::Name(name, _) = base
+            && self.find_naming(name).is_some()
+            && self.lookup(name, pos).is_none()
+        {
+            return self.enum_value(name, field, pos);
+        }
+        if let Some(callee) = self.property(Some(base), field, Side::Get, pos)? {
+            return self.call_expr(&callee, &[], pos);
+        }
+        self.visit_operand(expr)
+    }
+
+    fn visit_unary(&mut self, expr: &Expr, op: UnOp, operand: &Expr) -> Self::ExprOutput {
+        let (operand, ty) = self.visit_expr(operand)?;
+        let (like, width) = match op {
+            UnOp::Not => (BinOp::And, int_width(ty.as_ref())),
+            UnOp::Neg => (BinOp::Sub, None),
+        };
+        let ir = Ir::Unary(op, Box::new(operand), width, expr.pos());
+        let ty = ty.map(|ty| result_type(like, ty));
+        Ok((fold(&ir).map_or(ir, Ir::Const), ty))
+    }
+
+    fn visit_binary(
+        &mut self,
+        expr: &Expr,
+        op: BinOp,
+        left: &Expr,
+        right: &Expr,
+    ) -> Self::ExprOutput {
+        let pos = expr.pos();
+        let (mut left, left_type) = self.visit_expr(left)?;
+        let (mut right, right_type) = self.visit_expr(right)?;
+        let is_ref = |ty: &Option<Type>| ty.as_ref().is_some_and(Type::is_reference);
+        // A pointer so many bytes on, or back; one to an array, from its first element.
+        if let (BinOp::Add | BinOp::Sub, Some(Type::Ref(to))) = (op, &left_type)
+            && matches!(right_type, Some(Type::Int { .. }) | None)
+        {
+            let (mut to, mut dims) = (&**to, 0);
+            while let Type::Array { elem, .. } = to {
+                (to, dims) = (elem, dims + 1);
+            }
+            let stride = (self.bytes(to, pos)?.0, self.code.size(to));
+            let pointer = if dims > 0 {
+                Ir::First(Box::new(left), dims)
+            } else {
+                left
+            };
+            let ty = Type::Ref(Box::new(to.clone()));
+            let ir = Ir::Move(Box::new(Move {
+                pointer,
+                bytes: right,
+                back: op == BinOp::Sub,
+                stride,
+                pos,
+            }));
+            return Ok((ir, Some(ty)));
+        }
+        // 0 stands for NULL beside a reference.
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            let zero = |ir: &Ir| matches!(ir, Ir::Const(Value::Int(0)));
+            if is_ref(&left_type) && zero(&right) {
+                right = Ir::Const(Value::Ref(None));
+            }
+            if is_ref(&right_type) && zero(&left) {
+                left = Ir::Const(Value::Ref(None));
+            }
+        }
+        let ir = Ir::Binary(op, Box::new(left), Box::new(right), pos);
+        Ok((
+            fold(&ir).map_or(ir, Ir::Const),
+            binary_type(op, left_type, right_type),
+        ))
+    }
+
+    fn visit_call(&mut self, expr: &Expr, callee: &Expr, args: &[Arg]) -> Self::ExprOutput {
+        self.call_expr(callee, args, expr.pos())
+    }
+}
+
 /// Of the types in `ty`, the function blocks.
 fn blocks_in(code: &Code, ty: &Type, out: &mut Vec<usize>) {
     match ty {
@@ -3554,6 +3979,29 @@ fn blocks_in(code: &Code, ty: &Type, out: &mut Vec<usize>) {
             }
         }
         Type::Fb(index) => out.push(*index),
+        _ => {}
+    }
+}
+
+/// The structures with `OVERLAP` in variables of what begins at cell `base`, but for those in
+/// another such one: the first cell of each, and its number.
+fn overlaps_in_vars(code: &Code, vars: &[Var], base: usize, out: &mut Vec<(usize, usize)>) {
+    for var in vars.iter().filter(|var| var.is_own()) {
+        overlaps_in(code, &var.ty, base + var.offset, out);
+    }
+}
+
+fn overlaps_in(code: &Code, ty: &Type, at: usize, out: &mut Vec<(usize, usize)>) {
+    match ty {
+        Type::Array { len, elem, .. } if !elem.is_elementary() => {
+            let size = code.size(elem);
+            for number in 0..*len {
+                overlaps_in(code, elem, at + number * size, out);
+            }
+        }
+        Type::Struct(index) if code.structs[*index].overlap => out.push((at, *index)),
+        Type::Struct(index) => overlaps_in_vars(code, &code.structs[*index].fields, at, out),
+        Type::Fb(index) => overlaps_in_vars(code, &code.pous[*index].vars, at, out),
         _ => {}
     }
 }
@@ -3625,6 +4073,7 @@ pub(crate) fn compile(
     }
     c.method_tables()?;
     let globals = c.lay_out()?;
+    c.share_bytes()?;
     for pou in &mut c.code.pous {
         let vars = &pou.vars;
         pou.edges = { vars.iter() }
@@ -3664,12 +4113,29 @@ pub(crate) fn compile(
         };
         c.code.spread(&var.ty, value, &mut cells, var.offset);
     }
-    for program in &c.code.programs {
+    let instances = || c.code.programs.iter().filter(|program| !program.is_block);
+    for program in instances() {
         let frame = &c.code.pous[program.pou].frame;
         cells[program.at..program.at + frame.len()].clone_from_slice(frame);
     }
-    let settings = c.configuration(units)?;
-    c.check_open(&settings)?;
+    if c.code.structs.iter().any(|found| found.overlap) {
+        let mut overlaps = Vec::new();
+        overlaps_in_vars(&c.code, &c.code.globals, 0, &mut overlaps);
+        for program in instances() {
+            let vars = &c.code.pous[program.pou].vars;
+            overlaps_in_vars(&c.code, vars, program.at, &mut overlaps);
+        }
+        overlaps.sort_unstable();
+        c.code.overlaps = overlaps;
+        for index in 0..c.code.pous.len() {
+            let mut overlaps = Vec::new();
+            overlaps_in_vars(&c.code, &c.code.pous[index].vars, 0, &mut overlaps);
+            c.code.pous[index].overlaps = overlaps;
+        }
+    }
+    let open = c.open_vars(&cells)?;
+    let settings = c.configuration(units, &open)?;
+    c.check_open(&settings, &open)?;
 
     let code = compiler.code;
     let (mut host, mut rng, mut count, mut calls) =
@@ -3691,7 +4157,7 @@ pub(crate) fn compile(
     for (link, file) in &global_links {
         exec.link(link, 0, 0).map_err(fault(file))?;
     }
-    for program in &code.programs {
+    for program in { code.programs.iter() }.filter(|program| !program.is_block) {
         let file = &code.pous[program.pou].file;
         for link in &code.pous[program.pou].links {
             exec.link(link, program.at, program.at)
@@ -3789,6 +4255,7 @@ impl<'u> Compiler<'u, '_> {
             namespace: ast.scope.namespace.clone(),
             size: 0,
             edges: Vec::new(),
+            overlaps: Vec::new(),
         });
         self.asts.push((ast, file));
         self.stages.push(Stage::Todo);
@@ -3980,6 +4447,99 @@ impl<'u> Compiler<'u, '_> {
         self.code.pous[index].temp_links = temp_links;
     }
 
+    /// A program instance, or a function block, that a task runs.
+    fn program(
+        &self,
+        name: String,
+        pou: usize,
+        at: usize,
+        call: Call,
+        (interval_ms, priority, single): TaskOf,
+    ) -> Program {
+        Program {
+            info: ProgramInfo {
+                name,
+                program: self.code.pous[pou].label.clone(),
+                interval_ms,
+                priority,
+                event: single.is_some(),
+            },
+            pou,
+            at,
+            call,
+            is_block: false,
+            keeps: false,
+            single,
+            interrupts: Vec::new(),
+        }
+    }
+
+    /// What a configuration says of the task of this name.
+    fn task(&mut self, units: &[&'u Unit], name: &str, pos: Pos) -> Result<TaskOf, Error> {
+        let mut tasks = units.iter().flat_map(|unit| &unit.tasks);
+        let Some(task) = tasks.find(|known| known.name == name) else {
+            return Err(self.error(pos, format!("there is no task {name}")));
+        };
+        let single = match &task.single {
+            None | Some(Expr::Lit(Value::Bool(false), _)) => None,
+            Some(expr) => {
+                let (place, _) = self.place(expr)?;
+                if place.value_type() != Type::Bool || !place.is_steady() {
+                    return Err(self.error(expr.pos(), "SINGLE takes a variable of type BOOL"));
+                }
+                Some(place)
+            }
+        };
+        Ok((task.interval_ms, task.priority, single))
+    }
+
+    /// `block WITH task` of a program instance whose variables begin at cell `at`: the task runs
+    /// the function block's statements, and a program that calls it only passes its values.
+    fn task_block(
+        &mut self,
+        instance: &str,
+        pou: usize,
+        at: usize,
+        block: &Expr,
+        task: TaskOf,
+    ) -> Result<Program, Error> {
+        let (place, _) = self.place_in(pou, at, block)?;
+        let (Some(cell), Type::Fb(index)) = (fixed_cell(&place), &place.ty) else {
+            return Err(self.error(
+                block.pos(),
+                format!("{block} WITH: a task runs a function block of the program"),
+            ));
+        };
+        let index = *index;
+        let vars = || self.code.pous.iter().flat_map(|pou| &pou.vars);
+        let path = block.text(&|name, _| {
+            let mut known = self.code.pous[pou].vars.iter().chain(vars());
+            let known = known.find(|var| var.name == name);
+            known.map_or(name, |var| var.label.as_str()).to_owned()
+        });
+        let home = Place::new(Base::Cell(Root::Global, cell), place.ty, block.pos());
+        let call = Call::new(Callee::Block(home), block.pos());
+        Ok(Program {
+            is_block: true,
+            ..self.program(format!("{instance}.{path}"), index, cell, call, task)
+        })
+    }
+
+    /// Where a variable is that a path names as program `pou` does, in the instance of it whose
+    /// variables begin at cell `at`; and whether it is a constant.
+    fn place_in(&mut self, pou: usize, at: usize, path: &Expr) -> Result<(Place, bool), Error> {
+        let scope = self.scope_of(pou);
+        let scope = std::mem::replace(&mut self.scope, scope);
+        let current = self.current.replace(pou);
+        let found = self.place(path);
+        (self.scope, self.current) = (scope, current);
+        let (mut place, constant) = found?;
+        if let Base::Cell(Root::This, offset) = place.base {
+            place.base = Base::Cell(Root::Global, at + offset);
+        }
+        Ok((place, constant))
+    }
+
     /// The program instances: of the configuration, or else one of every program. Their
     /// variables come after the global ones, from cell `at` on: the cells of the memory.
     fn programs(&mut self, units: &[&'u Unit], mut at: usize) -> Result<usize, Error> {
@@ -3997,32 +4557,9 @@ impl<'u> Compiler<'u, '_> {
                         format!("there is no program {}", instance.program),
                     ));
                 };
-                let (interval_ms, priority, single) = match &instance.task {
+                let task = match &instance.task {
+                    Some(task) => self.task(units, task, instance.pos)?,
                     None => (None, None, None),
-                    Some(task) => match units
-                        .iter()
-                        .flat_map(|unit| &unit.tasks)
-                        .find(|known| known.name == *task)
-                    {
-                        Some(task) => (task.interval_ms, task.priority, task.single.as_ref()),
-                        None => {
-                            return Err(
-                                self.error(instance.pos, format!("there is no task {task}"))
-                            );
-                        }
-                    },
-                };
-                let single = match single {
-                    None | Some(Expr::Lit(Value::Bool(false), _)) => None,
-                    Some(expr) => {
-                        let (place, _) = self.place(expr)?;
-                        if place.value_type() != Type::Bool || !place.is_steady() {
-                            return Err(
-                                self.error(expr.pos(), "SINGLE takes a variable of type BOOL")
-                            );
-                        }
-                        Some(place)
-                    }
                 };
                 let home = Place::new(Base::Cell(Root::Global, at), Type::Fb(pou), instance.pos);
                 let call = self.call(
@@ -4031,20 +4568,13 @@ impl<'u> Compiler<'u, '_> {
                     &instance.args,
                     instance.pos,
                 )?;
-                programs.push(Program {
-                    info: ProgramInfo {
-                        name: instance.name.clone(),
-                        program: self.code.pous[pou].label.clone(),
-                        interval_ms,
-                        priority,
-                        event: single.is_some(),
-                    },
-                    pou,
-                    at,
-                    call,
-                    single,
-                    interrupts: Vec::new(),
-                });
+                let mut program = self.program(instance.name.clone(), pou, at, call, task);
+                program.keeps = instance.retain == Some(true);
+                programs.push(program);
+                for (block, task) in &instance.blocks {
+                    let task = self.task(units, task, instance.pos)?;
+                    programs.push(self.task_block(&instance.name, pou, at, block, task)?);
+                }
                 at += self.code.pous[pou].size;
             }
         }
@@ -4055,20 +4585,8 @@ impl<'u> Compiler<'u, '_> {
                     continue;
                 }
                 let home = Place::new(Base::Cell(Root::Global, at), Type::Fb(pou), found.pos);
-                programs.push(Program {
-                    info: ProgramInfo {
-                        name: found.label.clone(),
-                        program: found.label.clone(),
-                        interval_ms: None,
-                        priority: None,
-                        event: false,
-                    },
-                    pou,
-                    at,
-                    call: Call::new(Callee::Block(home), found.pos),
-                    single: None,
-                    interrupts: Vec::new(),
-                });
+                let call = Call::new(Callee::Block(home), found.pos);
+                programs.push(self.program(found.label.clone(), pou, at, call, (None, None, None)));
                 at += found.size;
             }
         }
@@ -4092,15 +4610,19 @@ impl<'u> Compiler<'u, '_> {
 
     /// `VAR_CONFIG` and `VAR_ACCESS`: the values and addresses the first gives, to be set in
     /// the memory, with their files.
-    fn configuration(&mut self, units: &[&'u Unit]) -> Result<Vec<(Place, Value, String)>, Error> {
+    fn configuration(
+        &mut self,
+        units: &[&'u Unit],
+        open: &[OpenVar],
+    ) -> Result<Vec<(Place, Value, String)>, Error> {
         self.outside = { self.code.programs.iter() }
+            .filter(|program| !program.is_block)
             .map(|program| (program.info.name.to_uppercase(), (program.at, program.pou)))
             .collect();
         let resources: Vec<String> = units
             .iter()
             .flat_map(|unit| unit.resources.clone())
             .collect();
-        let open = self.open_vars();
         let mut settings = Vec::new();
         let mut shared: Vec<Shared> = Vec::new();
         for unit in units {
@@ -4119,20 +4641,19 @@ impl<'u> Compiler<'u, '_> {
                     if matches!(place.steps.last(), Some(Step::Through)) {
                         place.steps.pop();
                     }
-                    let area = fixed_cell(&place)
-                        .and_then(|cell| open.iter().find(|(_, _, known)| *known == cell))
-                        .map(|(_, area, _)| *area);
-                    let Some(area) = area else {
+                    let var = fixed_cell(&place)
+                        .and_then(|cell| open.iter().find(|known| known.cell == cell));
+                    let Some(var) = var else {
                         return Err(self.error(
                             setting.pos,
                             "AT in VAR_CONFIG gives an address to a variable declared AT %I*, \
                              %Q* or %M*",
                         ));
                     };
-                    if area != direct.location {
+                    if var.area != direct.location {
                         return Err(self.error(
                             setting.pos,
-                            format!("{direct} is not in the area of %{area}*"),
+                            format!("{direct} is not in the area of %{}*", var.area),
                         ));
                     }
                     let ty = place.ty.clone();
@@ -4151,8 +4672,11 @@ impl<'u> Compiler<'u, '_> {
                         .names
                         .entry(id)
                         .or_insert_with(|| direct.to_string());
-                    if let Some(init) = &setting.init {
-                        let value = self.init_value(&ty, init, setting.pos)?;
+                    let init = match &setting.init {
+                        Some(init) => Some(self.init_value(&ty, init, setting.pos)?),
+                        None => var.init.clone(),
+                    };
+                    if let Some(value) = init {
                         self.code.located.push((id, value));
                     }
                     let reference = Reference {
@@ -4203,51 +4727,51 @@ impl<'u> Compiler<'u, '_> {
                 settings.push((place, value, self.file.clone()));
             }
             for access in &unit.access {
-                if shared
-                    .iter()
-                    .any(|known| known.label.eq_ignore_ascii_case(&access.label))
-                {
-                    return Err(
-                        self.error(access.pos, format!("{} is declared twice", access.label))
-                    );
-                }
                 let named = |name: &str| {
                     self.outside.contains_key(name) || self.global_index.contains_key(name)
                 };
                 let path = strip_resource(&access.path, &resources, &named);
-                let (place, constant) = self.place(&path)?;
-                let ty = self.resolve_type(&access.ty)?;
-                if place.value_type() != ty {
-                    return Err(self.error(
-                        access.pos,
-                        format!(
-                            "{}: the variable is {}, not {}",
-                            access.label,
-                            place.value_type().name(),
-                            ty.name()
-                        ),
-                    ));
+                let found = self.place(&path)?;
+                self.share(access, access.label.clone(), found, &mut shared)?;
+            }
+        }
+        for index in 0..self.code.programs.len() {
+            let program = &self.code.programs[index];
+            if program.is_block {
+                continue;
+            }
+            let (pou, at, name) = (program.pou, program.at, program.info.name.clone());
+            let (ast, file) = self.asts[pou];
+            self.file = file.to_owned();
+            for access in &ast.shared {
+                let mut first = &access.path;
+                while let Expr::Member(base, ..) | Expr::Index(base, ..) | Expr::Part(base, ..) =
+                    first
+                {
+                    first = base;
                 }
-                if !place.is_steady() {
+                let found = &self.code.pous[pou];
+                let class = match first {
+                    Expr::Name(name, _) => { found.slots.get(name) }
+                        .map_or(VarClass::External, |slot| found.vars[*slot as usize].class),
+                    _ => VarClass::Local,
+                };
+                if matches!(class, VarClass::External | VarClass::InOut | VarClass::Temp) {
                     return Err(self.error(
                         access.pos,
                         format!(
-                            "{}: a path names one variable: its indexes are constants",
+                            "{}: VAR_ACCESS of a program is for the variables it keeps",
                             access.label
                         ),
                     ));
                 }
-                if constant && access.writable {
-                    return Err(self.error(
-                        access.pos,
-                        format!("{}: a constant is READ_ONLY", access.label),
-                    ));
+                if found.slots.contains_key(&access.label.to_uppercase()) {
+                    let problem = format!("{} is declared twice", access.label);
+                    return Err(self.error(access.pos, problem));
                 }
-                shared.push(Shared {
-                    label: access.label.clone(),
-                    place,
-                    writable: access.writable,
-                });
+                let found = self.place_in(pou, at, &access.path)?;
+                let label = format!("{name}.{}", access.label);
+                self.share(access, label, found, &mut shared)?;
             }
         }
         self.outside.clear();
@@ -4255,30 +4779,70 @@ impl<'u> Compiler<'u, '_> {
         Ok(settings)
     }
 
-    /// The variables `AT %I*` of the global variables and the program instances: their names,
-    /// areas and cells.
-    fn open_vars(&self) -> Vec<(String, char, usize)> {
+    /// Gives a variable a name that `VAR_ACCESS` declares, if it is of the type it says.
+    fn share(
+        &mut self,
+        access: &ast::AccessPath,
+        label: String,
+        (place, constant): (Place, bool),
+        shared: &mut Vec<Shared>,
+    ) -> Result<(), Error> {
+        let (ty, of) = (self.resolve_type(&access.ty)?, place.value_type());
+        let problem = if { shared.iter() }.any(|known| known.label.eq_ignore_ascii_case(&label)) {
+            "it is declared twice".into()
+        } else if of != ty {
+            format!("the variable is {}, not {}", of.name(), ty.name())
+        } else if !place.is_steady() {
+            "a path names one variable: its indexes are constants".into()
+        } else if constant && access.writable {
+            "a constant is READ_ONLY".into()
+        } else {
+            shared.push(Shared {
+                label,
+                place,
+                writable: access.writable,
+            });
+            return Ok(());
+        };
+        Err(self.error(access.pos, format!("{}: {problem}", access.label)))
+    }
+
+    /// The variables `AT %I*` of the global variables and the program instances, whose cells
+    /// have their initial values.
+    fn open_vars(&mut self, cells: &[Value]) -> Result<Vec<OpenVar>, Error> {
         let mut open = Vec::new();
         for var in &self.code.globals {
             open_in(&self.code, &var.label, &var.ty, var.offset, &mut open);
         }
-        for program in &self.code.programs {
+        for program in { self.code.programs.iter() }.filter(|program| !program.is_block) {
             let ty = Type::Fb(program.pou);
             open_in(&self.code, &program.info.name, &ty, program.at, &mut open);
         }
-        open
+        for (var, ty) in &mut open {
+            // What the variable it is a member of gives it counts as well.
+            let held = self.code.gather(ty, cells, var.cell);
+            if var.init.is_some() || held != self.default_value(ty, 0, Pos::default())? {
+                var.init = Some(held);
+            }
+        }
+        Ok(open.into_iter().map(|(var, _)| var).collect())
     }
 
     /// Every variable `AT %I*` of the program instances and the global variables has an address,
     /// and none is in the variables of a function or a method.
-    fn check_open(&self, settings: &[(Place, Value, String)]) -> Result<(), Error> {
+    fn check_open(
+        &self,
+        settings: &[(Place, Value, String)],
+        open: &[OpenVar],
+    ) -> Result<(), Error> {
         let given: Vec<usize> = settings
             .iter()
             .filter(|(place, ..)| matches!(place.ty, Type::Alias(_)))
             .filter_map(|(place, ..)| fixed_cell(place))
             .collect();
-        let open = self.open_vars();
-        if let Some((name, area, _)) = open.iter().find(|(_, _, cell)| !given.contains(cell)) {
+        if let Some(OpenVar { name, area, .. }) =
+            open.iter().find(|var| !given.contains(&var.cell))
+        {
             return Err(Error::new(
                 "",
                 Pos::default(),
@@ -4292,7 +4856,7 @@ impl<'u> Compiler<'u, '_> {
             for var in &pou.vars {
                 let mut open = Vec::new();
                 open_in(&self.code, &var.label, &var.ty, var.offset, &mut open);
-                if let Some((name, area, _)) = open.first() {
+                if let Some((OpenVar { name, area, .. }, _)) = open.first() {
                     return Err(Error::new(
                         &pou.file,
                         pou.pos,
@@ -4328,37 +4892,33 @@ fn fixed_cell(place: &Place) -> Option<usize> {
     Some(at)
 }
 
-/// The variables `AT %I*` in a value of type `ty` at cell `at`: their names, areas and cells.
-fn open_in(code: &Code, name: &str, ty: &Type, at: usize, out: &mut Vec<(String, char, usize)>) {
-    match ty {
-        Type::Array { low, len, elem } => {
+/// The variables `AT %I*` in a value of type `ty` at cell `at`, with their types.
+fn open_in(code: &Code, name: &str, ty: &Type, at: usize, out: &mut Vec<(OpenVar, Type)>) {
+    let vars = match ty {
+        Type::Array { low, len, elem } if !elem.is_elementary() => {
             let size = code.size(elem);
             for number in 0..*len {
                 let name = format!("{name}[{}]", low + number as i64);
                 open_in(code, &name, elem, at + number * size, out);
             }
+            return;
         }
-        Type::Struct(index) => {
-            for field in &code.structs[*index].fields {
-                open_in(
-                    code,
-                    &format!("{name}.{}", field.label),
-                    &field.ty,
-                    at + field.offset,
-                    out,
-                );
-            }
+        Type::Struct(index) => &code.structs[*index].fields,
+        Type::Fb(index) => &code.pous[*index].vars,
+        _ => return,
+    };
+    for var in vars {
+        let (name, cell) = (format!("{name}.{}", var.label), at + var.offset);
+        if let Some(area) = var.open {
+            let found = OpenVar {
+                name,
+                area,
+                cell,
+                init: var.init.clone(),
+            };
+            out.push((found, var.ty.clone()));
+        } else if var.is_own() && !var.is_linked() {
+            open_in(code, &name, &var.ty, cell, out);
         }
-        Type::Fb(index) => {
-            for var in &code.pous[*index].vars {
-                let name = format!("{name}.{}", var.label);
-                match var.open {
-                    Some(area) => out.push((name, area, at + var.offset)),
-                    None if var.is_own() => open_in(code, &name, &var.ty, at + var.offset, out),
-                    None => {}
-                }
-            }
-        }
-        _ => {}
     }
 }
