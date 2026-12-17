@@ -5,7 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.1] - 2026-12-17
+
+### Changed
+
+- Extracted `visitor.rs` file/module.
+
 ## [0.12.0] - 2026-12-17
+
+### Added
+
+- `plc-emu convert` writes a file of Structured Text in Instruction List: every body of a program, a function block, a function or a method, in its place, without the comments inside it. `--to il` takes PLCopen XML to IL through Structured Text. What IL has no instruction for stays Structured Text, with a warning. See "Instruction List" in the README.
+- An IL body may begin with a function called with named parameters, `LIMIT(MN := 0, IN := x, MX := 9)`.
 
 ### Fixed
 
@@ -15,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-**Breaking change**: Renamed `personalities` folder storing hw specs into `vendors`.
+- **Breaking change**: Renamed `personalities` folder storing hw specs into `vendors`.
 
 ## [0.11.0] - 2026-12-17
 

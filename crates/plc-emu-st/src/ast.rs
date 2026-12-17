@@ -489,78 +489,95 @@ impl Expr {
     }
 }
 
-/// The expression as the source would write it, with brackets round what is inside: what a
-/// failed `ASSERT` reports.
-impl fmt::Display for Expr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let inner = |f: &mut fmt::Formatter<'_>, expr: &Expr| match expr {
-            Expr::Binary(..) => write!(f, "({expr})"),
-            _ => write!(f, "{expr}"),
+impl Expr {
+    /// The expression in Structured Text, with brackets round what is inside: the parser reads
+    /// it back to the same expression. `name` spells each name, given its place, or that of the
+    /// dot or the `NOT` before it.
+    pub(crate) fn text(&self, name: &dyn Fn(&str, Pos) -> String) -> String {
+        let inner = |expr: &Expr| match expr {
+            Expr::Binary(..) | Expr::Unary(..) => format!("({})", expr.text(name)),
+            _ => expr.text(name),
         };
-        let list = |f: &mut fmt::Formatter<'_>, items: &[String]| f.write_str(&items.join(", "));
+        let list = |exprs: &[Expr]| {
+            let texts: Vec<String> = exprs.iter().map(|expr| expr.text(name)).collect();
+            texts.join(", ")
+        };
         match self {
-            Expr::Lit(Value::Str(text), _) => write!(f, "'{text}'"),
-            Expr::Lit(value, _) => write!(f, "{value}"),
-            Expr::Typed(ty, Value::Str(text), _) => write!(f, "{ty}#'{text}'"),
-            Expr::Typed(ty, value, _) => write!(f, "{ty}#{value}"),
-            Expr::Name(name, _) => f.write_str(name),
-            Expr::Direct(direct, _) => write!(f, "{direct}"),
-            Expr::EnumValue(ty, value, _) => write!(f, "{ty}#{value}"),
-            Expr::Member(base, name, _) => {
-                inner(f, base)?;
-                write!(f, ".{name}")
+            Expr::Lit(value, _) => literal(value),
+            Expr::Typed(ty, value, pos) => format!("{}#{}", name(ty, *pos), literal(value)),
+            Expr::Name(word, pos) => name(word, *pos),
+            Expr::Direct(direct, _) => direct.to_string(),
+            Expr::EnumValue(ty, value, pos) => {
+                format!("{}#{}", name(ty, *pos), name(value, *pos))
             }
+            Expr::Member(base, member, pos) => format!("{}.{}", inner(base), name(member, *pos)),
             Expr::Part(base, width, index, _) => {
-                inner(f, base)?;
                 let size = match width {
                     1 => 'X',
                     8 => 'B',
                     16 => 'W',
                     _ => 'D',
                 };
-                write!(f, ".%{size}{index}")
+                format!("{}.%{size}{index}", inner(base))
             }
-            Expr::Index(base, indices, _) => {
-                inner(f, base)?;
-                f.write_str("[")?;
-                list(f, &indices.iter().map(Expr::to_string).collect::<Vec<_>>())?;
-                f.write_str("]")
-            }
-            Expr::Deref(base, _) => {
-                inner(f, base)?;
-                f.write_str("^")
-            }
-            Expr::Unary(op, operand, _) => {
-                f.write_str(match op {
-                    UnOp::Neg => "-",
-                    UnOp::Not => "NOT ",
-                })?;
-                inner(f, operand)
-            }
+            Expr::Index(base, indices, _) => format!("{}[{}]", inner(base), list(indices)),
+            Expr::Deref(base, _) => format!("{}^", inner(base)),
+            Expr::Unary(UnOp::Neg, operand, _) => format!("-{}", inner(operand)),
+            Expr::Unary(UnOp::Not, operand, _) => format!("NOT {}", inner(operand)),
             Expr::Binary(op, left, right, _) => {
-                inner(f, left)?;
-                write!(f, " {} ", op.symbol())?;
-                inner(f, right)
+                let left = match inner(left) {
+                    // ** binds tighter than a sign.
+                    base if *op == BinOp::Pow && base.starts_with('-') => format!("({base})"),
+                    left => left,
+                };
+                format!("{left} {} {}", op.symbol(), inner(right))
             }
             Expr::Call(callee, args, _) => {
                 let args: Vec<String> = { args.iter() }
                     .map(|arg| {
-                        let value = arg.value.as_ref().map(Expr::to_string).unwrap_or_default();
+                        let value = arg.value.as_ref().map(|value| value.text(name));
+                        let value = value.unwrap_or_default();
                         match &arg.name {
                             None => value,
-                            Some(name) if arg.output => {
+                            Some(parameter) if arg.output => {
                                 let not = if arg.negated { "NOT " } else { "" };
-                                format!("{not}{name} => {value}")
+                                format!("{not}{} => {value}", name(parameter, arg.pos))
                             }
-                            Some(name) => format!("{name} := {value}"),
+                            Some(parameter) => format!("{} := {value}", name(parameter, arg.pos)),
                         }
                     })
                     .collect();
-                write!(f, "{callee}(")?;
-                list(f, &args)?;
-                f.write_str(")")
+                format!("{}({})", callee.text(name), args.join(", "))
             }
         }
+    }
+}
+
+/// A literal in Structured Text: a real number with its point, a text in its quotes.
+fn literal(value: &Value) -> String {
+    match value {
+        Value::Real(x) => format!("{x:?}"),
+        Value::Str(text) => {
+            let mut out = String::from("'");
+            for c in text.chars() {
+                match c {
+                    '$' | '\'' => out.extend(['$', c]),
+                    '\n' => out.push_str("$N"),
+                    c if c.is_control() => out.push_str(&format!("${{{:X}}}", u32::from(c))),
+                    c => out.push(c),
+                }
+            }
+            out + "'"
+        }
+        value => value.to_string(),
+    }
+}
+
+/// The expression as the source would write it, with brackets round what is inside: what a
+/// failed `ASSERT` reports.
+impl fmt::Display for Expr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text(&|name, _| name.to_owned()))
     }
 }
 

@@ -42,6 +42,7 @@
 //!
 //! The body of a program, a function block or a function may be in Instruction List instead,
 //! which [`il`] turns into statements: one that begins with an operator of IL, or with a label.
+//! [`to_il`] goes the other way: it writes the bodies of a file of Structured Text in IL.
 //!
 //! A program reaches what is outside it through two traits. [`Resolver`] says, when the
 //! machine is built, what an undeclared name or a direct address (`%MW100`) is; [`Host`] reads
@@ -59,7 +60,9 @@ pub mod jumps;
 pub mod lexer;
 pub mod machine;
 pub mod parser;
+pub mod to_il;
 pub mod value;
+mod visitor;
 
 pub use ast::Unit;
 pub use machine::{Host, Instructions, Machine, NoHost, ProgramInfo, Resolver, Trigger};

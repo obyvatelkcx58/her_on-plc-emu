@@ -2418,4 +2418,67 @@ mod tests {
         )
         .unwrap();
     }
+
+    #[test]
+    fn expressions_print_as_they_read() {
+        for source in [
+            "a + b * (c - d) / -5",
+            "(-2) ** 2 - -x ** 2 + x ** -2 ** (a + 1)",
+            "NOT (a AND b) OR NOT NOT c XOR d",
+            "2.0 + 1.0E-7 * REAL#3 - LREAL#-1.5 + 1e21",
+            "CONCAT('it$'s $$5$N$T', \"wide $0041\", STRING#'${7}')",
+            "f(IN := a, OUT => b, NOT Q => c) + g() + h(a, NULL)",
+            "p^.q[i - 1, f(j)].3 + w.%B1 + %MW10 + %IX0.1",
+            "Mode#RUN = PLANT.Mode#STOP AND t > T#1m30s AND d >= D#2026-12-17",
+            "-T#5s + LT#1us + TOD#12:30:15.25 - (dt1 - DT#2026-12-17-01:02:03)",
+            "WORD#16#FF OR 18446744073709551615 OR 2#101",
+        ] {
+            let read = parse_expr(source, "t.st").unwrap();
+            let text = read.to_string();
+            let again = parse_expr(&text, "t.st").unwrap_or_else(|e| panic!("{e}: {text}"));
+            assert_eq!(shape(&again), shape(&read), "{text}");
+        }
+        assert_eq!(
+            parse_expr("(-2.0) ** 2 + f(x := 'a')", "t.st")
+                .unwrap()
+                .to_string(),
+            "((-2.0) ** 2) + F(X := 'a')"
+        );
+    }
+
+    #[test]
+    fn sources_of_bodies() {
+        let at = |line, col| Pos { line, col };
+        let unit = parse(
+            "FUNCTION_BLOCK Fb\nVAR x : INT; END_VAR\nx := 1;\nMETHOD M\nLD 2\nST x\nEND_METHOD\n\
+             END_FUNCTION_BLOCK\nPROGRAM P\nVAR y : INT; END_VAR\n\
+             LIMIT(MN := 0, IN := y, MX := 9)\nST y\nEND_PROGRAM\nPROGRAM Q\nEND_PROGRAM",
+            "t.st",
+        )
+        .unwrap();
+        let source = |pou: &Pou| {
+            let Source {
+                head,
+                from,
+                to,
+                language,
+            } = pou.source;
+            (head, from, to, language)
+        };
+        assert_eq!(
+            source(&unit.pous[0]),
+            (at(3, 1), at(3, 1), at(4, 1), Language::St)
+        );
+        assert_eq!(
+            source(&unit.pous[0].methods[0]),
+            (at(5, 1), at(5, 1), at(7, 1), Language::Il)
+        );
+        assert_eq!(
+            source(&unit.pous[1]),
+            (at(11, 1), at(11, 1), at(13, 1), Language::Il)
+        );
+        let empty = unit.pous[2].source;
+        assert_eq!((empty.from, empty.to), (at(15, 1), at(15, 1)));
+        assert_eq!(unit.pous[1].body.len(), 1);
+    }
 }

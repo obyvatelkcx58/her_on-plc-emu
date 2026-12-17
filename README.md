@@ -71,7 +71,7 @@ The commands:
 | `plc-emu probe ADDRESS` | Measures a real controller with reads only (functions 1, 2, 3, 4, 17 and 43) |
 | `plc-emu vendors [NAME]` | Lists the built-in vendor hw specs, or prints one |
 | `plc-emu libraries [NAME]` | Lists the built-in libraries of function blocks, or prints one |
-| `plc-emu convert FILE` | Prints the Structured Text a PLCopen XML file converts to |
+| `plc-emu convert FILE` | Prints the Structured Text a PLCopen XML file converts to, or the Instruction List a file of Structured Text does ([Programs](#programs)); `--to il` takes PLCopen XML to IL too |
 
 ## Sites
 
@@ -389,6 +389,15 @@ with named parameters, labels, and jumps forwards and backwards. A mistake is an
 of its instruction; in PLCopen XML it leaves the body empty, with a warning that says where. A
 result worked out from a value of the map, whose type only the device knows, cannot be used any
 further after a call or at a label: store it in a variable first.
+
+`plc-emu convert` goes the other way: it writes every body of a file of Structured Text in IL, in
+its place, and keeps the rest of the file as it is. The IL does the same and is no copy of the
+text: the comments inside a body are left out, and literals are written anew, `16#FF` as `255`. An
+`IF`, a `CASE` and the loops become jumps to labels, and a `FOR` keeps its end and its step in
+variables of its own when they are not constants. What IL has no instruction for stays Structured
+Text, with a warning: a body with `REF=` or `?=` as it is, and the call of a method, or of a
+function of a namespace, for its value as the operand of an `LD`, which the emulator reads and
+other tools may not.
 
 **Ladder and function block diagram.** PLCopen XML (TC6 0201), the format Beremiz and OpenPLC
 Editor keep projects in and that CODESYS, TwinCAT and others export, is converted to Structured

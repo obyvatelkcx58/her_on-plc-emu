@@ -60,7 +60,7 @@ const OTHERS: [&str; 16] = [
 ];
 
 /// The inputs of the standard function blocks that are operators: `CU Counter`.
-const INPUTS: [&str; 8] = ["CD", "CLK", "CU", "IN", "PT", "PV", "R1", "S1"];
+pub(crate) const INPUTS: [&str; 8] = ["CD", "CLK", "CU", "IN", "PT", "PV", "R1", "S1"];
 
 /// The statements an IL body comes to.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

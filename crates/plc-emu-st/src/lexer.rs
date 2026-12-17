@@ -801,4 +801,25 @@ mod tests {
         let error = tokens("a\n  ?", "prog.st").unwrap_err();
         assert_eq!(error.to_string(), "prog.st:2:3: unexpected character '?'");
     }
+
+    #[test]
+    fn spans_end_where_tokens_do() {
+        let at = |line, col| Pos { line, col };
+        let ends: Vec<(Pos, Pos)> = spans("x := 'é'; (* c *)\n  T#1s", "t")
+            .unwrap()
+            .into_iter()
+            .map(|(_, from, to)| (from, to))
+            .collect();
+        assert_eq!(
+            ends,
+            [
+                (at(1, 1), at(1, 2)),
+                (at(1, 3), at(1, 5)),
+                (at(1, 6), at(1, 9)),
+                (at(1, 9), at(1, 10)),
+                (at(2, 3), at(2, 7)),
+                (at(2, 7), at(2, 7))
+            ]
+        );
+    }
 }
