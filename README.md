@@ -455,6 +455,11 @@ A vendor is how a family of controllers behaves on the wire, whatever its progra
 built-in ones answer to their maker's name too (`schneider`, `rockwell`, `ge`, `siemens`,
 `beckhoff`, `advantech`); a site may name a file of its own, and `overrides` changes any key of one.
 
+Sites written before 0.11.1, when vendors were personalities, load as they are, with a note:
+a device's `personality`, now deprecated, is read as its `vendor` when it has none, and a file
+under a folder `vendors` or `personalities` is looked for under `vendors` first, then under
+`personalities`. `plc-emu personalities` lists the vendors too.
+
 | Vendor | Words | Memory | Requests served | Connections |
 | --- | --- | --- | --- | --- |
 | `generic` | ABCD | what the map names, nothing else | at once | no limit |
