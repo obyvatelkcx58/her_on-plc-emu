@@ -3,9 +3,10 @@
 use crate::{
     Error, Pos,
     ast::BinOp,
-    builtins::{self, Builtin},
+    builtins::{self, Builtin, StdFb},
     code::{
-        Base, Bound, BuiltinCall, Call, Callee, Code, Ir, Link, Move, Pass, Place, Root, Step, Stmt,
+        Assert, Base, Bound, BuiltinCall, Call, Callee, Check, Code, Ir, Link, Move, Pass, Place,
+        Root, Step, Stmt,
     },
     machine::{Host, Instructions, Trigger},
     value::{self, Address, Reference, Type, Value},
@@ -68,6 +69,10 @@ pub(crate) struct State {
     pub last_ms: Option<i64>,
     /// What the `SINGLE` variable of its task was when it was last looked at.
     pub was_on: bool,
+    /// The mutexes it holds.
+    pub locks: u32,
+    /// What it acquired of semaphores in this run: a semaphore is nobody's once the run ends.
+    pub acquired: u32,
 }
 
 /// What a call gives back.
@@ -212,6 +217,7 @@ impl<'a> Exec<'a> {
         let result = self.call(&program.call).map(|_| ());
         self.frames.truncate(frames);
         self.cells.truncate(cells);
+        self.states[index].acquired = 0;
         (self.now_ms, self.dt, self.budget, self.here, self.program) = saved;
         result
     }
@@ -221,15 +227,21 @@ impl<'a> Exec<'a> {
         let place = self.code.programs[index].single.as_ref()?;
         let at = self.locate(place).ok()?;
         let value = self.read(&at, &place.ty, place.pos).ok()?;
-        Some(match (place.part, value) {
-            (Some(part), Value::Int(word)) => (word as u64 >> part.from) & 1 == 1,
-            (_, value) => value.as_bool().unwrap_or(false),
+        Some(match (place.part, value.bits()) {
+            (Some(part), Some(word)) => (word >> part.from) & 1 == 1,
+            _ => value.as_bool().unwrap_or(false),
         })
     }
 
     /// Runs the programs of a higher priority whose tasks are due, between two statements of
     /// the one that runs.
     fn interrupt(&mut self, program: usize) -> Result<(), Fault> {
+        // On a controller a task that wants what the program holds would wait for it; here it
+        // cannot, so none comes in.
+        let state = &self.states[program];
+        if state.locks > 0 || state.acquired > 0 {
+            return Ok(());
+        }
         let code = self.code;
         for &other in &code.programs[program].interrupts {
             let on = self.single(other);
@@ -548,21 +560,21 @@ impl<'a> Exec<'a> {
             }
         };
         self.count.moved(&value);
-        match (place.part, value) {
-            (None, value) => Ok(value),
-            (Some(part), Value::Int(word)) => {
-                let bits = (word as u64 >> part.from) & mask(part.width);
-                Ok(if part.width == 1 {
-                    Value::Bool(bits == 1)
-                } else {
-                    Value::Int(bits as i64)
-                })
-            }
-            (Some(_), other) => Err(Fault::new(
+        let Some(part) = place.part else {
+            return Ok(value);
+        };
+        let Some(word) = value.bits() else {
+            return Err(Fault::new(
                 place.pos,
-                format!("{} has no bits", other.kind()),
-            )),
-        }
+                format!("{} has no bits", value.kind()),
+            ));
+        };
+        let bits = (word >> part.from) & mask(part.width);
+        Ok(if part.width == 1 {
+            Value::Bool(bits == 1)
+        } else {
+            Value::Int(bits as i64)
+        })
     }
 
     fn store(&mut self, place: &Place, value: Value) -> Result<(), Fault> {
@@ -595,14 +607,13 @@ impl<'a> Exec<'a> {
                     u64::from(on)
                 } else {
                     match place.value_type().coerce(value) {
-                        Ok(Value::Int(n)) => n as u64,
-                        Ok(_) => 0,
+                        Ok(value) => value.bits().unwrap_or(0),
                         Err(message) => return Err(Fault::new(place.pos, message)),
                     }
                 };
-                let word = self.read(&at, &place.ty, place.pos)?.as_i64().unwrap_or(0) as u64;
+                let word = self.read(&at, &place.ty, place.pos)?.bits().unwrap_or(0);
                 let mask = mask(part.width) << part.from;
-                Value::Int((word & !mask | (bits << part.from) & mask) as i64)
+                value::unsigned(word & !mask | (bits << part.from) & mask)
             }
         };
         let value = place
@@ -999,7 +1010,7 @@ impl<'a> Exec<'a> {
                 let outputs = call
                     .outputs
                     .iter()
-                    .map(|(slot, _)| self.cells[cell + *slot as usize].clone())
+                    .map(|(slot, ..)| self.cells[cell + *slot as usize].clone())
                     .collect();
                 Results {
                     outputs,
@@ -1007,14 +1018,64 @@ impl<'a> Exec<'a> {
                     returned: None,
                 }
             }
+            Callee::StdMethod(kind, op, place) => {
+                let at = self.locate(place)?;
+                let Spot::Cell(cell) = at.spot else {
+                    return Err(Fault::new(call.pos, "the host's value has no methods"));
+                };
+                let size = kind.fields().len();
+                if cell + size > self.cells.len() {
+                    return Err(Fault::new(call.pos, "this variable is not there"));
+                }
+                let me = self.program.map_or(1, |program| program as i64 + 1);
+                self.count.word += STD_FB_INSTRUCTIONS;
+                let vars = &mut self.cells[cell..cell + size];
+                let (done, change) = builtins::operate(*op, vars, me)
+                    .map_err(|holder| Fault::new(call.pos, self.waits(*kind, holder)))?;
+                if let Some(program) = self.program {
+                    let state = &mut self.states[program];
+                    let held = match kind {
+                        StdFb::Mutex => &mut state.locks,
+                        _ => &mut state.acquired,
+                    };
+                    *held = held.saturating_add_signed(change);
+                }
+                Results {
+                    outputs: Vec::new(),
+                    copies: Vec::new(),
+                    returned: Some(Value::Bool(done)),
+                }
+            }
         };
-        for ((_, place), value) in call.outputs.iter().zip(results.outputs) {
+        for ((_, place, negated), value) in call.outputs.iter().zip(results.outputs) {
             // Loaded from the callee, then stored where the caller wants it.
             self.count.moved(&value);
+            let value = match (negated, value) {
+                (true, Value::Bool(on)) => Value::Bool(!on),
+                (_, value) => value,
+            };
             self.store(place, value)?;
         }
         self.copy_back(call, results.copies)?;
         Ok(results.returned)
+    }
+
+    /// Why a method of a `MUTEX` or a `SEMA` stops the program: it would have to wait, which a
+    /// program here cannot.
+    fn waits(&self, kind: StdFb, holder: i64) -> String {
+        if kind != StdFb::Mutex {
+            return "ACQUIRE: the semaphore has nothing left, and a program cannot wait here: \
+                    TRY_ACQUIRE tries without waiting"
+                .into();
+        }
+        let holder = usize::try_from(holder - 1)
+            .ok()
+            .and_then(|at| self.code.programs.get(at))
+            .map_or("another program", |program| program.info.name.as_str());
+        format!(
+            "LOCK: {holder} holds the mutex, and a program cannot wait here: TRYLOCK tries \
+             without waiting"
+        )
     }
 
     /// Puts the arguments of a call into the variables of a POU, from `base` on.
@@ -1084,7 +1145,7 @@ impl<'a> Exec<'a> {
             }
         };
         let outputs = { call.outputs.iter() }
-            .map(|(number, _)| self.var_value(pou, slot(*number), base))
+            .map(|(number, ..)| self.var_value(pou, slot(*number), base))
             .collect();
         let copies = { call.in_outs.iter() }
             .map(|(number, _, pass)| {
@@ -1177,6 +1238,16 @@ impl<'a> Exec<'a> {
     ) -> Result<Results, Fault> {
         let code = self.code;
         self.arguments(declared, this, call, inputs, in_outs, false)?;
+        // The edges its inputs of R_EDGE and F_EDGE see, once a call.
+        if !matches!(call.callee, Callee::Super(_)) {
+            for &(input, seen, kind) in &code.pous[class].edges {
+                let (input, seen, size) = (this + input, this + seen, kind.fields().len());
+                if seen + size <= self.cells.len() && input < self.cells.len() {
+                    self.cells[seen] = self.cells[input].clone();
+                    builtins::step(kind, &mut self.cells[seen..seen + size], self.now_ms);
+                }
+            }
+        }
         let saved = self.here;
         self.here = Here {
             this,
@@ -1272,7 +1343,7 @@ impl<'a> Exec<'a> {
                 return self.block(otherwise);
             }
             Stmt::Case(selector, arms, otherwise, pos) => {
-                let Some(selector) = self.eval(selector)?.as_i64() else {
+                let Some(selector) = value::exact(&self.eval(selector)?) else {
                     return Err(Fault::new(*pos, "CASE chooses by an integer"));
                 };
                 for (labels, body) in arms {
@@ -1295,9 +1366,7 @@ impl<'a> Exec<'a> {
                 pos,
             } => {
                 let integer = |value: Value| {
-                    value
-                        .as_i64()
-                        .ok_or_else(|| Fault::new(*pos, "FOR counts with integers"))
+                    value::exact(&value).ok_or_else(|| Fault::new(*pos, "FOR counts with integers"))
                 };
                 let from = self.eval(from)?;
                 let to = integer(self.eval(to)?)?;
@@ -1324,7 +1393,7 @@ impl<'a> Exec<'a> {
                         Flow::Next | Flow::Continue => {}
                     }
                     let at = integer(self.load(var)?)?;
-                    self.store(var, Value::Int(at.wrapping_add(by)))?;
+                    self.store(var, value::whole(at + by))?;
                 }
             }
             Stmt::While(condition, body, pos) => {
@@ -1353,7 +1422,34 @@ impl<'a> Exec<'a> {
             Stmt::Exit => return Ok(Flow::Exit),
             Stmt::Continue => return Ok(Flow::Continue),
             Stmt::Return => return Ok(Flow::Return),
+            Stmt::Assert(assert) => self.assert(assert)?,
         }
         Ok(Flow::Next)
+    }
+
+    /// An `ASSERT`: the host hears of it when it fails, and the program goes on.
+    fn assert(&mut self, assert: &Assert) -> Result<(), Fault> {
+        self.count.bit += 1;
+        let failed = match &assert.check {
+            Check::Holds(condition) => (!self.truth(condition, assert.pos)?)
+                .then(|| format!("ASSERT {} failed", assert.text)),
+            Check::Compare(op, left, right) => {
+                let (left, right) = (self.eval(left)?, self.eval(right)?);
+                let holds = value::binary(*op, left.clone(), right.clone())
+                    .map_err(|message| Fault::new(assert.pos, message))?;
+                (holds != Value::Bool(true)).then(|| {
+                    format!(
+                        "ASSERT {} failed: {left} {} {right}",
+                        assert.text,
+                        op.symbol()
+                    )
+                })
+            }
+        };
+        if let Some(message) = failed {
+            self.host
+                .assertion(&Error::new(&assert.file, assert.pos, message));
+        }
+        Ok(())
     }
 }

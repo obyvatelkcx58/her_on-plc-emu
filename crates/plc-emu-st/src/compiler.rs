@@ -6,24 +6,47 @@ use std::collections::HashMap;
 use crate::{
     Error, Pos,
     ast::{
-        self, Access, Arg, ArrayInit, At, BinOp, CaseLabel, Expr, Init, PouKind, Scope, TypeKind,
-        TypeRef, UnOp, Unit, VarBlock, VarClass, VarDecl,
+        self, Access, Arg, ArrayInit, At, BinOp, CaseLabel, Edge, Expr, Init, PouKind, Scope, Side,
+        TypeKind, TypeRef, UnOp, Unit, VarBlock, VarClass, VarDecl,
     },
-    builtins::{self, Builtin, StdFb},
+    builtins::{self, Builtin, Operation, StdFb},
     code::{
-        Base, Bound, BuiltinCall, Call, Callee, Code, Ir, Link, Move, Part, Pass, Place, Pou,
-        Program, Root, Shared, Step, Stmt, Struct, Var,
+        Assert, Base, Bound, BuiltinCall, Call, Callee, Check, Code, Ir, Link, Move, Part, Pass,
+        Place, Pou, Program, Root, Shared, Step, Stmt, Struct, Var,
     },
     exec::{Exec, Fault},
     machine::{Instructions, NoHost, ProgramInfo, Resolver},
     parser::dotted,
-    value::{self, Address, Reference, Type, Value},
+    value::{self, Address, Coding, Reference, Text, Type, Value},
 };
 
-/// Names that came with version 0.10: a program's own declarations of the same names take their
-/// place, as they did before.
+/// Names that came with version 0.10 or later: a program's own declarations of the same names
+/// take their place, as they did before.
 pub(crate) fn is_newer(name: &str) -> bool {
-    matches!(name, "CHAR" | "WCHAR" | "RTC" | "SEMA")
+    matches!(
+        name,
+        "CHAR" | "WCHAR" | "RTC" | "SEMA" | "USTRING" | "UCHAR" | "MUTEX"
+    ) || (name.contains('_')
+        && StdFb::lookup(name).is_some_and(|kind| !matches!(kind, StdFb::RTrig | StdFb::FTrig)))
+}
+
+/// A value of type `ty` made of `value`: so many of it in an array.
+fn filled(ty: &Type, value: Value) -> Value {
+    match ty {
+        Type::Array { len, elem, .. } => Value::Array(vec![filled(elem, value); *len]),
+        _ => value,
+    }
+}
+
+/// The bits and the sign `TO_BIG_ENDIAN` swaps the bytes of, in a value of this type.
+fn byte_width(ty: &Type) -> Option<(u8, bool)> {
+    match ty {
+        Type::Int { bits, signed } => Some((*bits, *signed)),
+        Type::Real => Some((32, true)),
+        Type::LReal => Some((64, true)),
+        Type::Array { elem, .. } => byte_width(elem),
+        _ => None,
+    }
 }
 
 /// Methods that a controller calls by itself, when an instance is made or goes: the emulator
@@ -68,6 +91,15 @@ pub(crate) struct Compiler<'u, 'r> {
     pub pou_index: HashMap<String, usize>,
     pub global_index: HashMap<String, u32>,
     pub enum_values: HashMap<String, i64>,
+    /// The values variables of a declared type start with, where the type says: by its full
+    /// name.
+    type_defaults: HashMap<String, Value>,
+    /// The values of a type such as `DWORD (RED := 16#FF0000)`, by its full name.
+    named_values: HashMap<String, Vec<(String, Value)>>,
+    /// The namespaces declared `INTERNAL`, by their full names.
+    internal: Vec<String>,
+    /// The conditions of the `ASSERT`s as the source writes them: by file, line and column.
+    assert_texts: HashMap<(String, u32, u32), String>,
     externals: HashMap<String, Option<(u32, Type)>>,
     pub resolver: &'r mut dyn Resolver,
     /// The POU being compiled.
@@ -128,11 +160,18 @@ pub(crate) fn binary_type(op: BinOp, left: Option<Type>, right: Option<Type>) ->
         _ => {}
     }
     match (left, right) {
-        (Some(Type::Time), Some(Type::Time)) if op == BinOp::Div => Some(Type::LReal),
+        (Some(Type::Time | Type::LTime), Some(Type::Time | Type::LTime)) if op == BinOp::Div => {
+            Some(Type::LReal)
+        }
         (Some(Type::Date), Some(Type::Date))
         | (Some(Type::Tod), Some(Type::Tod))
         | (Some(Type::Dt), Some(Type::Dt)) => Some(Type::Time),
-        (Some(ty @ (Type::Tod | Type::Dt)), _) => Some(ty),
+        (Some(Type::Tod | Type::LTod), Some(Type::Tod | Type::LTod))
+        | (Some(Type::Dt | Type::LDt), Some(Type::Dt | Type::LDt)) => Some(Type::LTime),
+        (Some(Type::Tod), Some(Type::LTime)) => Some(Type::LTod),
+        (Some(Type::Dt), Some(Type::LTime)) => Some(Type::LDt),
+        (Some(ty @ (Type::Tod | Type::Dt | Type::LTod | Type::LDt)), _) => Some(ty),
+        (Some(Type::LTime), _) | (_, Some(Type::LTime)) => Some(Type::LTime),
         (Some(Type::Time), _) | (_, Some(Type::Time)) => Some(Type::Time),
         (Some(Type::LReal), _) | (_, Some(Type::LReal)) => Some(Type::LReal),
         (Some(Type::Real), _) | (_, Some(Type::Real)) => Some(Type::Real),
@@ -202,6 +241,10 @@ impl<'u, 'r> Compiler<'u, 'r> {
             pou_index: HashMap::new(),
             global_index: HashMap::new(),
             enum_values: HashMap::new(),
+            type_defaults: HashMap::new(),
+            named_values: HashMap::new(),
+            internal: Vec::new(),
+            assert_texts: HashMap::new(),
             externals: HashMap::new(),
             resolver,
             current: None,
@@ -232,18 +275,41 @@ impl<'u, 'r> Compiler<'u, 'r> {
         for (using, _) in &self.scope.using {
             out.push(format!("{using}.{name}"));
         }
+        out.retain(|full| self.may_see(full));
         out
+    }
+
+    /// Whether the code being compiled may see what has this full name: what is in an
+    /// `INTERNAL` namespace is for the namespace around that one alone.
+    fn may_see(&self, full: &str) -> bool {
+        let here = &self.scope.namespace;
+        self.internal.iter().all(|namespace| {
+            let inside =
+                { full.strip_prefix(namespace.as_str()) }.is_some_and(|rest| rest.starts_with('.'));
+            let around = namespace.rsplit_once('.').map_or("", |(around, _)| around);
+            !inside
+                || around.is_empty()
+                || here == around
+                || here
+                    .strip_prefix(around)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
     }
 
     /// The program, function block, function, class or interface `name` stands for.
     pub fn find_pou(&self, name: &str) -> Option<usize> {
         if self.scope.namespace.is_empty() && self.scope.using.is_empty() {
-            return self.pou_index.get(name).copied();
+            return { self.pou_index.get(name).copied() }.filter(|_| self.may_see(name));
         }
         let names = self.full_names(name);
         names
             .iter()
             .find_map(|full| self.pou_index.get(full).copied())
+    }
+
+    /// The full name of the type with named values that `name` stands for, if it is one.
+    fn find_named(&self, name: &str) -> Option<String> {
+        { self.full_names(name).into_iter() }.find(|full| self.named_values.contains_key(full))
     }
 
     /// The enumeration type `name` stands for, if it is one.
@@ -309,8 +375,18 @@ impl<'u, 'r> Compiler<'u, 'r> {
         &mut self,
         name: &str,
         values: &[(String, Option<Expr>)],
+        base: Option<&TypeRef>,
+        default: Option<&Expr>,
         pos: Pos,
     ) -> Result<(), Error> {
+        if let Some(base) = base
+            && !matches!(self.resolve_type(base)?, Type::Int { .. })
+        {
+            return Err(self.error(
+                pos,
+                "the values of an enumeration are kept in an integer type",
+            ));
+        }
         let mut next = 0i64;
         let mut list = Vec::new();
         for (value, number) in values {
@@ -330,9 +406,29 @@ impl<'u, 'r> Compiler<'u, 'r> {
             list.push((value.clone(), next));
             next += 1;
         }
+        let number = |value: &str| {
+            list.iter()
+                .find(|(known, _)| known == value)
+                .map(|(_, n)| *n)
+        };
+        let first = match default {
+            Some(Expr::Name(value, at)) => Some(
+                number(value)
+                    .ok_or_else(|| self.error(*at, format!("{name} has no value {value}")))?,
+            ),
+            _ => None,
+        };
         self.types
             .insert(name.to_owned(), Type::Enum(self.code.enums.len()));
         self.code.enums.push(list);
+        let first = match (first, default) {
+            (Some(number), _) => Some(Value::Int(number)),
+            (None, Some(default)) => Some(self.const_value(default)?),
+            (None, None) => None,
+        };
+        if let Some(value) = first {
+            self.type_defaults.insert(name.to_owned(), value);
+        }
         Ok(())
     }
 
@@ -361,6 +457,12 @@ impl<'u, 'r> Compiler<'u, 'r> {
                             "a member of a structure has no address of its own",
                         ));
                     }
+                    if field.edge.is_some() {
+                        return Err(self.error(
+                            field.pos,
+                            "R_EDGE and F_EDGE are for an input of a function block",
+                        ));
+                    }
                     let (var, link) = self.variable(field, VarClass::Local, false)?;
                     if link.is_some() {
                         return Err(self.error(
@@ -374,12 +476,83 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 self.code.structs[index].fields = vars;
                 Ok(Type::Struct(index))
             }
-            TypeKind::Alias(ty) => {
-                let ty = self.resolve_type(ty)?;
-                self.types.insert(decl.name.clone(), ty.clone());
-                Ok(ty)
+            TypeKind::Alias(ty, init) => {
+                let resolved = self.resolve_type(ty)?;
+                self.types.insert(decl.name.clone(), resolved.clone());
+                let default = match init {
+                    Some(init) => Some(self.init_value(&resolved, init, decl.pos)?),
+                    None => self.declared_default(ty)?,
+                };
+                if let Some(value) = default {
+                    self.type_defaults.insert(decl.name.clone(), value);
+                }
+                Ok(resolved)
             }
-            TypeKind::Enum(_) => Err(self.error(decl.pos, "this enumeration is already declared")),
+            TypeKind::Named(ty, values, default) => {
+                let base = self.resolve_type(ty)?;
+                if !matches!(base, Type::Int { .. }) {
+                    return Err(self.error(
+                        decl.pos,
+                        format!(
+                            "names are given to the values of an integer type, not of {}",
+                            base.name()
+                        ),
+                    ));
+                }
+                self.types.insert(decl.name.clone(), base.clone());
+                let mut named = Vec::with_capacity(values.len());
+                for (value, expr) in values {
+                    let number = self.const_value(expr)?;
+                    let number = { base.coerce(number) }
+                        .map_err(|message| self.error(expr.pos(), message))?;
+                    if let Value::Int(n) = number {
+                        self.enum_values.entry(value.clone()).or_insert(n);
+                    }
+                    named.push((value.clone(), number));
+                }
+                let default = match default {
+                    Some(expr) => {
+                        let value = self.const_value(expr)?;
+                        Some(
+                            base.coerce(value)
+                                .map_err(|message| self.error(expr.pos(), message))?,
+                        )
+                    }
+                    None => named.first().map(|(_, value)| value.clone()),
+                };
+                if let Some(value) = default {
+                    self.type_defaults.insert(decl.name.clone(), value);
+                }
+                self.named_values.insert(decl.name.clone(), named);
+                Ok(base)
+            }
+            TypeKind::Enum { .. } => {
+                Err(self.error(decl.pos, "this enumeration is already declared"))
+            }
+        }
+    }
+
+    /// The value a variable of a declared type starts with, where its type says one: `TYPE
+    /// Level : INT := 5; END_TYPE`, and the elements of an array of it.
+    fn declared_default(&mut self, ty: &TypeRef) -> Result<Option<Value>, Error> {
+        match ty {
+            TypeRef::Named(name, pos) => {
+                self.named_type(name, *pos)?;
+                for full in self.full_names(name) {
+                    if let Some(value) = self.type_defaults.get(&full) {
+                        return Ok(Some(value.clone()));
+                    }
+                    if self.types.contains_key(&full) {
+                        break;
+                    }
+                }
+                Ok(None)
+            }
+            TypeRef::Array(_, elem) => match self.declared_default(elem)? {
+                Some(value) => Ok(Some(filled(&self.resolve_type(ty)?, value))),
+                None => Ok(None),
+            },
+            _ => Ok(None),
         }
     }
 
@@ -430,6 +603,26 @@ impl<'u, 'r> Compiler<'u, 'r> {
     pub fn resolve_type(&mut self, ty: &TypeRef) -> Result<Type, Error> {
         match ty {
             TypeRef::Named(name, pos) => self.named_type(name, *pos),
+            TypeRef::Sized(name, length, pos) => match self.named_type(name, *pos)? {
+                Type::Str(text) => {
+                    let room = self.const_int(length)?;
+                    let limit = i64::from(value::STRING_LIMIT);
+                    if !(1..=limit).contains(&room) {
+                        return Err(self.error(
+                            length.pos(),
+                            format!("a string holds 1 to {limit} characters, not {room}"),
+                        ));
+                    }
+                    Ok(Type::Str(Text {
+                        max: Some(room as u32),
+                        ..text
+                    }))
+                }
+                other => Err(self.error(
+                    *pos,
+                    format!("{} has no length: a string has", other.name()),
+                )),
+            },
             TypeRef::Array(dims, elem) => {
                 let mut ty = self.resolve_type(elem)?;
                 for (low, high) in dims.iter().rev() {
@@ -494,6 +687,9 @@ impl<'u, 'r> Compiler<'u, 'r> {
                  passes",
             ));
         }
+        if decl.edge.is_some() && (class != VarClass::Input || ty != Type::Bool) {
+            return Err(self.error(decl.pos, "R_EDGE and F_EDGE are for an input of type BOOL"));
+        }
         if class != VarClass::InOut
             && let Some(index) = self.abstract_in(&ty)
         {
@@ -516,7 +712,8 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 }
             }
             Some(init) => Some(self.init_value(&ty, init, decl.pos)?),
-            None => None,
+            None if ty.is_reference() => None,
+            None => self.declared_default(&decl.ty)?,
         };
         let (ext, open) = match &decl.at {
             Some(At::Direct(direct)) => {
@@ -550,6 +747,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 access: Access::Public,
                 owner: None,
                 offset: 0,
+                edge: None,
             },
             link,
         ))
@@ -645,6 +843,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
         }
         if let Some(ret) = &ast.ret {
             let ty = self.resolve_type(ret)?;
+            let init = self.declared_default(ret)?;
             let bare = ast.name.rsplit('.').next().unwrap_or(&ast.name);
             let label = ast.label.clone();
             let result = Var {
@@ -653,13 +852,14 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 ty,
                 class: VarClass::Local,
                 constant: false,
-                init: None,
+                init,
                 ext: None,
                 open: None,
                 retain: false,
                 access: Access::Public,
                 owner: None,
                 offset: 0,
+                edge: None,
             };
             self.push_var(index, result, ast.pos)?;
             self.code.pous[index].ret = Some(0);
@@ -714,7 +914,47 @@ impl<'u, 'r> Compiler<'u, 'r> {
                         scope: self.scope.clone(),
                     });
                 }
+                let Some(edge) = decl.edge else {
+                    self.push_var(index, var, decl.pos)?;
+                    continue;
+                };
+                if !of_class {
+                    return Err(self.error(
+                        decl.pos,
+                        "R_EDGE and F_EDGE are for the inputs of a function block or a program: \
+                         a function or a method remembers nothing of the call before",
+                    ));
+                }
+                var.edge = Some(self.code.pous[index].vars.len() as u32 + 1);
+                let (kind, init) = match edge {
+                    Edge::Rising => (StdFb::RTrig, None),
+                    // A falling edge comes after the input was on, not at the first call.
+                    Edge::Falling => (
+                        StdFb::FTrig,
+                        Some(Value::Record(vec![
+                            Value::Bool(false),
+                            Value::Bool(false),
+                            Value::Bool(true),
+                        ])),
+                    ),
+                };
+                let seen = Var {
+                    name: format!("{} EDGE", var.name),
+                    label: format!("{} EDGE", var.label),
+                    ty: Type::StdFb(kind),
+                    class: VarClass::Local,
+                    constant: false,
+                    init,
+                    ext: None,
+                    open: None,
+                    retain: var.retain,
+                    access: Access::Private,
+                    owner: var.owner,
+                    offset: 0,
+                    edge: None,
+                };
                 self.push_var(index, var, decl.pos)?;
+                self.push_var(index, seen, decl.pos)?;
             }
         }
         Ok(())
@@ -939,7 +1179,16 @@ impl<'u, 'r> Compiler<'u, 'r> {
         for method in own {
             let (ast, file) = self.asts[method];
             self.file = file.to_owned();
-            let name = ast.name.clone();
+            let name = ast.key();
+            if ast.side.is_some() && self.code.pous[index].slots.contains_key(&ast.name) {
+                return Err(self.error(
+                    ast.pos,
+                    format!(
+                        "{} is a variable of {} and a property: a property takes a name of its own",
+                        ast.label, self.code.pous[index].label
+                    ),
+                ));
+            }
             if ast.is_abstract && !ast.body.is_empty() {
                 return Err(self.error(
                     ast.pos,
@@ -989,8 +1238,29 @@ impl<'u, 'r> Compiler<'u, 'r> {
         fold(&ir).ok_or_else(|| self.error(expr.pos(), "this must be a constant"))
     }
 
-    /// `value` of the enumeration `name`.
-    fn enum_value(&self, name: &str, value: &str, pos: Pos) -> Result<(Ir, Option<Type>), Error> {
+    /// `value` of the enumeration `name`, or of the type with named values.
+    fn enum_value(
+        &mut self,
+        name: &str,
+        value: &str,
+        pos: Pos,
+    ) -> Result<(Ir, Option<Type>), Error> {
+        if self.find_enum(name).is_none() && self.find_named(name).is_none() {
+            // A type not looked into yet.
+            let _ = self.named_type(name, pos);
+        }
+        if let Some(full) = self.find_named(name) {
+            let ty = self.types.get(&full).cloned();
+            let values = self
+                .named_values
+                .get(&full)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            return match values.iter().find(|(known, _)| known == value) {
+                Some((_, number)) => Ok((Ir::Const(number.clone()), ty)),
+                None => Err(self.error(pos, format!("{name} has no value {value}"))),
+            };
+        }
         let Some(index) = self.find_enum(name) else {
             return Err(self.error(pos, format!("{name} is not an enumeration")));
         };
@@ -1006,11 +1276,23 @@ impl<'u, 'r> Compiler<'u, 'r> {
     pub fn const_int(&mut self, expr: &Expr) -> Result<i64, Error> {
         match self.const_value(expr)? {
             Value::Int(n) => Ok(n),
+            Value::Big(n) => Err(self.error(expr.pos(), format!("{n} is too large here"))),
             other => Err(self.error(
                 expr.pos(),
                 format!("this must be an integer, not {}", other.kind()),
             )),
         }
+    }
+
+    /// An integer constant, of any size: a label of `CASE`.
+    fn const_whole(&mut self, expr: &Expr) -> Result<i128, Error> {
+        let value = self.const_value(expr)?;
+        value::exact(&value).ok_or_else(|| {
+            self.error(
+                expr.pos(),
+                format!("this must be an integer, not {}", value.kind()),
+            )
+        })
     }
 
     /// The value a variable of this type has before anything is stored in it.
@@ -1091,13 +1373,9 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     .get(name)
                     .map(|slot| (*slot as usize, pou.vars[*slot as usize].ty.clone()))
             }
-            Type::StdFb(kind) => {
-                let fields = kind.fields();
-                fields
-                    .iter()
-                    .position(|field| field.name == name)
-                    .map(|at| (at, fields[at].ty.clone()))
-            }
+            Type::StdFb(kind) => kind
+                .field(name)
+                .map(|at| (at, kind.fields()[at].ty.clone())),
             _ => None,
         })
     }
@@ -1172,6 +1450,27 @@ impl<'u, 'r> Compiler<'u, 'r> {
             match item {
                 // Rows of a table written as arrays in an array.
                 ArrayInit::One(Init::Array(row)) => self.init_items(elem, row, flat, room, pos)?,
+                // N(7) with a constant N: 7, so many times over.
+                ArrayInit::One(Init::Value(Expr::Call(count, group, at)))
+                    if matches!(&**count, Expr::Name(name, at)
+                        if self.lookup(name, *at).is_some_and(|found| found.value.is_some())) =>
+                {
+                    let count = self.const_int(count)?;
+                    let mut once = Vec::new();
+                    for arg in group {
+                        match (&arg.name, &arg.value) {
+                            (None, Some(value)) if !arg.output => once.push(self.init_value(
+                                elem,
+                                &Init::Value(value.clone()),
+                                arg.pos,
+                            )?),
+                            _ => {
+                                return Err(self.error(*at, "N(...) repeats values, so many times"));
+                            }
+                        }
+                    }
+                    Self::repeat(flat, &once, count, room);
+                }
                 ArrayInit::One(init) => flat.push(self.init_value(elem, init, pos)?),
                 ArrayInit::Repeat(count, group) => {
                     let count = self.const_int(count)?;
@@ -1181,12 +1480,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     } else {
                         self.init_items(elem, group, &mut once, room, pos)?;
                     }
-                    for _ in 0..count.max(0) {
-                        flat.extend(once.iter().cloned());
-                        if flat.len() > room {
-                            break;
-                        }
-                    }
+                    Self::repeat(flat, &once, count, room);
                 }
             }
             if flat.len() > room {
@@ -1194,6 +1488,16 @@ impl<'u, 'r> Compiler<'u, 'r> {
             }
         }
         Ok(())
+    }
+
+    /// `once` added to `flat` `count` times, or until it has more than `room`.
+    fn repeat(flat: &mut Vec<Value>, once: &[Value], count: i64, room: usize) {
+        for _ in 0..count.max(0) {
+            flat.extend(once.iter().cloned());
+            if flat.len() > room {
+                break;
+            }
+        }
     }
 
     // --------------------------------------------------------------------------------- cells
@@ -1329,6 +1633,24 @@ impl<'u, 'r> Compiler<'u, 'r> {
         }
     }
 
+    /// What variable `slot` of a POU stands for in its own code: the edge that an input of
+    /// `R_EDGE` or `F_EDGE` sees, or the variable.
+    fn bound(pou: &Pou, slot: u32, root: Root, pos: Pos) -> Binding {
+        let var = &pou.vars[slot as usize];
+        let seen = var.edge.map(|edge| &pou.vars[edge as usize]);
+        let Some((seen, Type::StdFb(kind))) = seen.map(|seen| (seen, &seen.ty)) else {
+            return Self::binding(var, root, pos);
+        };
+        let Some(output) = kind.field("Q") else {
+            return Self::binding(var, root, pos);
+        };
+        let mut binding = Self::binding(seen, root, pos);
+        binding.place.steps.push(Step::Field(output));
+        binding.place.ty = Type::Bool;
+        binding.constant = true;
+        binding
+    }
+
     /// What a name is: a variable of the POU being compiled, of the block a method is of, a
     /// global one, or the host's. The error says why it may not be reached.
     pub fn lookup(&mut self, name: &str, pos: Pos) -> Option<Binding> {
@@ -1339,14 +1661,14 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 _ => Root::This,
             };
             if let Some(&slot) = pou.slots.get(name) {
-                return Some(Self::binding(&pou.vars[slot as usize], own, pos));
+                return Some(Self::bound(pou, slot, own, pos));
             }
             if pou.kind == PouKind::Method
                 && let Some(owner) = pou.owner
             {
                 let owner = &self.code.pous[owner];
                 if let Some(&slot) = owner.slots.get(name) {
-                    return Some(Self::binding(&owner.vars[slot as usize], Root::This, pos));
+                    return Some(Self::bound(owner, slot, Root::This, pos));
                 }
             }
         }
@@ -1657,12 +1979,11 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 }
             }
             Type::StdFb(kind) => {
-                let fields = kind.fields();
-                let Some(at) = fields.iter().position(|known| known.name == field) else {
+                let Some(at) = kind.field(field) else {
                     return Err(self.error(pos, missing()));
                 };
                 place.steps.push(Step::Field(at));
-                place.ty = fields[at].ty.clone();
+                place.ty = kind.fields()[at].ty.clone();
             }
             _ => return Err(self.error(pos, missing())),
         }
@@ -1725,14 +2046,17 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 Type::Int { .. } | Type::Real | Type::LReal | Type::Enum(_)
             )
         };
+        let time = |ty: &Type| matches!(ty, Type::Time | Type::LTime);
         match (to, from) {
             (Type::Bool, Type::Bool | Type::Int { .. } | Type::Enum(_)) => true,
             (to, Type::Bool) if number(to) => true,
-            (Type::Time, Type::Time) => true,
-            (Type::Date, Type::Date) | (Type::Tod, Type::Tod) | (Type::Dt, Type::Dt) => true,
-            (Type::Time, from) | (from, Type::Time) if number(from) => true,
+            (to, from) if time(to) && time(from) => true,
+            (Type::Date, Type::Date)
+            | (Type::Tod | Type::LTod, Type::Tod | Type::LTod)
+            | (Type::Dt | Type::LDt, Type::Dt | Type::LDt) => true,
+            (to, from) if (time(to) && number(from)) || (number(to) && time(from)) => true,
             (to, from) if number(to) && number(from) => true,
-            (Type::Str, Type::Str | Type::Char) | (Type::Char, Type::Char) => true,
+            (Type::Str(_), Type::Str(_) | Type::Char(_)) | (Type::Char(_), Type::Char(_)) => true,
             (
                 Type::Array {
                     len: a, elem: to, ..
@@ -1797,11 +2121,18 @@ impl<'u, 'r> Compiler<'u, 'r> {
             }
             return Ok(Ir::Refer(Box::new(place)));
         }
-        let (ir, ty) = self.expr(value)?;
+        let (mut ir, ty) = self.expr(value)?;
         if let Some(ty) = &ty
             && !self.assignable(to, ty)
         {
             return Err(self.error(pos, format!("{} does not go into {}", ty.name(), to.name())));
+        }
+        // The bytes of a string, as many as the array they go into holds.
+        if let (Type::Array { len, .. }, Ir::Builtin(call)) = (to, &mut ir)
+            && matches!(call.function, Builtin::ToBytes(_))
+            && call.args.len() == 1
+        {
+            call.args.push(Ir::Const(Value::Int(*len as i64)));
         }
         // A reference to an array, as a pointer to its first element.
         if let (Type::Ref(elem) | Type::Alias(elem), Some(Type::Ref(from))) = (to, &ty)
@@ -1847,17 +2178,22 @@ impl<'u, 'r> Compiler<'u, 'r> {
             Expr::Lit(value, _) => {
                 let ty = match value {
                     Value::Bool(_) => Some(Type::Bool),
+                    Value::Big(_) => Some(Type::ULINT),
                     Value::Real(_) => Some(Type::LReal),
                     Value::Time(_) => Some(Type::Time),
+                    Value::LTime(_) => Some(Type::LTime),
                     Value::Date(_) => Some(Type::Date),
                     Value::Tod(_) => Some(Type::Tod),
+                    Value::LTod(_) => Some(Type::LTod),
                     Value::Dt(_) => Some(Type::Dt),
-                    Value::Str(s) if s.chars().count() == 1 => Some(Type::Char),
-                    Value::Str(_) => Some(Type::Str),
+                    Value::LDt(_) => Some(Type::LDt),
+                    Value::Str(s) if s.chars().count() == 1 => Some(Type::CHAR),
+                    Value::Str(_) => Some(Type::STRING),
                     _ => None,
                 };
                 Ok((Ir::Const(value.clone()), ty))
             }
+            Expr::Typed(name, value, _) => Ok((Ir::Const(value.clone()), Type::elementary(name))),
             Expr::Name(name, pos) => {
                 if let Some(found) = self.lookup(name, *pos) {
                     self.hidden(name, *pos)?;
@@ -1882,6 +2218,9 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 {
                     return Ok((Ir::This, Some(Type::Ref(Box::new(Type::Fb(class))))));
                 }
+                if let Some(callee) = self.property(None, name, Side::Get, *pos)? {
+                    return self.call_expr(&callee, &[], *pos);
+                }
                 match self.enum_values.get(name) {
                     Some(number) => Ok((Ir::Const(Value::Int(*number)), None)),
                     None => Err(self.error(*pos, format!("{name} is not declared"))),
@@ -1889,7 +2228,8 @@ impl<'u, 'r> Compiler<'u, 'r> {
             }
             Expr::Member(base, value, pos)
                 if matches!(&**base, Expr::Name(name, _)
-                    if self.find_enum(name).is_some() && self.lookup(name, *pos).is_none()) =>
+                    if (self.find_enum(name).is_some() || self.find_named(name).is_some())
+                        && self.lookup(name, *pos).is_none()) =>
             {
                 // A value named with its enumeration: Mode.RUN
                 let Expr::Name(name, _) = &**base else {
@@ -1903,6 +2243,11 @@ impl<'u, 'r> Compiler<'u, 'r> {
             | Expr::Part(..)
             | Expr::Index(..)
             | Expr::Deref(..) => {
+                if let Expr::Member(base, field, at) = expr
+                    && let Some(callee) = self.property(Some(base), field, Side::Get, *at)?
+                {
+                    return self.call_expr(&callee, &[], *at);
+                }
                 let (place, _) = self.place(expr)?;
                 let ty = place.value_type();
                 if matches!(ty, Type::Open { .. }) {
@@ -1983,10 +2328,26 @@ impl<'u, 'r> Compiler<'u, 'r> {
     /// to.
     fn bytes(&self, ty: &Type, pos: Pos) -> Result<(usize, usize), Error> {
         Ok(match ty {
-            Type::Bool | Type::Char => (1, 1),
+            Type::Bool => (1, 1),
+            Type::Char(text) if text.coding == Coding::Utf16 => (2, 2),
+            Type::Char(_) => (1, 1),
             Type::Int { bits, .. } => (usize::from(*bits / 8), usize::from(*bits / 8)),
             Type::Real | Type::Time | Type::Date | Type::Tod | Type::Dt => (4, 4),
-            Type::LReal | Type::Ref(_) | Type::Alias(_) | Type::Interface(_) => (8, 8),
+            Type::LReal
+            | Type::LTime
+            | Type::LTod
+            | Type::LDt
+            | Type::Ref(_)
+            | Type::Alias(_)
+            | Type::Interface(_) => (8, 8),
+            Type::Str(Text {
+                max: Some(max),
+                coding: Coding::Byte,
+            }) => (*max as usize + 1, 1),
+            Type::Str(Text {
+                max: Some(max),
+                coding: Coding::Utf16,
+            }) => (2 * (*max as usize + 1), 2),
             Type::Enum(_) => (2, 2),
             Type::Array { len, elem, .. } => {
                 let (size, align) = self.bytes(elem, pos)?;
@@ -2001,11 +2362,14 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 }
                 (at.div_ceil(most) * most, most)
             }
-            Type::Str => {
+            Type::Str(_) => {
                 return Err(self.error(
                     pos,
-                    "the size of a STRING is the controller's: the emulator keeps its text, not \
-                     its bytes",
+                    format!(
+                        "the size of {} without a length is the controller's: the emulator \
+                         keeps its text, not its bytes",
+                        ty.name()
+                    ),
                 ));
             }
             Type::Fb(_) | Type::StdFb(_) | Type::Open { .. } => {
@@ -2029,11 +2393,10 @@ impl<'u, 'r> Compiler<'u, 'r> {
     ) -> Result<(Ir, Option<Type>), Error> {
         let no_value = "a function block has no value: call it in a statement of its own, then read its outputs";
         if let Some(call) = self.method_call(callee, args, pos)? {
-            let Callee::Method(_, bound) = &call.callee else {
-                return Err(self.error(pos, no_value));
-            };
-            let method = match bound {
-                Bound::To(method) | Bound::Name(_, method) => *method,
+            let method = match &call.callee {
+                Callee::Method(_, Bound::To(method) | Bound::Name(_, method)) => *method,
+                Callee::StdMethod(..) => return Ok((Ir::Call(Box::new(call)), Some(Type::Bool))),
+                _ => return Err(self.error(pos, no_value)),
             };
             let pou = &self.code.pous[method];
             let Some(slot) = pou.ret else {
@@ -2072,6 +2435,33 @@ impl<'u, 'r> Compiler<'u, 'r> {
         if let Some(result) = self.of_variables(&name, args, pos)? {
             return Ok(result);
         }
+        if let Some((kind, op)) = Operation::function(&name) {
+            let [
+                Arg {
+                    output: false,
+                    value: Some(value),
+                    ..
+                },
+            ] = args
+            else {
+                return Err(self.error(
+                    pos,
+                    format!("{name} takes a {} and nothing else", kind.name()),
+                ));
+            };
+            let (place, _) = self.place(value)?;
+            if place.ty != Type::StdFb(kind) {
+                return Err(self.error(
+                    value.pos(),
+                    format!("{name} takes a {}, not {}", kind.name(), place.ty.name()),
+                ));
+            }
+            let call = Call::new(Callee::StdMethod(kind, op, place), pos);
+            return Ok((Ir::Call(Box::new(call)), Some(Type::Bool)));
+        }
+        if let Some(result) = self.truncation(&name, args, pos)? {
+            return Ok(result);
+        }
         // INT_TO_REAL(x), TO_REAL(x)
         let elementary = |name: &str| Type::elementary(name);
         let (from, to) = match name.split_once("_TO_") {
@@ -2091,8 +2481,9 @@ impl<'u, 'r> Compiler<'u, 'r> {
             };
             let (mut operand, ty) = self.expr(value)?;
             // A character as a number is its code.
-            let of_char = from == Some(Type::Char) || (from.is_none() && ty == Some(Type::Char));
-            if of_char && !matches!(to, Type::Str | Type::Char) {
+            let is_char = |ty: &Option<Type>| matches!(ty, Some(Type::Char(_)));
+            let of_char = is_char(&from) || (from.is_none() && is_char(&ty));
+            if of_char && !matches!(to, Type::Str(_) | Type::Char(_)) {
                 operand = Ir::Builtin(Box::new(BuiltinCall {
                     function: Builtin::CharCode,
                     args: vec![operand],
@@ -2106,8 +2497,11 @@ impl<'u, 'r> Compiler<'u, 'r> {
             let ir = Ir::Convert(to.clone(), Box::new(operand), pos);
             return Ok((fold(&ir).map_or(ir, Ir::Const), Some(to)));
         }
-        if let Some(function) = Builtin::lookup(&name) {
-            return self.builtin_call(function, &name, args, pos);
+        if let Some(function) = Builtin::lookup(&name).or_else(|| Builtin::newer(&name)) {
+            return self.builtin_call(function, &name, args, None, pos);
+        }
+        if let Some((function, of)) = Builtin::typed(&name) {
+            return self.builtin_call(function, &name, args, Some(of), pos);
         }
         match self.lookup(&name, pos) {
             Some(found) if matches!(found.place.ty, Type::Fb(_) | Type::StdFb(_)) => {
@@ -2117,8 +2511,52 @@ impl<'u, 'r> Compiler<'u, 'r> {
         }
     }
 
-    /// `REF`, `ADR`, `SIZEOF`, `LOWER_BOUND`, `UPPER_BOUND`, `__ISVALIDREF`: what takes a variable
-    /// rather than its value.
+    /// `TRUNC_INT(x)` and `REAL_TRUNC_INT(x)`: `x` without its fraction, as an `INT`.
+    fn truncation(
+        &mut self,
+        name: &str,
+        args: &[Arg],
+        pos: Pos,
+    ) -> Result<Option<(Ir, Option<Type>)>, Error> {
+        let Some((from, to)) = name.split_once("TRUNC_") else {
+            return Ok(None);
+        };
+        let from = match from.strip_suffix('_').map(Type::elementary) {
+            None if from.is_empty() => None,
+            Some(Some(ty @ (Type::Real | Type::LReal))) => Some(ty),
+            _ => return Ok(None),
+        };
+        let Some(to @ Type::Int { .. }) = Type::elementary(to) else {
+            return Ok(None);
+        };
+        let value = match args {
+            [arg] if !arg.output && arg.name.as_deref().is_none_or(|name| name == "IN") => {
+                arg.value.as_ref()
+            }
+            _ => None,
+        };
+        let Some(value) = value else {
+            return Err(self.error(pos, format!("{name} takes one argument")));
+        };
+        let operand = match &from {
+            Some(ty) => self.value_for(ty, value, value.pos())?,
+            None => self.expr(value)?.0,
+        };
+        let truncated = Ir::Builtin(Box::new(BuiltinCall {
+            function: Builtin::Trunc,
+            args: vec![operand],
+            width: None,
+            en: None,
+            eno: None,
+            outs: Vec::new(),
+            pos,
+        }));
+        let ir = Ir::Convert(to.clone(), Box::new(truncated), pos);
+        Ok(Some((fold(&ir).map_or(ir, Ir::Const), Some(to))))
+    }
+
+    /// `REF`, `ADR`, `SIZEOF`, `LOWER_BOUND`, `UPPER_BOUND`, `__ISVALIDREF`, `LEN_MAX`: what
+    /// takes a variable rather than its value.
     fn of_variables(
         &mut self,
         name: &str,
@@ -2126,7 +2564,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
         pos: Pos,
     ) -> Result<Option<(Ir, Option<Type>)>, Error> {
         let takes = match name {
-            "REF" | "ADR" | "SIZEOF" | "__ISVALIDREF" => 1,
+            "REF" | "ADR" | "SIZEOF" | "__ISVALIDREF" | "LEN_MAX" => 1,
             "LOWER_BOUND" | "UPPER_BOUND" => 2,
             _ => return Ok(None),
         };
@@ -2174,6 +2612,25 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 };
                 let (size, _) = self.bytes(&ty, of.pos())?;
                 (Ir::Const(Value::Int(size as i64)), Some(Type::UDINT))
+            }
+            "LEN_MAX" => {
+                let named = matches!(
+                    of,
+                    Expr::Name(..) | Expr::Member(..) | Expr::Index(..) | Expr::Deref(..)
+                );
+                let ty = if named {
+                    self.place(of)?.0.value_type()
+                } else {
+                    self.expr(of)?.1.unwrap_or(Type::STRING)
+                };
+                let Type::Str(text) = ty else {
+                    return Err(self.error(
+                        of.pos(),
+                        format!("LEN_MAX takes a string, not {}", ty.name()),
+                    ));
+                };
+                let room = text.max.unwrap_or(value::STRING_LIMIT);
+                (Ir::Const(Value::Int(i64::from(room))), Some(Type::INT))
             }
             "__ISVALIDREF" => {
                 let (mut place, _) = self.place(of)?;
@@ -2236,11 +2693,14 @@ impl<'u, 'r> Compiler<'u, 'r> {
         }))
     }
 
+    /// A call of a standard function; `typed` is the type that a name such as `ADD_INT` gives
+    /// its arguments and its result.
     fn builtin_call(
         &mut self,
         function: Builtin,
         name: &str,
         args: &[Arg],
+        typed: Option<Type>,
         pos: Pos,
     ) -> Result<(Ir, Option<Type>), Error> {
         // Arguments by name fall into the order the positional ones have.
@@ -2298,30 +2758,72 @@ impl<'u, 'r> Compiler<'u, 'r> {
         }
         let mut irs = Vec::with_capacity(ordered.len());
         let mut types = Vec::with_capacity(ordered.len());
-        for (_, value) in ordered {
-            let (ir, ty) = self.expr(value)?;
-            irs.push(ir);
-            types.push(ty);
+        for (at, (_, value)) in ordered.into_iter().enumerate() {
+            match &typed {
+                Some(ty) if function.is_of_type(at) => {
+                    irs.push(self.value_for(ty, value, value.pos())?);
+                    types.push(Some(ty.clone()));
+                }
+                _ => {
+                    let (ir, ty) = self.expr(value)?;
+                    irs.push(ir);
+                    types.push(ty);
+                }
+            }
         }
         use Builtin::*;
         let first = types.first().cloned().flatten();
+        let coding = match &first {
+            Some(Type::Str(text) | Type::Char(text)) => text.coding,
+            _ => Coding::Byte,
+        };
+        let function = match function {
+            LenCodeUnit(_) => LenCodeUnit(coding),
+            other => other,
+        };
+        // BIG_ENDIAN_TO_INT, WORD_BCD_TO_UINT: the type after _TO_.
+        let after_to = || {
+            name.rsplit_once("_TO_")
+                .and_then(|(_, to)| Type::elementary(to))
+        };
+        let width = match function {
+            Swap => match first.as_ref().and_then(byte_width) {
+                Some(width) => Some(width),
+                None => {
+                    return Err(self.error(
+                        pos,
+                        format!(
+                            "{name} turns the bytes of a value of a known type round: a \
+                             variable, or a literal such as INT#16#1234"
+                        ),
+                    ));
+                }
+            },
+            _ => int_width(&first),
+        };
         let ty = match function {
-            Gt | Ge | Eq | Le | Lt | Ne | EmuLog => Some(Type::Bool),
+            Gt | Ge | Eq | Le | Lt | Ne | EmuLog | IsValid | IsValidBcd => Some(Type::Bool),
             Len | Find => Some(Type::INT),
-            Concat | Left | Right | Mid | Insert | Delete | Replace => Some(Type::Str),
+            LenCodeUnit(_) => Some(Type::DINT),
+            Concat | Left | Right | Mid | Insert | Delete | Replace => {
+                Some(Type::Str(Text { max: None, coding }))
+            }
+            FromBytes(coding) => Some(Type::Str(Text { max: None, coding })),
+            ToBytes(_) => None,
             ConcatDate => Some(Type::Date),
             ConcatTod => Some(Type::Tod),
+            ConcatLtod => Some(Type::LTod),
             ConcatDateTod | ConcatDt => Some(Type::Dt),
+            ConcatDateLtod | ConcatLdt => Some(Type::LDt),
             DayOfWeek => Some(Type::INT),
             CharCode => Some(Type::UDINT),
             SplitDate | SplitTod | SplitDt => None,
-            // BCD_TO_INT, WORD_BCD_TO_UINT: the type after _TO_.
-            FromBcd => name
-                .rsplit_once("_TO_")
-                .and_then(|(_, to)| Type::elementary(to)),
-            // INT_TO_BCD_WORD; INT_TO_BCD, the bits of its argument's width.
+            FromBcd => after_to(),
+            Swap => after_to().or_else(|| first.clone()),
+            Move if name.contains("ENDIAN") => after_to().or_else(|| first.clone()),
+            // INT_TO_BCD_WORD, TO_BCD_WORD; INT_TO_BCD, the bits of its argument's width.
             ToBcd => name
-                .split_once("_TO_BCD_")
+                .rsplit_once("TO_BCD_")
                 .and_then(|(_, to)| Type::elementary(to))
                 .or_else(|| match &first {
                     Some(Type::Int { bits, .. }) => Type::elementary(match bits {
@@ -2353,12 +2855,18 @@ impl<'u, 'r> Compiler<'u, 'r> {
         let ir = Ir::Builtin(Box::new(BuiltinCall {
             function,
             args: irs,
-            width: int_width(&first),
+            width,
             en,
             eno,
             outs,
             pos,
         }));
+        let (ir, ty) = match typed {
+            Some(of) if !function.is_comparison() => {
+                (Ir::Convert(of.clone(), Box::new(ir), pos), Some(of))
+            }
+            _ => (ir, ty),
+        };
         Ok((
             if pure {
                 fold(&ir).map_or(ir, Ir::Const)
@@ -2367,6 +2875,86 @@ impl<'u, 'r> Compiler<'u, 'r> {
             },
             ty,
         ))
+    }
+
+    /// The callee of the side of property `name` of the class that `base` is of, or of the
+    /// running one, if it has such a property.
+    fn property(
+        &mut self,
+        base: Option<&Expr>,
+        name: &str,
+        side: Side,
+        pos: Pos,
+    ) -> Result<Option<Expr>, Error> {
+        let class = match base {
+            None if self.lookup(name, pos).is_some() => return Ok(None),
+            None => self.context_class(),
+            Some(base) => match self.object(base)? {
+                Object::This(class) | Object::Super(class) => Some(class),
+                Object::Place(place) => match place.ty {
+                    Type::Fb(class) | Type::Interface(class) => Some(class),
+                    _ => None,
+                },
+                Object::None => None,
+            },
+        };
+        let Some(class) = class else {
+            return Ok(None);
+        };
+        let methods = &self.code.pous[class].methods;
+        let key = side.of(name);
+        if !methods.contains_key(&key) {
+            let (other, says) = match side {
+                Side::Get => (Side::Set, "is only set: it has no PROPERTY_GET"),
+                Side::Set => (Side::Get, "is only read: it has no PROPERTY_SET"),
+            };
+            return match methods.get(&other.of(name)) {
+                Some(&method) => {
+                    let label = &self.code.pous[method].label;
+                    Err(self.error(pos, format!("{label} {says}")))
+                }
+                None => Ok(None),
+            };
+        }
+        Ok(Some(match base {
+            None => Expr::Name(key, pos),
+            Some(base) => Expr::Member(Box::new(base.clone()), key, pos),
+        }))
+    }
+
+    /// `ASSERT(condition)`: a check that tells the host when it fails, and lets the program go
+    /// on.
+    fn assertion(&mut self, args: &[Arg], pos: Pos) -> Result<Stmt, Error> {
+        let condition = match args {
+            [arg] if !arg.output && arg.name.as_deref().is_none_or(|name| name == "IN") => {
+                arg.value.as_ref()
+            }
+            _ => None,
+        };
+        let Some(condition) = condition else {
+            return Err(self.error(pos, "ASSERT takes one condition, as ASSERT(n < 10)"));
+        };
+        let check = match condition {
+            Expr::Binary(
+                op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
+                left,
+                right,
+                _,
+            ) => Check::Compare(*op, self.expr(left)?.0, self.expr(right)?.0),
+            _ => Check::Holds(self.expr(condition)?.0),
+        };
+        let text = {
+            self.assert_texts
+                .get(&(self.file.clone(), pos.line, pos.col))
+        }
+        .cloned()
+        .unwrap_or_else(|| condition.to_string());
+        Ok(Stmt::Assert(Box::new(Assert {
+            check,
+            text,
+            file: self.file.clone(),
+            pos,
+        })))
     }
 
     /// The call of a method that `callee` names, if it names one.
@@ -2425,6 +3013,16 @@ impl<'u, 'r> Compiler<'u, 'r> {
                         }
                         place.steps.push(Step::Follow);
                         (Some(place), interface, name)
+                    }
+                    Type::StdFb(kind) => {
+                        let kind = *kind;
+                        let Some(op) = kind.method(name) else {
+                            return Ok(None);
+                        };
+                        if !args.is_empty() {
+                            return Err(self.error(pos, format!("{name} takes no arguments")));
+                        }
+                        return Ok(Some(Call::new(Callee::StdMethod(kind, op, place), pos)));
                     }
                     _ => return Ok(None),
                 },
@@ -2486,7 +3084,9 @@ impl<'u, 'r> Compiler<'u, 'r> {
                         Callee::Method(_, Bound::To(index) | Bound::Name(_, index)) => {
                             (*index, true)
                         }
-                        Callee::Std(..) => return Err(self.error(pos, "this cannot be called")),
+                        Callee::Std(..) | Callee::StdMethod(..) => {
+                            return Err(self.error(pos, "this cannot be called"));
+                        }
                     };
                     self.ensure_pou(index, pos)?;
                     let pou = &self.code.pous[index];
@@ -2510,7 +3110,10 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     next += 1;
                     slot
                 }
-                Some(parameter) => match vars.iter().position(|(known, ..)| known == parameter) {
+                Some(parameter) => match match &call.callee {
+                    Callee::Std(kind, _) => kind.field(parameter),
+                    _ => vars.iter().position(|(known, ..)| known == parameter),
+                } {
                     Some(slot) if !by_position || params.contains(&(slot as u32)) => slot as u32,
                     // Every block has EN and ENO, declared or not.
                     _ if parameter == "EN" && !arg.output => {
@@ -2554,10 +3157,16 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 None => {}
                 Some(value) if output => {
                     let place = self.target(value)?;
+                    if arg.negated && ty != Type::Bool {
+                        return Err(self.error(
+                            arg.pos,
+                            format!("NOT {parameter} => takes a BOOL output, not {}", ty.name()),
+                        ));
+                    }
                     if !self.assignable(&place.value_type(), &ty) {
                         return Err(self.error(arg.pos, mismatch(&ty, &place.value_type())));
                     }
-                    call.outputs.push((number, place));
+                    call.outputs.push((number, place, arg.negated));
                 }
                 Some(value) if class == VarClass::InOut => {
                     let pass = self.in_out(&ty, value, arg.pos)?;
@@ -2643,6 +3252,26 @@ impl<'u, 'r> Compiler<'u, 'r> {
     fn stmt(&mut self, stmt: &ast::Stmt) -> Result<Stmt, Error> {
         Ok(match stmt {
             ast::Stmt::Assign(target, value, pos) => {
+                let setter = match target {
+                    Expr::Name(name, at) => self.property(None, name, Side::Set, *at)?,
+                    Expr::Member(base, name, at) => {
+                        self.property(Some(base), name, Side::Set, *at)?
+                    }
+                    _ => None,
+                };
+                if let Some(callee) = setter {
+                    let arg = Arg {
+                        name: None,
+                        output: false,
+                        negated: false,
+                        value: Some(value.clone()),
+                        pos: *pos,
+                    };
+                    return match self.method_call(&callee, &[arg], *pos)? {
+                        Some(call) => Ok(Stmt::Invoke(call)),
+                        None => Err(self.error(*pos, "this property cannot be set here")),
+                    };
+                }
                 let place = self.target(target)?;
                 let ir = self.value_for(&place.value_type(), value, *pos)?;
                 Stmt::Assign(place, ir)
@@ -2708,6 +3337,34 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 let Expr::Call(callee, args, _) = call else {
                     return Err(self.error(*pos, "this is not a call"));
                 };
+                let own = |c: &Self, word: &str| {
+                    matches!(&**callee, Expr::Name(name, _) if name.ends_with(word))
+                        && c.find_pou(dotted(callee).as_deref().unwrap_or_default())
+                            .is_none()
+                };
+                if own(self, "ASSERT")
+                    && matches!(&**callee, Expr::Name(name, _) if name == "ASSERT")
+                {
+                    return self.assertion(args, *pos);
+                }
+                // STRING_TO_ARRAY_OF_BYTE(text, bytes): the bytes of the text into the array.
+                if own(self, "_TO_ARRAY_OF_BYTE")
+                    && let [text, into] = args.as_slice()
+                    && let (None, Some(bytes)) = (&into.name, &into.value)
+                {
+                    let place = self.target(bytes)?;
+                    let call = Expr::Call(callee.clone(), vec![text.clone()], *pos);
+                    let is_bytes = matches!(&place.ty, Type::Array { elem, .. }
+                        if matches!(**elem, Type::Int { bits: 8, .. }));
+                    if !is_bytes {
+                        return Err(self.error(
+                            bytes.pos(),
+                            format!("{} is not an array of bytes", place.ty.name()),
+                        ));
+                    }
+                    let ir = self.value_for(&place.ty.clone(), &call, *pos)?;
+                    return Ok(Stmt::Assign(place, ir));
+                }
                 if of_this(callee, "SUPER") && self.lookup("SUPER", *pos).is_none() {
                     let Some(class) = self.context_class() else {
                         return Err(self
@@ -2784,11 +3441,11 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     for label in labels {
                         ranges.push(match label {
                             CaseLabel::One(value) => {
-                                let value = self.const_int(value)?;
+                                let value = self.const_whole(value)?;
                                 (value, value)
                             }
                             CaseLabel::Range(low, high) => {
-                                (self.const_int(low)?, self.const_int(high)?)
+                                (self.const_whole(low)?, self.const_whole(high)?)
                             }
                         });
                     }
@@ -2937,6 +3594,16 @@ pub(crate) fn compile(
 ) -> Result<(Code, Vec<Value>), Error> {
     let mut compiler = Compiler::new(resolver);
     let c = &mut compiler;
+    c.internal = units
+        .iter()
+        .flat_map(|unit| unit.internal.clone())
+        .collect();
+    for unit in units {
+        for (pos, text) in &unit.asserts {
+            let at = (unit.file.clone(), pos.line, pos.col);
+            c.assert_texts.insert(at, text.clone());
+        }
+    }
     c.register(units)?;
     let declared = c.declare_types(units)?;
     c.resolve_bases()?;
@@ -2958,6 +3625,18 @@ pub(crate) fn compile(
     }
     c.method_tables()?;
     let globals = c.lay_out()?;
+    for pou in &mut c.code.pous {
+        let vars = &pou.vars;
+        pou.edges = { vars.iter() }
+            .filter_map(|var| {
+                let seen = &vars[var.edge? as usize];
+                match seen.ty {
+                    Type::StdFb(kind) => Some((var.offset, seen.offset, kind)),
+                    _ => None,
+                }
+            })
+            .collect();
+    }
     for index in 0..c.code.pous.len() {
         c.file = c.code.pous[index].file.clone();
         c.code.pous[index].frame = c.template(index)?;
@@ -3058,11 +3737,16 @@ impl<'u> Compiler<'u, '_> {
                     }
                     if pou.methods[..at]
                         .iter()
-                        .any(|other| other.name == method.name)
+                        .any(|other| other.key() == method.key())
                     {
+                        let what = match method.side {
+                            Some(Side::Get) => "PROPERTY_GET",
+                            Some(Side::Set) => "PROPERTY_SET",
+                            None => "the method",
+                        };
                         return Err(self.error(
                             method.pos,
-                            format!("the method {} is declared twice", method.label),
+                            format!("{what} {} is declared twice", method.label),
                         ));
                     }
                     self.push_pou(method, &unit.file, Some(owner));
@@ -3104,6 +3788,7 @@ impl<'u> Compiler<'u, '_> {
             is_abstract: ast.is_abstract || in_interface,
             namespace: ast.scope.namespace.clone(),
             size: 0,
+            edges: Vec::new(),
         });
         self.asts.push((ast, file));
         self.stages.push(Stage::Todo);
@@ -3134,9 +3819,13 @@ impl<'u> Compiler<'u, '_> {
                     decl.scope.clone(),
                 ));
                 match &decl.kind {
-                    TypeKind::Enum(values) => {
+                    TypeKind::Enum {
+                        values,
+                        base,
+                        default,
+                    } => {
                         self.scope = decl.scope.clone();
-                        self.declare_enum(name, values, decl.pos)?;
+                        self.declare_enum(name, values, base.as_ref(), default.as_ref(), decl.pos)?;
                     }
                     _ => {
                         self.pending

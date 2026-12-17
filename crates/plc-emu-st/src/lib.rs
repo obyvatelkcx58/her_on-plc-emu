@@ -19,21 +19,26 @@
 //! assert_eq!(machine.watch("COUNT.N"), Some(Value::Int(3)));
 //! ```
 //!
-//! What it takes: programs, function blocks and functions; `VAR`, `VAR_INPUT`, `VAR_OUTPUT`,
-//! `VAR_IN_OUT`, `VAR_TEMP`, `VAR_EXTERNAL`, `VAR_GLOBAL`, with `CONSTANT`, `AT %MW100` and
-//! initial values; the elementary types, dates, times of day and characters among them, arrays,
-//! `ARRAY[*]` of any length, structures and enumerations, with values named as `Mode#RUN`; the
-//! parts of an integer (`w.3`, `w.%X3`, `w.%B1`); every statement of the language; the standard
-//! functions, with those on strings, on dates and on binary coded decimal, and function blocks
-//! (`TON`, `TOF`, `TP`, `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`, `RS`, `RTC`, `SEMA`);
-//! classes, interfaces, methods and blocks that extend others, called on what an object is;
-//! namespaces; references and pointers (`REF_TO`, `POINTER TO`); and `CONFIGURATION` blocks,
-//! for the tasks, their intervals, their priorities and the variables whose edge runs them
-//! (`SINGLE`), with `VAR_CONFIG` and `VAR_ACCESS`: the programs of the task with the lowest
-//! `PRIORITY` come first, and one of a higher priority interrupts one of a lower between two
-//! statements when [`Host::due`] says its time has come. What it does not: `PROPERTY`, actions,
-//! `ULINT` arithmetic above 2^63. `RETAIN` and `PERSISTENT` variables keep their values through
-//! [`Machine::warm_reset`].
+//! What it takes, of the third and the fourth edition of IEC 61131-3: programs, function blocks
+//! and functions; `VAR`, `VAR_INPUT`, `VAR_OUTPUT`, `VAR_IN_OUT`, `VAR_TEMP`, `VAR_EXTERNAL`,
+//! `VAR_GLOBAL`, with `CONSTANT`, `AT %MW100` and initial values, and inputs of `R_EDGE` and
+//! `F_EDGE`; the elementary types, `ULINT` up to 2^64 - 1, `LTIME` to the nanosecond, dates,
+//! times of day, characters and strings of a length or of UTF-8 among them, arrays, `ARRAY[*]` of
+//! any length, structures, enumerations and types that name values, with values named as
+//! `Mode#RUN`; the parts of an integer (`w.3`, `w.%X3`, `w.%B1`); every statement of the
+//! language, and `ASSERT`, which tells [`Host::assertion`] when it fails; the standard functions,
+//! typed or not, with those on strings, on bytes, on dates and on binary coded decimal, and
+//! function blocks (`TON`, `TOF`, `TP`, `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`, `RS`,
+//! `RTC`, `SEMA`, `MUTEX`, the typed counters and timers); classes, interfaces, methods,
+//! properties and blocks that extend others, called on what an object is; namespaces;
+//! references and pointers (`REF_TO`, `POINTER TO`); charts written as text (`INITIAL_STEP`,
+//! `STEP`, `TRANSITION`, `ACTION`); and `CONFIGURATION` blocks, for the tasks, their intervals,
+//! their priorities and the variables whose edge runs them (`SINGLE`), with `VAR_CONFIG` and
+//! `VAR_ACCESS`: the programs of the task with the lowest `PRIORITY` come first, and one of a
+//! higher priority interrupts one of a lower between two statements when [`Host::due`] says its
+//! time has come, unless that one holds a `MUTEX`. What it does not: `STRUCT OVERLAP`,
+//! `VAR_ACCESS` in a program, a task for an instance of a function block. `RETAIN` and
+//! `PERSISTENT` variables keep their values through [`Machine::warm_reset`].
 //!
 //! The body of a program, a function block or a function may be in Instruction List instead,
 //! which [`il`] turns into statements: one that begins with an operator of IL, or with a label.
@@ -45,6 +50,7 @@
 
 pub mod ast;
 pub mod builtins;
+mod chart;
 mod code;
 mod compiler;
 mod exec;

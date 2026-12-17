@@ -1,6 +1,9 @@
 //! Structured Text source to tokens.
 
-use crate::{Direct, Error, Pos, Value, value::date_literal};
+use crate::{
+    Direct, Error, Pos, Value,
+    value::{self, date_literal},
+};
 
 /// A token.
 #[derive(Debug, Clone, PartialEq)]
@@ -9,15 +12,17 @@ pub enum Tok {
     Word(String),
     /// An integer literal: `42`, `16#FF`, `2#1010`, `1_000`.
     Int(i64),
+    /// An integer literal above `i64::MAX`.
+    Big(u64),
     /// A real literal: `1.5`, `2.0E-3`.
     Real(f64),
     /// A string literal: `'text'`.
     Str(String),
-    /// A duration literal, in milliseconds: `T#1h2m3s4ms`, `TIME#500ms`.
-    Time(i64),
-    /// A literal of a date, a time of day or both: `D#2026-12-16`, `TOD#14:30:00`,
-    /// `DT#2026-12-16-14:30:00`.
-    Date(Value),
+    /// A literal of a wide string: `"text"`.
+    Wide(String),
+    /// A literal of a duration, a date, a time of day or a date and time: `T#1h2m3s4ms`,
+    /// `LTIME#500ns`, `D#2026-12-16`, `TOD#14:30:00`, `DT#2026-12-16-14:30:00`.
+    Time(Value),
     /// The type of a typed literal, such as `INT#`: the literal follows.
     Typed(String),
     /// A direct address: `%MW100`, `%QX0.3`.
@@ -89,10 +94,11 @@ impl Tok {
         match self {
             Tok::Word(word) => word.clone(),
             Tok::Int(n) => n.to_string(),
+            Tok::Big(n) => n.to_string(),
             Tok::Real(x) => x.to_string(),
             Tok::Str(s) => format!("'{s}'"),
-            Tok::Time(ms) => format!("T#{ms}ms"),
-            Tok::Date(value) => value.to_string(),
+            Tok::Wide(s) => format!("\"{s}\""),
+            Tok::Time(value) => value.to_string(),
             Tok::Typed(name) => format!("{name}#"),
             Tok::Direct(direct) => direct.to_string(),
             Tok::OpenDirect(location) => format!("%{location}*"),
@@ -136,6 +142,11 @@ struct Lexer<'a> {
     line: u32,
     col: u32,
     file: &'a str,
+}
+
+/// An integer literal.
+fn integer(n: u64) -> Tok {
+    i64::try_from(n).map_or(Tok::Big(n), Tok::Int)
 }
 
 impl Lexer<'_> {
@@ -261,9 +272,8 @@ impl Lexer<'_> {
             let text = self
                 .take_while(|c| c.is_ascii_alphanumeric() || c == '_')
                 .replace('_', "");
-            // A word of 64 bits is all its bits, sign or no sign.
             return u64::from_str_radix(&text, base)
-                .map(|n| Tok::Int(n as i64))
+                .map(integer)
                 .map_err(|_| self.error(pos, format!("{text:?} is not a number in base {base}")));
         }
         let mut text = digits;
@@ -296,13 +306,13 @@ impl Lexer<'_> {
                 .map_err(|_| self.error(pos, format!("{text} is not a number")))
         } else {
             text.parse()
-                .map(Tok::Int)
+                .map(integer)
                 .map_err(|_| self.error(pos, format!("{text} is too large")))
         }
     }
 
     /// A duration after `T#`: `1h2m3s4ms`, `1.5s`, `-250ms`, with `_` between the parts.
-    fn duration(&mut self, pos: Pos) -> Result<Tok, Error> {
+    fn duration(&mut self, pos: Pos, long: bool) -> Result<Tok, Error> {
         let text = self
             .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
             .replace('_', "")
@@ -320,30 +330,61 @@ impl Lexer<'_> {
         if rest.is_empty() {
             return Err(bad());
         }
-        let mut total = 0.0;
+        let mut total = 0i128;
         while !rest.is_empty() {
             let digits = rest
                 .find(|c: char| !(c.is_ascii_digit() || c == '.'))
                 .ok_or_else(bad)?;
-            let number: f64 = rest[..digits].parse().map_err(|_| bad())?;
-            rest = &rest[digits..];
-            let letters = rest
+            let (number, unit) = rest.split_at(digits);
+            let letters = unit
                 .find(|c: char| c.is_ascii_digit())
-                .unwrap_or(rest.len());
-            let factor = match &rest[..letters] {
-                "d" => 86_400_000.0,
-                "h" => 3_600_000.0,
-                "m" => 60_000.0,
-                "s" => 1000.0,
-                "ms" => 1.0,
-                "us" => 0.001,
+                .unwrap_or(unit.len());
+            let nanoseconds: i128 = match &unit[..letters] {
+                "d" => 86_400_000_000_000,
+                "h" => 3_600_000_000_000,
+                "m" => 60_000_000_000,
+                "s" => 1_000_000_000,
+                "ms" => 1_000_000,
+                "us" => 1000,
+                "ns" => 1,
                 _ => return Err(bad()),
             };
-            total += number * factor;
-            rest = &rest[letters..];
+            let (whole, part) = number.split_once('.').unwrap_or((number, ""));
+            let whole: u64 = whole.parse().map_err(|_| bad())?;
+            total += i128::from(whole) * nanoseconds;
+            let mut weight = nanoseconds;
+            for digit in part.chars() {
+                weight /= 10;
+                total += i128::from(digit.to_digit(10).ok_or_else(bad)?) * weight;
+            }
+            rest = &unit[letters..];
         }
-        let ms = total.round() as i64;
-        Ok(Tok::Time(if negative { -ms } else { ms }))
+        value::duration(if negative { -total } else { total }, long)
+            .map(Tok::Time)
+            .map_err(|message| self.error(pos, message))
+    }
+
+    /// The character of a code after `$`, whose first digit is taken: `{1F579}` or so many
+    /// digits.
+    fn code(&mut self, pos: Pos, first: char, digits: usize) -> Result<char, Error> {
+        let text = if first == '{' {
+            let text = self.take_while(|c| c.is_ascii_hexdigit());
+            match self.bump() {
+                Some('}') => text,
+                _ => return Err(self.error(pos, "${ takes hex digits and a }")),
+            }
+        } else {
+            let rest = (1..digits).map_while(|_| self.bump().filter(char::is_ascii_hexdigit));
+            std::iter::once(first).chain(rest).collect()
+        };
+        if first != '{' && text.len() != digits {
+            let many = if digits == 2 { "two" } else { "four" };
+            return Err(self.error(pos, format!("$ takes {many} hex digits")));
+        }
+        u32::from_str_radix(&text, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .ok_or_else(|| self.error(pos, format!("no character has the code {text}")))
     }
 
     fn string(&mut self, pos: Pos, quote: char) -> Result<Tok, Error> {
@@ -351,19 +392,19 @@ impl Lexer<'_> {
         loop {
             match self.bump() {
                 None | Some('\n') => return Err(self.error(pos, "this string never ends")),
-                Some(c) if c == quote => return Ok(Tok::Str(text)),
+                Some('"') if quote == '"' => return Ok(Tok::Wide(text)),
+                Some('\'') if quote == '\'' => return Ok(Tok::Str(text)),
                 Some('$') => match self.bump() {
                     Some('N' | 'n' | 'L' | 'l') => text.push('\n'),
                     Some('R' | 'r') => text.push('\r'),
                     Some('T' | 't') => text.push('\t'),
+                    Some('P' | 'p') => text.push('\u{c}'),
                     Some(c @ ('$' | '\'' | '"')) => text.push(c),
-                    Some(high) if high.is_ascii_hexdigit() => {
-                        let low = self.bump().filter(char::is_ascii_hexdigit);
-                        let code = low
-                            .and_then(|low| u8::from_str_radix(&format!("{high}{low}"), 16).ok());
-                        text.push(char::from(
-                            code.ok_or_else(|| self.error(pos, "$ takes two hex digits"))?,
-                        ));
+                    Some(first) if first == '{' || first.is_ascii_hexdigit() => {
+                        // A wide character has four digits; two are taken where no more follow.
+                        let wide = quote == '"'
+                            && (0..3).all(|i| self.peek(i).is_some_and(|c| c.is_ascii_hexdigit()));
+                        text.push(self.code(pos, first, if wide { 4 } else { 2 })?);
                     }
                     _ => return Err(self.error(pos, "unknown $ escape in a string")),
                 },
@@ -440,7 +481,7 @@ impl Lexer<'_> {
             if self.peek(0) == Some('#') {
                 self.bump();
                 if matches!(word.as_str(), "T" | "TIME" | "LT" | "LTIME") {
-                    return Ok((self.duration(pos)?, pos));
+                    return Ok((self.duration(pos, word.starts_with('L'))?, pos));
                 }
                 // What may be a date or a time of day, up to its last digit: a `-` after it is
                 // a subtraction.
@@ -454,7 +495,7 @@ impl Lexer<'_> {
                         for _ in body.chars() {
                             self.bump();
                         }
-                        Ok((Tok::Date(value), pos))
+                        Ok((Tok::Time(value), pos))
                     }
                     Some(Err(message)) => Err(self.error(pos, message)),
                     // INT#5, or a value of an enumeration named with its type: Mode#RUN.
@@ -532,6 +573,15 @@ pub fn tokens(source: &str, file: &str) -> Result<Vec<(Tok, Pos)>, Error> {
     }
 }
 
+/// The value of a text that is one literal of time and nothing else, in upper case: `T#1M30S`,
+/// `LTIME#5NS`, `D#2026-12-16`, `DT#2026-12-16-14:30:00`.
+pub fn time_literal(text: &str) -> Option<Value> {
+    match tokens(text, "").ok()?.as_slice() {
+        [(Tok::Time(value), _), (Tok::Eof, _)] => Some(value.clone()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,7 +619,11 @@ mod tests {
         );
         // A range is not a real number.
         assert_eq!(lex("1..5"), [Tok::Int(1), Tok::DotDot, Tok::Int(5)]);
-        assert_eq!(lex("16#FFFF_FFFF_FFFF_FFFF"), [Tok::Int(-1)]);
+        assert_eq!(
+            lex("9223372036854775807 18446744073709551615 16#8000_0000_0000_0000"),
+            [Tok::Int(i64::MAX), Tok::Big(u64::MAX), Tok::Big(1 << 63)]
+        );
+        assert!(tokens("18446744073709551616", "t").is_err());
         assert!(tokens("7#12", "t").is_err());
     }
 
@@ -577,18 +631,34 @@ mod tests {
     fn durations_strings_and_typed_literals() {
         assert_eq!(
             lex("T#1h2m3s4ms TIME#500ms t#1.5s T#-250ms T#1d"),
-            [
-                Tok::Time(3_723_004),
-                Tok::Time(500),
-                Tok::Time(1500),
-                Tok::Time(-250),
-                Tok::Time(86_400_000)
-            ]
+            [3_723_004, 500, 1500, -250, 86_400_000].map(|ms| Tok::Time(Value::Time(ms)))
         );
+        // Nanoseconds are an LTIME's: what is said to be one, or has a part of a millisecond.
+        assert_eq!(
+            lex("LT#1ms T#5ns LTIME#1s_2us3ns T#1.5us T#-1500us"),
+            [1_000_000, 5, 1_000_002_003, 1500, -1_500_000].map(|ns| Tok::Time(Value::LTime(ns)))
+        );
+        assert!(tokens("LT#300000d", "t").is_err());
         assert_eq!(
             lex("'it$'s' 'a$Nb'"),
             [Tok::Str("it's".into()), Tok::Str("a\nb".into())]
         );
+        assert_eq!(
+            lex(r#"'$41$P${1F579}b' "$0041$2211${9}$42""#),
+            [
+                Tok::Str("A\u{c}\u{1F579}b".into()),
+                Tok::Wide("A\u{2211}\tB".into())
+            ]
+        );
+        for (bad, why) in [
+            ("'$4g'", "$ takes two hex digits"),
+            ("'${41'", "${ takes hex digits and a }"),
+            ("'${110000}'", "no character has the code 110000"),
+            ("'$z'", "unknown $ escape"),
+        ] {
+            let error = tokens(bad, "t").unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+        }
         assert_eq!(
             lex("INT#5 real#1.5 BOOL#TRUE"),
             [
@@ -621,7 +691,7 @@ mod tests {
                 "TOD#07:05:00",
                 "DT#2026-12-16-14:30:00",
                 "DT#2026-12-16-14:30:00",
-                "DT#1970-01-01-00:00:00"
+                "LDT#1970-01-01-00:00:00"
             ]
         );
         // A - after the last digit is a subtraction, a . or a ) what follows.

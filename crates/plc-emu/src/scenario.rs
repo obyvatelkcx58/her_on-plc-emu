@@ -62,6 +62,9 @@
 //! time `slow` changes nothing, as a device answers at once there, and each request to a silent
 //! device still takes the `timeout` of the host's time: a short one keeps the scenario quick.
 //!
+//! **ASSERT.** A step in which an `ASSERT` of the site's programs fails fails too, with where
+//! the `ASSERT` is and what it found; one that fails before the first step fails that.
+//!
 //! **Time.** In real time (`time = "real"`, the default) the site runs as `plc-emu run` runs it:
 //! `wait = "2s"` takes two seconds, and a step can fail on a host too busy to scan on time. In
 //! simulated time (`time = "simulated"`) nothing scans by itself: `wait` and `within` move the
@@ -962,6 +965,12 @@ pub async fn run_in(path: &Path, time: Option<Time>) -> Result<Outcome> {
         name: name.clone(),
         ..Outcome::default()
     };
+    // The ASSERTs of the programs that failed before a step ends fail it.
+    let asserted = || {
+        let runtime = running.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        (runtime.asserts.count, runtime.asserts.last.clone())
+    };
+    let mut asserts = 0;
     for (number, step) in file.steps.iter().enumerate() {
         let started = Instant::now();
         let device = step
@@ -972,10 +981,18 @@ pub async fn run_in(path: &Path, time: Option<Time>) -> Result<Outcome> {
             .name
             .clone()
             .unwrap_or_else(|| format!("step {}", number + 1));
-        let failures = match run.step(step, &device).await {
+        let mut failures = match run.step(step, &device).await {
             Ok(failures) => failures,
             Err(error) => vec![format!("{error:#}")],
         };
+        let (count, last) = asserted();
+        if let Some(last) = last.filter(|_| count > asserts) {
+            failures.push(match count - asserts {
+                1 => last,
+                more => format!("{more} times an ASSERT failed, the last: {last}"),
+            });
+        }
+        asserts = count;
         if failures.is_empty() {
             println!("  ok      {label}");
             outcome.passed += 1;

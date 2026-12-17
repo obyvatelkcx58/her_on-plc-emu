@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-17
+
+### Added
+
+- `ASSERT(condition)`, of the fourth edition of IEC 61131-3. A scenario step in which an `ASSERT` of a program fails fails too, with where the `ASSERT` is and what it found, so a program that checks a library's blocks with `ASSERT` is a test of the library. Outside a test a failed `ASSERT` goes to the event log the first time it fails, and the program goes on. See "Scenario tests" in the README.
+- `MUTEX`, and the methods of `SEMA`, of the fourth edition: `LOCK`, `UNLOCK` and `TRYLOCK` of a mutex, which its owner may take again, `ACQUIRE`, `RELEASE` and `TRY_ACQUIRE` of a semaphore, and the functions `MUTEX_LOCK(m)`, `SEMA_RELEASE(s)` and the like. No task interrupts a program that holds a mutex. `LOCK` and `ACQUIRE`, which would wait, stop the program with an error instead. See "Tasks" in the README.
+- Properties: `PROPERTY_GET` and `PROPERTY_SET`, read and written as a variable of their block, `tank.Level`.
+- The UTF-8 strings of the fourth edition: `USTRING` and `UCHAR`, with their literals `U#'...'` and `USTRING#'...'`, and `LEN_CODE_UNIT`. Strings of a length, `STRING[20]`, and `LEN_MAX`.
+- The bytes of a string and the string of bytes: `STRING_TO_ARRAY_OF_BYTE`, `WSTRING_TO_ARRAY_OF_BYTE`, `USTRING_TO_ARRAY_OF_BYTE` and `ARRAY_OF_BYTE_TO_STRING` and its kin.
+- Sequential function charts written in a program file: `INITIAL_STEP`, `STEP`, `TRANSITION` with `PRIORITY`, and `ACTION`, with every qualifier, run as those of PLCopen XML are. See "Sequential function chart" in the README.
+- Inputs of `R_EDGE` and `F_EDGE`. Before, the words were read and the input was its value.
+- The typed counters and timers, `CTU_DINT`, `CTD_ULINT`, `CTUD_LINT`, `TON_LTIME` and the like, and the long names of the parameters of the standard blocks: `RESET`, `LOAD`, `SET1`, `RESET1`.
+- The order of bytes, `TO_BIG_ENDIAN`, `FROM_BIG_ENDIAN`, `BIG_ENDIAN_TO_DINT` and the same of `LITTLE_ENDIAN`; `IS_VALID` and `IS_VALID_BCD`; the typed functions, `ADD_INT`, `LREAL_TRUNC_DINT`, `TRUNC_INT` and the like.
+- Types that name values of an integer, `Colors : DWORD (Red := 16#FF0000)`; enumerations with an initial value, `Mode : (Off, Slow, Fast) := Slow`, or with the integer type of their values after them, `(Off, On) DINT`; and the initial value of a type, which its variables start with: `Level : INT := 5`.
+- `NAMESPACE INTERNAL`, whose names are for the namespace around it alone; the address of a member in its structure, `AT %B2`, which is read and left out; `NOT Q => b`, an output's opposite; `[N(7)]` with a constant `N`.
+
+### Changed
+
+- **`LTIME`, `LTOD` and `LDT` count nanoseconds, as the standard has it.** Before, they were `TIME`, `TOD` and `DT`, to the millisecond. So `LTIME_TO_LINT` gives nanoseconds, `GET /api/devices/{name}/variables` shows an `LTIME` as `LT#5000000000ns`, and an `LTIME` at a direct address (`AT %ML0`) holds nanoseconds in its four registers.
+- **`ULINT` and `LWORD` reach 2^64 - 1.** Before, a 64-bit value was computed with a sign. The REST API shows one above 2^63 as a number, and the `retain` file keeps it.
+- A string keeps at most 32767 characters, and a `STRING[20]` 20. Before, it had no length.
+- A variable of a type that has an initial value starts with it. Before, the type's initial value was left out.
+
 ## [0.10.0] - 2026-12-16
 
 ### Added

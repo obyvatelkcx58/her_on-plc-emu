@@ -14,17 +14,26 @@ pub enum Value {
     Bool(bool),
     /// Any integer or bit string, `SINT` to `ULINT` and `BYTE` to `LWORD`.
     Int(i64),
+    /// A `ULINT` or an `LWORD` above `i64::MAX`, for which `Int` has no room. One that `Int` has
+    /// room for is never a `Big`.
+    Big(u64),
     /// `REAL` or `LREAL`.
     Real(f64),
     /// `TIME`, in milliseconds.
     Time(i64),
+    /// `LTIME`, in nanoseconds.
+    LTime(i64),
     /// `DATE`: the milliseconds from the start of 1970 to its midnight.
     Date(i64),
     /// `TIME_OF_DAY`: the milliseconds since midnight.
     Tod(i64),
+    /// `LTIME_OF_DAY`: the nanoseconds since midnight.
+    LTod(i64),
     /// `DATE_AND_TIME`: the milliseconds since the start of 1970.
     Dt(i64),
-    /// `STRING`.
+    /// `LDATE_AND_TIME`: the nanoseconds since the start of 1970.
+    LDt(i64),
+    /// `STRING` and its kin.
     Str(String),
     /// An array, its elements in order.
     Array(Vec<Value>),
@@ -80,6 +89,73 @@ pub(crate) fn round(x: f64) -> i64 {
 
 /// The milliseconds of a day.
 pub(crate) const DAY_MS: i64 = 86_400_000;
+/// The nanoseconds of a millisecond.
+pub(crate) const MS_NS: i64 = 1_000_000;
+/// The nanoseconds of a second.
+pub(crate) const SECOND_NS: i64 = 1_000_000_000;
+
+/// An integer of 64 bits without a sign, as a value.
+pub(crate) fn unsigned(n: u64) -> Value {
+    i64::try_from(n).map_or(Value::Big(n), Value::Int)
+}
+
+/// `n` as a value: what has no room in 64 bits wraps around.
+pub(crate) fn whole(n: i128) -> Value {
+    i64::try_from(n).map_or_else(|_| unsigned(n as u64), Value::Int)
+}
+
+/// `n` as an integer of so many bits holds it, as a value: what does not fit wraps around.
+pub(crate) fn fit(n: i64, bits: u8, signed: bool) -> Value {
+    match (bits, signed) {
+        (64, false) => unsigned(n as u64),
+        _ => Value::Int(wrap(n, bits, signed)),
+    }
+}
+
+/// The integer nearest to a real number, halves away from zero; what is not a number is 0.
+pub(crate) fn nearest(x: f64) -> Value {
+    if x >= i64::MAX as f64 {
+        unsigned(x.round() as u64)
+    } else {
+        Value::Int(round(x))
+    }
+}
+
+/// What a value of time counts: the length of a span, the time to a date, the time since
+/// midnight, or the time since the start of 1970.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clock {
+    Span,
+    Date,
+    Tod,
+    Moment,
+}
+
+/// The value of time of so many nanoseconds, kept in them or in milliseconds: a span comes to
+/// the nearest one, and of a moment the rest is dropped.
+fn timed(clock: Clock, ns: i128, long: bool) -> Result<Value, String> {
+    let (ms, day) = (i128::from(MS_NS), i128::from(DAY_MS) * i128::from(MS_NS));
+    let count = match clock {
+        Clock::Span if long => ns,
+        Clock::Span => (ns + ms / 2 * ns.signum()) / ms,
+        Clock::Date => ns.div_euclid(day) * i128::from(DAY_MS),
+        Clock::Tod if long => ns.rem_euclid(day),
+        Clock::Tod => ns.rem_euclid(day) / ms,
+        Clock::Moment if long => ns,
+        Clock::Moment => ns.div_euclid(ms),
+    };
+    let count = i64::try_from(count)
+        .map_err(|_| "a time too long for nanoseconds: they reach some 292 years".to_string())?;
+    Ok(match (clock, long) {
+        (Clock::Span, true) => Value::LTime(count),
+        (Clock::Span, false) => Value::Time(count),
+        (Clock::Date, _) => Value::Date(count),
+        (Clock::Tod, true) => Value::LTod(count),
+        (Clock::Tod, false) => Value::Tod(count),
+        (Clock::Moment, true) => Value::LDt(count),
+        (Clock::Moment, false) => Value::Dt(count),
+    })
+}
 
 /// The milliseconds from the start of 1970 to the midnight of a day of the calendar, if there
 /// is such a day.
@@ -155,44 +231,61 @@ fn parse_date(text: &str) -> Option<i64> {
     date_of(year, month, day)
 }
 
-/// `14:30:00` or `14:30:00.25` as the milliseconds since midnight.
+/// `14:30:00` or `14:30:00.25` as the nanoseconds since midnight.
 fn parse_tod(text: &str) -> Option<i64> {
     let mut parts = text.splitn(3, ':');
     let (hours, minutes, seconds) = (parts.next()?, parts.next()?, parts.next()?);
-    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit()) && !part.is_empty();
-    if !digits(hours) || !digits(minutes) || !digits(&seconds.replacen('.', "", 1)) {
+    let (seconds, rest) = seconds.split_once('.').unwrap_or((seconds, "0"));
+    let digits = |part: &&str| part.bytes().all(|b| b.is_ascii_digit()) && !part.is_empty();
+    if ![hours, minutes, seconds, rest].iter().all(digits) {
         return None;
     }
-    let (hours, minutes) = (hours.parse::<i64>().ok()?, minutes.parse::<i64>().ok()?);
-    let seconds = seconds.parse::<f64>().ok()?;
-    if hours > 23 || minutes > 59 || seconds >= 60.0 {
-        return None;
-    }
-    Some(hours * 3_600_000 + minutes * 60_000 + (seconds * 1000.0).round() as i64)
+    let number = |part: &str| part.parse::<i64>().ok();
+    let rest: String = rest.chars().chain(std::iter::repeat('0')).take(9).collect();
+    let ms = tod_of(number(hours)?, number(minutes)?, number(seconds)?, 0)?;
+    Some(ms * MS_NS + number(&rest)?)
 }
 
-/// `2026-12-16-14:30:00` as the milliseconds since the start of 1970.
-fn parse_dt(text: &str) -> Option<i64> {
+/// `2026-12-16-14:30:00` as the nanoseconds since the start of 1970.
+fn parse_dt(text: &str) -> Option<i128> {
     let (date, tod) = text.split_at_checked(text.rfind('-')?)?;
-    Some(parse_date(date)? + parse_tod(&tod[1..])?)
+    let date = i128::from(parse_date(date)?) * i128::from(MS_NS);
+    Some(date + i128::from(parse_tod(&tod[1..])?))
 }
 
 /// What comes after the `#` of a literal of dates, for the word before it: `D#2026-12-16`,
 /// `TOD#14:30:00`, `DT#2026-12-16-14:30:00`, and their long and `L` names. `None` when the
 /// word is not of dates; an error when what follows is no such date or time.
+///
+/// What has a part of a millisecond is of the `L` type, whichever the word is.
 pub fn date_literal(word: &str, text: &str) -> Option<Result<Value, String>> {
     let text = text.replace('_', "");
+    let long = word.starts_with('L');
+    let precise = |clock: Clock, ns: i128| {
+        timed(clock, ns, long || ns % i128::from(MS_NS) != 0).map_err(|e| format!("{text}: {e}"))
+    };
     let (value, like) = match word {
-        "D" | "DATE" | "LD" | "LDATE" => (parse_date(&text).map(Value::Date), "D#2026-12-16"),
-        "TOD" | "TIME_OF_DAY" | "LTOD" | "LTIME_OF_DAY" => {
-            (parse_tod(&text).map(Value::Tod), "TOD#14:30:00")
-        }
-        "DT" | "DATE_AND_TIME" | "LDT" | "LDATE_AND_TIME" => {
-            (parse_dt(&text).map(Value::Dt), "DT#2026-12-16-14:30:00")
-        }
+        "D" | "DATE" | "LD" | "LDATE" => (
+            parse_date(&text).map(|ms| Ok(Value::Date(ms))),
+            "D#2026-12-16",
+        ),
+        "TOD" | "TIME_OF_DAY" | "LTOD" | "LTIME_OF_DAY" => (
+            parse_tod(&text).map(|ns| precise(Clock::Tod, ns.into())),
+            "TOD#14:30:00",
+        ),
+        "DT" | "DATE_AND_TIME" | "LDT" | "LDATE_AND_TIME" => (
+            parse_dt(&text).map(|ns| precise(Clock::Moment, ns)),
+            "DT#2026-12-16-14:30:00",
+        ),
         _ => return None,
     };
-    Some(value.ok_or_else(|| format!("{word}#{text} is not a literal such as {like}")))
+    Some(value.unwrap_or_else(|| Err(format!("{word}#{text} is not a literal such as {like}"))))
+}
+
+/// A duration of so many nanoseconds as a literal has it: an `LTIME` where it is said to be one
+/// or has a part of a millisecond, or else a `TIME`.
+pub(crate) fn duration(ns: i128, long: bool) -> Result<Value, String> {
+    timed(Clock::Span, ns, long || ns % i128::from(MS_NS) != 0)
 }
 
 /// `n` as an integer of so many bits holds it: what does not fit wraps around.
@@ -214,12 +307,12 @@ impl Value {
     pub fn kind(&self) -> &'static str {
         match self {
             Value::Bool(_) => "a BOOL",
-            Value::Int(_) => "an integer",
+            Value::Int(_) | Value::Big(_) => "an integer",
             Value::Real(_) => "a real number",
-            Value::Time(_) => "a duration",
+            Value::Time(_) | Value::LTime(_) => "a duration",
             Value::Date(_) => "a date",
-            Value::Tod(_) => "a time of day",
-            Value::Dt(_) => "a date and time",
+            Value::Tod(_) | Value::LTod(_) => "a time of day",
+            Value::Dt(_) | Value::LDt(_) => "a date and time",
             Value::Str(_) => "a string",
             Value::Array(_) => "an array",
             Value::Record(_) => "a structure",
@@ -227,22 +320,33 @@ impl Value {
         }
     }
 
-    /// As a number: a `BOOL` is 0 or 1, a duration its milliseconds.
+    /// As a number: a `BOOL` is 0 or 1, a `TIME` its milliseconds, an `LTIME` its nanoseconds.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Value::Bool(b) => Some(f64::from(u8::from(*b))),
-            Value::Int(n) | Value::Time(n) => Some(*n as f64),
+            Value::Int(n) | Value::Time(n) | Value::LTime(n) => Some(*n as f64),
+            Value::Big(n) => Some(*n as f64),
             Value::Real(x) => Some(*x),
             _ => None,
         }
     }
 
-    /// As an integer: a real number is rounded.
+    /// As an integer: a real number is rounded, and what is above `i64::MAX` is that.
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Value::Bool(b) => Some(i64::from(*b)),
-            Value::Int(n) | Value::Time(n) => Some(*n),
+            Value::Int(n) | Value::Time(n) | Value::LTime(n) => Some(*n),
+            Value::Big(_) => Some(i64::MAX),
             Value::Real(x) => Some(round(*x)),
+            _ => None,
+        }
+    }
+
+    /// The 64 bits of an integer.
+    pub fn bits(&self) -> Option<u64> {
+        match self {
+            Value::Int(n) => Some(*n as u64),
+            Value::Big(n) => Some(*n),
             _ => None,
         }
     }
@@ -252,19 +356,48 @@ impl Value {
         match self {
             Value::Bool(b) => Some(*b),
             Value::Int(n) => Some(*n != 0),
+            Value::Big(_) => Some(true),
             _ => None,
         }
     }
+
+    /// What a value of time counts, how many of its units, and whether they are nanoseconds and
+    /// not milliseconds.
+    fn clock(&self) -> Option<(Clock, i64, bool)> {
+        Some(match self {
+            Value::Time(n) => (Clock::Span, *n, false),
+            Value::LTime(n) => (Clock::Span, *n, true),
+            Value::Date(n) => (Clock::Date, *n, false),
+            Value::Tod(n) => (Clock::Tod, *n, false),
+            Value::LTod(n) => (Clock::Tod, *n, true),
+            Value::Dt(n) => (Clock::Moment, *n, false),
+            Value::LDt(n) => (Clock::Moment, *n, true),
+            _ => return None,
+        })
+    }
+
+    /// What a value of time counts, and how many nanoseconds.
+    fn span(&self) -> Option<(Clock, i128)> {
+        let (clock, n, long) = self.clock()?;
+        let unit = if long { 1 } else { MS_NS };
+        Some((clock, i128::from(n) * i128::from(unit)))
+    }
 }
 
-/// `14:30:00`, with the milliseconds when there are some.
-fn write_tod(f: &mut fmt::Formatter<'_>, ms: i64) -> fmt::Result {
-    let [hours, minutes, seconds, rest] = tod_parts(ms);
+/// `14:30:00`, and the rest of the second when there is one, in so many digits.
+fn write_tod(f: &mut fmt::Formatter<'_>, ms: i64, rest: i64, digits: usize) -> fmt::Result {
+    let [hours, minutes, seconds, _] = tod_parts(ms);
     write!(f, "{hours:02}:{minutes:02}:{seconds:02}")?;
     match rest {
         0 => Ok(()),
-        rest => write!(f, ".{rest:03}"),
+        rest => write!(f, ".{rest:0digits$}"),
     }
+}
+
+/// `2026-12-16`, the day `ms` from the start of 1970 falls on.
+fn write_date(f: &mut fmt::Formatter<'_>, ms: i64) -> fmt::Result {
+    let [year, month, day] = date_parts(ms);
+    write!(f, "{year:04}-{month:02}-{day:02}")
 }
 
 impl fmt::Display for Value {
@@ -283,20 +416,34 @@ impl fmt::Display for Value {
             Value::Bool(true) => f.write_str("TRUE"),
             Value::Bool(false) => f.write_str("FALSE"),
             Value::Int(n) => write!(f, "{n}"),
+            Value::Big(n) => write!(f, "{n}"),
             Value::Real(x) => write!(f, "{x}"),
             Value::Time(ms) => write!(f, "T#{ms}ms"),
+            Value::LTime(ns) => write!(f, "LT#{ns}ns"),
             Value::Date(ms) => {
-                let (year, month, day) = civil_from_days(ms.div_euclid(DAY_MS));
-                write!(f, "D#{year:04}-{month:02}-{day:02}")
+                f.write_str("D#")?;
+                write_date(f, *ms)
             }
             Value::Tod(ms) => {
                 f.write_str("TOD#")?;
-                write_tod(f, *ms)
+                write_tod(f, *ms, ms % 1000, 3)
+            }
+            Value::LTod(ns) => {
+                f.write_str("LTOD#")?;
+                write_tod(f, ns / MS_NS, ns % SECOND_NS, 9)
             }
             Value::Dt(ms) => {
-                let (year, month, day) = civil_from_days(ms.div_euclid(DAY_MS));
-                write!(f, "DT#{year:04}-{month:02}-{day:02}-")?;
-                write_tod(f, ms.rem_euclid(DAY_MS))
+                f.write_str("DT#")?;
+                write_date(f, *ms)?;
+                f.write_str("-")?;
+                write_tod(f, ms.rem_euclid(DAY_MS), ms.rem_euclid(1000), 3)
+            }
+            Value::LDt(ns) => {
+                let ms = ns.div_euclid(MS_NS);
+                f.write_str("LDT#")?;
+                write_date(f, ms)?;
+                f.write_str("-")?;
+                write_tod(f, ms.rem_euclid(DAY_MS), ns.rem_euclid(SECOND_NS), 9)
             }
             Value::Str(s) => f.write_str(s),
             Value::Array(items) => list(f, items, "[", "]"),
@@ -304,6 +451,54 @@ impl fmt::Display for Value {
             Value::Ref(None) => f.write_str("NULL"),
             Value::Ref(Some(_)) => f.write_str("a reference"),
         }
+    }
+}
+
+/// The characters a string without a length has room for: what `LEN_MAX` says of it.
+pub(crate) const STRING_LIMIT: u32 = 32_767;
+
+/// The units the characters of a string are kept in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coding {
+    /// A byte each: `STRING`, `CHAR`.
+    Byte,
+    /// UTF-16: `WSTRING`, `WCHAR`.
+    Utf16,
+    /// UTF-8: `USTRING`, `UCHAR`.
+    Utf8,
+}
+
+/// How a string is kept. It does not make another type of it: any string goes into any other.
+#[derive(Debug, Clone, Copy)]
+pub struct Text {
+    /// The characters there is room for, where the declaration says: 80 in `STRING[80]`.
+    pub max: Option<u32>,
+    /// What they are kept in.
+    pub coding: Coding,
+}
+
+impl PartialEq for Text {
+    fn eq(&self, _: &Text) -> bool {
+        true
+    }
+}
+
+impl Text {
+    const fn of(coding: Coding) -> Text {
+        Text { max: None, coding }
+    }
+
+    /// `s` without the characters there is no room for.
+    fn cut(self, mut s: String) -> String {
+        let room = self.max.unwrap_or(STRING_LIMIT) as usize;
+        let end = (s.len() > room)
+            .then(|| s.char_indices().nth(room))
+            .flatten()
+            .map(|(end, _)| end);
+        if let Some(end) = end {
+            s.truncate(end);
+        }
+        s
     }
 }
 
@@ -325,16 +520,22 @@ pub enum Type {
     LReal,
     /// `TIME`.
     Time,
-    /// `DATE`.
+    /// `LTIME`.
+    LTime,
+    /// `DATE`, `LDATE`.
     Date,
     /// `TIME_OF_DAY`, `TOD`.
     Tod,
+    /// `LTIME_OF_DAY`, `LTOD`.
+    LTod,
     /// `DATE_AND_TIME`, `DT`.
     Dt,
-    /// `STRING`.
-    Str,
-    /// `CHAR`, `WCHAR`: a string of one character.
-    Char,
+    /// `LDATE_AND_TIME`, `LDT`.
+    LDt,
+    /// `STRING`, `WSTRING`, `USTRING`.
+    Str(Text),
+    /// `CHAR`, `WCHAR`, `UCHAR`: a string of one character.
+    Char(Text),
     /// `REF_TO type`, `POINTER TO type`.
     Ref(Box<Type>),
     /// `REFERENCE TO type`: a reference that is used as the variable it refers to.
@@ -409,6 +610,11 @@ impl Type {
         signed: false,
     };
 
+    /// `STRING`.
+    pub const STRING: Type = Type::Str(Text::of(Coding::Byte));
+    /// `CHAR`.
+    pub const CHAR: Type = Type::Char(Text::of(Coding::Byte));
+
     /// The elementary type of this name, in upper case.
     pub fn elementary(name: &str) -> Option<Type> {
         Some(match name {
@@ -423,12 +629,19 @@ impl Type {
             "ULINT" | "LWORD" => Type::ULINT,
             "REAL" => Type::Real,
             "LREAL" => Type::LReal,
-            "TIME" | "LTIME" => Type::Time,
+            "TIME" => Type::Time,
+            "LTIME" => Type::LTime,
             "DATE" | "LDATE" => Type::Date,
-            "TIME_OF_DAY" | "TOD" | "LTIME_OF_DAY" | "LTOD" => Type::Tod,
-            "DATE_AND_TIME" | "DT" | "LDATE_AND_TIME" | "LDT" => Type::Dt,
-            "STRING" | "WSTRING" => Type::Str,
-            "CHAR" | "WCHAR" => Type::Char,
+            "TIME_OF_DAY" | "TOD" => Type::Tod,
+            "LTIME_OF_DAY" | "LTOD" => Type::LTod,
+            "DATE_AND_TIME" | "DT" => Type::Dt,
+            "LDATE_AND_TIME" | "LDT" => Type::LDt,
+            "STRING" => Type::STRING,
+            "WSTRING" => Type::Str(Text::of(Coding::Utf16)),
+            "USTRING" => Type::Str(Text::of(Coding::Utf8)),
+            "CHAR" => Type::CHAR,
+            "WCHAR" => Type::Char(Text::of(Coding::Utf16)),
+            "UCHAR" => Type::Char(Text::of(Coding::Utf8)),
             _ => return None,
         })
     }
@@ -453,11 +666,25 @@ impl Type {
             Type::Real => "REAL".into(),
             Type::LReal => "LREAL".into(),
             Type::Time => "TIME".into(),
+            Type::LTime => "LTIME".into(),
             Type::Date => "DATE".into(),
             Type::Tod => "TIME_OF_DAY".into(),
+            Type::LTod => "LTIME_OF_DAY".into(),
             Type::Dt => "DATE_AND_TIME".into(),
-            Type::Str => "STRING".into(),
-            Type::Char => "CHAR".into(),
+            Type::LDt => "LDATE_AND_TIME".into(),
+            Type::Str(text) | Type::Char(text) => {
+                let letter = match text.coding {
+                    Coding::Byte => "",
+                    Coding::Utf16 => "W",
+                    Coding::Utf8 => "U",
+                };
+                let name = if matches!(self, Type::Str(_)) {
+                    "STRING"
+                } else {
+                    "CHAR"
+                };
+                format!("{letter}{name}")
+            }
             Type::Ref(to) => format!("REF_TO {}", to.name()),
             Type::Alias(to) => format!("REFERENCE TO {}", to.name()),
             Type::Interface(_) => "an interface".into(),
@@ -466,7 +693,7 @@ impl Type {
             Type::Struct(_) => "a structure".into(),
             Type::Enum(_) => "an enumeration".into(),
             Type::Fb(_) => "a function block".into(),
-            Type::StdFb(kind) => kind.name().into(),
+            Type::StdFb(kind) => kind.name(),
         }
     }
 
@@ -492,11 +719,14 @@ impl Type {
             Type::Int { .. } | Type::Enum(_) => Value::Int(0),
             Type::Real | Type::LReal => Value::Real(0.0),
             Type::Time => Value::Time(0),
+            Type::LTime => Value::LTime(0),
             Type::Date => Value::Date(0),
             Type::Tod => Value::Tod(0),
+            Type::LTod => Value::LTod(0),
             Type::Dt => Value::Dt(0),
-            Type::Str => Value::Str(String::new()),
-            Type::Char => Value::Str("\0".into()),
+            Type::LDt => Value::LDt(0),
+            Type::Str(_) => Value::Str(String::new()),
+            Type::Char(_) => Value::Str("\0".into()),
             Type::Ref(_) | Type::Alias(_) | Type::Interface(_) | Type::Open { .. } => {
                 Value::Ref(None)
             }
@@ -505,33 +735,46 @@ impl Type {
         }
     }
 
+    /// What a value of time of this type counts, and whether in nanoseconds.
+    fn clock(&self) -> Option<(Clock, bool)> {
+        Some(match self {
+            Type::Time => (Clock::Span, false),
+            Type::LTime => (Clock::Span, true),
+            Type::Date => (Clock::Date, false),
+            Type::Tod => (Clock::Tod, false),
+            Type::LTod => (Clock::Tod, true),
+            Type::Dt => (Clock::Moment, false),
+            Type::LDt => (Clock::Moment, true),
+            _ => return None,
+        })
+    }
+
     /// `value` as a variable of this type holds it. An integer wraps to the type's bits, a real
-    /// number going into an integer is rounded, a `REAL` keeps 32 bits of precision. Numbers,
-    /// conditions and durations go into one another; a date, a time of day, a string, an array
-    /// or a structure only into its like.
+    /// number going into an integer is rounded, a `REAL` keeps 32 bits of precision, a string
+    /// the characters it has room for. Numbers, conditions and durations go into one another; a
+    /// date, a time of day, a string, an array or a structure only into its like.
     pub fn coerce(&self, value: Value) -> Result<Value, String> {
         let mismatch = |value: &Value| format!("{} does not go into {}", value.kind(), self.name());
         Ok(match self {
-            Type::Bool => Value::Bool(match &value {
-                Value::Bool(b) => *b,
-                Value::Int(n) => *n != 0,
+            Type::Bool => match &value {
+                Value::Bool(_) => value,
+                Value::Int(_) | Value::Big(_) => Value::Bool(value != Value::Int(0)),
                 _ => return Err(mismatch(&value)),
-            }),
-            Type::Int { bits, signed } => {
-                let n = match &value {
-                    Value::Int(n) | Value::Time(n) => *n,
-                    Value::Bool(b) => i64::from(*b),
-                    Value::Real(x) => round(*x),
-                    _ => return Err(mismatch(&value)),
-                };
-                Value::Int(wrap(n, *bits, *signed))
-            }
-            Type::Enum(_) => Value::Int(match &value {
-                Value::Int(n) => *n,
-                Value::Bool(b) => i64::from(*b),
-                Value::Real(x) => round(*x),
+            },
+            Type::Int { bits, signed } => match &value {
+                Value::Int(n) | Value::Time(n) | Value::LTime(n) => fit(*n, *bits, *signed),
+                Value::Big(n) => fit(*n as i64, *bits, *signed),
+                Value::Bool(b) => Value::Int(i64::from(*b)),
+                Value::Real(x) if (*bits, *signed) == (64, false) && *x > 0.0 => nearest(*x),
+                Value::Real(x) => fit(round(*x), *bits, *signed),
                 _ => return Err(mismatch(&value)),
-            }),
+            },
+            Type::Enum(_) => match &value {
+                Value::Int(_) | Value::Big(_) => value,
+                Value::Bool(b) => Value::Int(i64::from(*b)),
+                Value::Real(x) => Value::Int(round(*x)),
+                _ => return Err(mismatch(&value)),
+            },
             Type::Real => match value.as_f64() {
                 Some(x) => Value::Real(f64::from(x as f32)),
                 None => return Err(mismatch(&value)),
@@ -540,28 +783,30 @@ impl Type {
                 Some(x) => Value::Real(x),
                 None => return Err(mismatch(&value)),
             },
-            Type::Time => Value::Time(match &value {
-                Value::Time(ms) | Value::Int(ms) => *ms,
-                Value::Real(x) => round(*x),
+            Type::Time => match &value {
+                Value::Time(_) => value,
+                Value::LTime(ns) => timed(Clock::Span, i128::from(*ns), false)?,
+                Value::Int(_) | Value::Real(_) => Value::Time(value.as_i64().unwrap_or(0)),
                 _ => return Err(mismatch(&value)),
-            }),
-            Type::Date => match value {
-                Value::Date(_) => value,
+            },
+            Type::LTime | Type::Date | Type::Tod | Type::LTod | Type::Dt | Type::LDt => {
+                match (self.clock(), value.span()) {
+                    (Some((clock, long)), Some((like, ns))) if clock == like => {
+                        timed(clock, ns, long)?
+                    }
+                    (Some((Clock::Span, _)), None)
+                        if matches!(value, Value::Int(_) | Value::Real(_)) =>
+                    {
+                        Value::LTime(value.as_i64().unwrap_or(0))
+                    }
+                    _ => return Err(mismatch(&value)),
+                }
+            }
+            Type::Str(text) => match value {
+                Value::Str(s) => Value::Str(text.cut(s)),
                 other => return Err(mismatch(&other)),
             },
-            Type::Tod => match value {
-                Value::Tod(_) => value,
-                other => return Err(mismatch(&other)),
-            },
-            Type::Dt => match value {
-                Value::Dt(_) => value,
-                other => return Err(mismatch(&other)),
-            },
-            Type::Str => match value {
-                Value::Str(_) => value,
-                other => return Err(mismatch(&other)),
-            },
-            Type::Char => match value {
+            Type::Char(_) => match value {
                 Value::Str(s) if s.chars().count() == 1 => Value::Str(s),
                 Value::Str(s) => return Err(format!("'{s}' is not one character")),
                 other => return Err(mismatch(&other)),
@@ -591,85 +836,110 @@ impl Type {
 /// besides, anything to a string and a string to a number.
 ///
 /// A date and a date and time are, as numbers, the seconds since the start of 1970, and a time
-/// of day is the milliseconds since midnight, as a duration is its milliseconds. A date and
-/// time gives its date and its time of day, a date the date and time of its midnight. A number
-/// gives the character of that code, a string its first one.
+/// of day is the milliseconds since midnight, as a duration is its milliseconds; the `L` types
+/// are their nanoseconds. A date and time gives its date and its time of day, a date the date
+/// and time of its midnight. A number gives the character of that code, a string its first one.
 pub fn convert(to: &Type, value: Value) -> Result<Value, String> {
     let number = matches!(
         to,
         Type::Int { .. } | Type::Real | Type::LReal | Type::Enum(_)
     );
+    let seconds = matches!(value, Value::Date(_) | Value::Dt(_));
     match (to, value) {
-        (Type::Str, Value::Str(s)) => Ok(Value::Str(s)),
-        (Type::Char, Value::Str(s)) => Ok(Value::Str(s.chars().next().unwrap_or('\0').into())),
-        (Type::Char, Value::Int(n)) => u32::try_from(n)
+        (Type::Char(_), Value::Str(s)) => Ok(Value::Str(s.chars().next().unwrap_or('\0').into())),
+        (Type::Char(_), Value::Int(n)) => u32::try_from(n)
             .ok()
             .and_then(char::from_u32)
             .map(|c| Value::Str(c.into()))
             .ok_or_else(|| format!("no character has the code {n}")),
-        (Type::Str, other) => Ok(Value::Str(other.to_string())),
-        (Type::Date, Value::Dt(ms)) => Ok(Value::Date(ms - ms.rem_euclid(DAY_MS))),
-        (Type::Tod, Value::Dt(ms) | Value::Time(ms)) => Ok(Value::Tod(ms.rem_euclid(DAY_MS))),
-        (Type::Dt, Value::Date(ms)) => Ok(Value::Dt(ms)),
-        (Type::Time, Value::Tod(ms)) => Ok(Value::Time(ms)),
-        (Type::Date | Type::Dt | Type::Tod, value @ (Value::Int(_) | Value::Real(_))) => {
-            let x = value.as_f64().unwrap_or(0.0);
-            Ok(match to {
-                Type::Tod => Value::Tod(round(x).rem_euclid(DAY_MS)),
-                Type::Dt => Value::Dt(round(x * 1000.0)),
-                _ => {
-                    let ms = round(x * 1000.0);
-                    Value::Date(ms - ms.rem_euclid(DAY_MS))
-                }
-            })
+        (Type::Str(_), other) if !matches!(other, Value::Str(_)) => {
+            to.coerce(Value::Str(other.to_string()))
         }
-        (to, Value::Tod(ms)) if number => to.coerce(Value::Int(ms)),
-        (Type::Int { .. } | Type::Enum(_), Value::Date(ms) | Value::Dt(ms)) => {
-            to.coerce(Value::Int(ms.div_euclid(1000)))
-        }
-        (to, Value::Date(ms) | Value::Dt(ms)) if number => {
-            to.coerce(Value::Real(ms as f64 / 1000.0))
-        }
-        (to @ (Type::Date | Type::Tod | Type::Dt), Value::Str(s)) => {
-            let text = s.trim().to_ascii_uppercase();
-            let (word, body) = match (text.split_once('#'), to) {
-                (Some((word, body)), _) => (word, body),
-                (None, Type::Date) => ("D", text.as_str()),
-                (None, Type::Tod) => ("TOD", text.as_str()),
-                (None, _) => ("DT", text.as_str()),
-            };
-            let parsed =
-                date_literal(word, body).ok_or_else(|| format!("'{s}' is not {}", to.name()))??;
-            to.coerce(parsed)
-        }
-        (to, Value::Str(s)) => {
-            let text = s.trim();
-            let parsed = match to {
-                Type::Bool => match text.to_ascii_uppercase().as_str() {
-                    "TRUE" | "1" => Some(Value::Bool(true)),
-                    "FALSE" | "0" => Some(Value::Bool(false)),
-                    _ => None,
-                },
-                Type::Int { .. } | Type::Enum(_) | Type::Time => text.parse().ok().map(Value::Int),
-                Type::Real | Type::LReal => text.parse().ok().map(Value::Real),
-                _ => None,
-            };
-            let parsed = parsed.ok_or_else(|| format!("'{s}' is not {}", to.name()))?;
-            to.coerce(parsed)
-        }
-        (to, other) => to.coerce(other),
+        (_, Value::Str(s)) if !matches!(to, Type::Str(_)) => parse(to, &s),
+        (_, value) => match (to.clock(), value.clock()) {
+            // A moment has a date and a time of day, a date a midnight, and a time of day is a
+            // span since one.
+            (Some((clock, long)), Some((from, ..)))
+                if matches!(
+                    (from, clock),
+                    (Clock::Moment, Clock::Date | Clock::Tod)
+                        | (Clock::Date, Clock::Moment)
+                        | (Clock::Span, Clock::Tod)
+                        | (Clock::Tod, Clock::Span)
+                ) =>
+            {
+                let ns = value.span().map_or(0, |(_, ns)| ns);
+                timed(clock, ns, long)
+            }
+            (None, Some((_, n, _)))
+                if number && seconds && !matches!(to, Type::Real | Type::LReal) =>
+            {
+                to.coerce(Value::Int(n.div_euclid(1000)))
+            }
+            (None, Some((_, n, _))) if number && seconds => {
+                to.coerce(Value::Real(n as f64 / 1000.0))
+            }
+            (None, Some((_, n, _))) if number => to.coerce(Value::Int(n)),
+            (Some((clock, long)), None) if clock != Clock::Span && value.as_f64().is_some() => {
+                let unit = match clock {
+                    Clock::Date | Clock::Moment if !long => 1000,
+                    _ => 1,
+                };
+                let count = match value {
+                    Value::Real(x) => i128::from(round(x * f64::from(unit))),
+                    _ => i128::from(value.as_i64().unwrap_or(0)) * i128::from(unit),
+                };
+                timed(
+                    clock,
+                    count * if long { 1 } else { i128::from(MS_NS) },
+                    long,
+                )
+            }
+            _ => to.coerce(value),
+        },
     }
+}
+
+/// The value of a type a text spells.
+fn parse(to: &Type, text: &str) -> Result<Value, String> {
+    let body = text.trim();
+    let upper = body.to_ascii_uppercase();
+    let parsed = match to {
+        Type::Date | Type::Tod | Type::LTod | Type::Dt | Type::LDt => {
+            let bare = match to {
+                Type::Date => "D",
+                Type::Tod => "TOD",
+                Type::LTod => "LTOD",
+                Type::Dt => "DT",
+                _ => "LDT",
+            };
+            let (word, rest) = upper.split_once('#').unwrap_or((bare, upper.as_str()));
+            date_literal(word, rest).transpose()?
+        }
+        Type::Bool => match upper.as_str() {
+            "TRUE" | "1" => Some(Value::Bool(true)),
+            "FALSE" | "0" => Some(Value::Bool(false)),
+            _ => None,
+        },
+        Type::Time | Type::LTime if upper.contains('#') => crate::lexer::time_literal(&upper),
+        Type::Int { .. } | Type::Enum(_) | Type::Time | Type::LTime => {
+            let signed = body.parse::<i64>().ok().map(Value::Int);
+            signed.or_else(|| body.parse::<u64>().ok().map(unsigned))
+        }
+        Type::Real | Type::LReal => body.parse().ok().map(Value::Real),
+        _ => None,
+    };
+    to.coerce(parsed.ok_or_else(|| format!("'{text}' is not {}", to.name()))?)
 }
 
 /// `left` against `right`: `None` when one of them is not a number (NaN). The error is `()`
 /// when the two cannot be compared at all.
 fn compare(left: &Value, right: &Value) -> Result<Option<Ordering>, ()> {
     match (left, right) {
-        (Value::Int(a), Value::Int(b))
-        | (Value::Time(a), Value::Time(b))
-        | (Value::Date(a), Value::Date(b))
-        | (Value::Tod(a), Value::Tod(b))
-        | (Value::Dt(a), Value::Dt(b)) => Ok(Some(a.cmp(b))),
+        (Value::Int(a), Value::Int(b)) | (Value::Time(a), Value::Time(b)) => Ok(Some(a.cmp(b))),
+        (Value::Big(a), Value::Big(b)) => Ok(Some(a.cmp(b))),
+        (Value::Big(_), Value::Int(_)) => Ok(Some(Ordering::Greater)),
+        (Value::Int(_), Value::Big(_)) => Ok(Some(Ordering::Less)),
         (Value::Bool(a), Value::Bool(b)) => Ok(Some(a.cmp(b))),
         (Value::Str(a), Value::Str(b)) => Ok(Some(a.cmp(b))),
         // Pointers into the same memory, or into the same array of the host's.
@@ -680,10 +950,85 @@ fn compare(left: &Value, right: &Value) -> Result<Option<Ordering>, ()> {
             }
             _ => Err(()),
         },
-        _ => match (left.as_f64(), right.as_f64()) {
-            (Some(a), Some(b)) => Ok(a.partial_cmp(&b)),
-            _ => Err(()),
+        _ => match (left.span(), right.span()) {
+            (Some((a, x)), Some((b, y))) if a == b => Ok(Some(x.cmp(&y))),
+            _ => match (left.as_f64(), right.as_f64()) {
+                (Some(a), Some(b)) => Ok(a.partial_cmp(&b)),
+                _ => Err(()),
+            },
         },
+    }
+}
+
+/// `a op b` of integers, exact in more than 64 bits before it comes back to them.
+fn wide(op: BinOp, a: i128, b: i128) -> Result<Value, String> {
+    Ok(whole(match op {
+        BinOp::Add => a + b,
+        BinOp::Sub => a - b,
+        BinOp::Mul => a.wrapping_mul(b),
+        BinOp::Div if b == 0 => return Err("division by zero".into()),
+        BinOp::Div => a / b,
+        _ if b == 0 => 0,
+        _ => a % b,
+    }))
+}
+
+/// An integer, exact.
+pub(crate) fn exact(value: &Value) -> Option<i128> {
+    match value {
+        Value::Int(n) => Some(i128::from(*n)),
+        Value::Big(n) => Some(i128::from(*n)),
+        _ => None,
+    }
+}
+
+/// `left op right` where one of them is a value of time; `None` when it makes no sense.
+///
+/// What has nanoseconds gives nanoseconds.
+fn time_math(op: BinOp, left: &Value, right: &Value) -> Option<Result<Value, String>> {
+    let by_zero = || Some(Err("division by zero".to_string()));
+    let long = |value: &Value| value.clock().is_some_and(|(_, _, long)| long);
+    match (left.span(), right.span()) {
+        (Some((a, x)), Some((b, y))) => match (a, op, b) {
+            (Clock::Span | Clock::Tod | Clock::Moment, BinOp::Add, Clock::Span) => {
+                Some(timed(a, x + y, long(left) || long(right)))
+            }
+            (Clock::Span | Clock::Tod | Clock::Moment, BinOp::Sub, Clock::Span) => {
+                Some(timed(a, x - y, long(left) || long(right)))
+            }
+            (Clock::Span, BinOp::Div, Clock::Span) if y == 0 => by_zero(),
+            (Clock::Span, BinOp::Div, Clock::Span) => Some(Ok(Value::Real(x as f64 / y as f64))),
+            (_, BinOp::Sub, _) if a == b => {
+                Some(timed(Clock::Span, x - y, long(left) || long(right)))
+            }
+            _ => None,
+        },
+        (Some(_), None) | (None, Some(_)) => {
+            let (span, factor) = match op {
+                BinOp::Mul if right.span().is_some() => (right, left),
+                BinOp::Mul | BinOp::Div if left.span().is_some() => (left, right),
+                _ => return None,
+            };
+            let (Clock::Span, n, long) = span.clock()? else {
+                return None;
+            };
+            if matches!(factor, Value::Bool(_)) {
+                return None;
+            }
+            let by = factor.as_f64()?;
+            let count = match (op, exact(factor)) {
+                (BinOp::Div, _) if by == 0.0 => return by_zero(),
+                (BinOp::Mul, Some(by)) => i128::from(n).wrapping_mul(by) as i64,
+                (BinOp::Mul, None) => round(n as f64 * by),
+                _ => round(n as f64 / by),
+            };
+            Some(Ok(if long {
+                Value::LTime(count)
+            } else {
+                Value::Time(count)
+            }))
+        }
+        (None, None) => None,
     }
 }
 
@@ -696,7 +1041,7 @@ fn compare(left: &Value, right: &Value) -> Result<Option<Ordering>, ()> {
 /// A date and time plus or minus a duration is a date and time, and a time of day one too, round
 /// midnight; the difference of two dates, two times of day or two dates and times is a duration.
 pub fn binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
-    use Value::{Bool, Date, Dt, Int, Real, Time, Tod};
+    use Value::{Big, Bool, Int, Real, Time};
     let bad = |left: &Value, right: &Value| {
         format!(
             "{} {} {} makes no sense",
@@ -707,48 +1052,34 @@ pub fn binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
     };
     Ok(match op {
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => match (&left, &right) {
-            (Int(a), Int(b)) => Int(match op {
-                BinOp::Add => a.wrapping_add(*b),
-                BinOp::Sub => a.wrapping_sub(*b),
-                BinOp::Mul => a.wrapping_mul(*b),
-                BinOp::Div if *b == 0 => return Err("division by zero".into()),
-                BinOp::Div => a.wrapping_div(*b),
-                _ if *b == 0 => 0,
-                _ => a.wrapping_rem(*b),
-            }),
-            (Time(a), Time(b)) => match op {
-                BinOp::Add => Time(a.wrapping_add(*b)),
-                BinOp::Sub => Time(a.wrapping_sub(*b)),
-                BinOp::Div if *b == 0 => return Err("division by zero".into()),
-                BinOp::Div => Real(*a as f64 / *b as f64),
-                _ => return Err(bad(&left, &right)),
-            },
-            (Dt(a), Time(b)) => match op {
-                BinOp::Add => Dt(a.wrapping_add(*b)),
-                BinOp::Sub => Dt(a.wrapping_sub(*b)),
-                _ => return Err(bad(&left, &right)),
-            },
-            (Tod(a), Time(b)) => match op {
-                BinOp::Add => Tod(a.wrapping_add(*b).rem_euclid(DAY_MS)),
-                BinOp::Sub => Tod(a.wrapping_sub(*b).rem_euclid(DAY_MS)),
-                _ => return Err(bad(&left, &right)),
-            },
-            (Date(a), Date(b)) | (Tod(a), Tod(b)) | (Dt(a), Dt(b)) if op == BinOp::Sub => {
-                Time(a.wrapping_sub(*b))
-            }
-            (Time(a), Int(_) | Real(_)) => {
-                let factor = right.as_f64().unwrap_or(0.0);
-                match op {
-                    BinOp::Mul => Time(round(*a as f64 * factor)),
-                    BinOp::Div if factor == 0.0 => return Err("division by zero".into()),
-                    BinOp::Div => Time(round(*a as f64 / factor)),
-                    _ => return Err(bad(&left, &right)),
+            (Int(a), Int(b)) => {
+                let narrow = match op {
+                    BinOp::Add => a.checked_add(*b),
+                    BinOp::Sub => a.checked_sub(*b),
+                    BinOp::Mul => a.checked_mul(*b),
+                    BinOp::Div => a.checked_div(*b),
+                    _ => a.checked_rem(*b),
+                };
+                match narrow {
+                    Some(n) => Int(n),
+                    None => return wide(op, i128::from(*a), i128::from(*b)),
                 }
             }
-            (Int(_) | Real(_), Time(b)) if op == BinOp::Mul => {
-                Time(round(left.as_f64().unwrap_or(0.0) * *b as f64))
+            (Time(a), Time(b)) if matches!(op, BinOp::Add | BinOp::Sub) => {
+                Time(if op == BinOp::Add {
+                    a.wrapping_add(*b)
+                } else {
+                    a.wrapping_sub(*b)
+                })
             }
-            (Int(_) | Real(_), Int(_) | Real(_)) => {
+            (Int(_) | Big(_), Int(_) | Big(_)) => {
+                return wide(
+                    op,
+                    exact(&left).unwrap_or_default(),
+                    exact(&right).unwrap_or_default(),
+                );
+            }
+            (Int(_) | Big(_) | Real(_), Int(_) | Big(_) | Real(_)) => {
                 let (a, b) = (left.as_f64().unwrap_or(0.0), right.as_f64().unwrap_or(0.0));
                 Real(match op {
                     BinOp::Add => a + b,
@@ -758,10 +1089,10 @@ pub fn binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
                     _ => a % b,
                 })
             }
-            _ => return Err(bad(&left, &right)),
+            _ => return time_math(op, &left, &right).unwrap_or_else(|| Err(bad(&left, &right))),
         },
         BinOp::Pow => match (&left, &right) {
-            (Int(_) | Real(_), Int(_) | Real(_)) => Real(
+            (Int(_) | Big(_) | Real(_), Int(_) | Big(_) | Real(_)) => Real(
                 left.as_f64()
                     .unwrap_or(0.0)
                     .powf(right.as_f64().unwrap_or(0.0)),
@@ -798,13 +1129,20 @@ pub fn binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
                 BinOp::Or => a | b,
                 _ => a ^ b,
             }),
-            _ => match (left.as_bool(), right.as_bool()) {
-                (Some(a), Some(b)) => Bool(match op {
-                    BinOp::And => a && b,
-                    BinOp::Or => a || b,
-                    _ => a != b,
+            _ => match (left.bits(), right.bits()) {
+                (Some(a), Some(b)) => unsigned(match op {
+                    BinOp::And => a & b,
+                    BinOp::Or => a | b,
+                    _ => a ^ b,
                 }),
-                _ => return Err(bad(&left, &right)),
+                _ => match (left.as_bool(), right.as_bool()) {
+                    (Some(a), Some(b)) => Bool(match op {
+                        BinOp::And => a && b,
+                        BinOp::Or => a || b,
+                        _ => a != b,
+                    }),
+                    _ => return Err(bad(&left, &right)),
+                },
             },
         },
     })
@@ -814,14 +1152,19 @@ pub fn binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
 /// sign, when the program tells, so that `NOT` of a `WORD` stays a `WORD`.
 pub fn unary(op: UnOp, value: Value, width: Option<(u8, bool)>) -> Result<Value, String> {
     match (op, value) {
-        (UnOp::Neg, Value::Int(n)) => Ok(Value::Int(n.wrapping_neg())),
+        (UnOp::Neg, Value::Int(n)) => Ok(n
+            .checked_neg()
+            .map_or_else(|| whole(-i128::from(n)), Value::Int)),
+        (UnOp::Neg, Value::Big(n)) => Ok(whole(-i128::from(n))),
         (UnOp::Neg, Value::Real(x)) => Ok(Value::Real(-x)),
         (UnOp::Neg, Value::Time(ms)) => Ok(Value::Time(ms.wrapping_neg())),
+        (UnOp::Neg, Value::LTime(ns)) => Ok(Value::LTime(ns.wrapping_neg())),
         (UnOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
-        (UnOp::Not, Value::Int(n)) => Ok(Value::Int(match width {
-            Some((bits, signed)) => wrap(!n, bits, signed),
-            None => !n,
-        })),
+        (UnOp::Not, Value::Int(n)) => Ok(match width {
+            Some((bits, signed)) => fit(!n, bits, signed),
+            None => Value::Int(!n),
+        }),
+        (UnOp::Not, Value::Big(n)) => Ok(unsigned(!n)),
         (UnOp::Neg, other) => Err(format!("- {} makes no sense", other.kind())),
         (UnOp::Not, other) => Err(format!("NOT {} makes no sense", other.kind())),
     }
@@ -1039,7 +1382,7 @@ mod tests {
             Ok(read("TOD", "01:00:00"))
         );
         assert_eq!(
-            convert(&Type::Str, dt.clone()),
+            convert(&Type::STRING, dt.clone()),
             Ok(Value::Str("DT#2026-12-16-14:30:00.500".into()))
         );
         assert_eq!(
@@ -1152,11 +1495,11 @@ mod tests {
     #[test]
     fn conversions() {
         assert_eq!(
-            convert(&Type::Str, Value::Int(42)),
+            convert(&Type::STRING, Value::Int(42)),
             Ok(Value::Str("42".into()))
         );
         assert_eq!(
-            convert(&Type::Str, Value::Bool(true)),
+            convert(&Type::STRING, Value::Bool(true)),
             Ok(Value::Str("TRUE".into()))
         );
         assert_eq!(
@@ -1170,5 +1513,54 @@ mod tests {
         assert!(convert(&Type::INT, Value::Str("x".into())).is_err());
         assert_eq!(convert(&Type::Time, Value::Int(250)), Ok(Value::Time(250)));
         assert_eq!(convert(&Type::DINT, Value::Time(250)), Ok(Value::Int(250)));
+    }
+
+    #[test]
+    fn ulint_above_2_63_and_ltime_in_nanoseconds() {
+        let top = Value::Big(u64::MAX);
+        assert_eq!(Type::ULINT.coerce(Value::Int(-1)), Ok(top.clone()));
+        assert_eq!(
+            binary(BinOp::Add, top.clone(), Value::Int(1)).and_then(|v| Type::ULINT.coerce(v)),
+            Ok(Value::Int(0))
+        );
+        assert_eq!(
+            binary(BinOp::Gt, top.clone(), Value::Int(i64::MAX)),
+            Ok(Value::Bool(true))
+        );
+        assert_eq!(
+            convert(&Type::STRING, top),
+            Ok(Value::Str(u64::MAX.to_string()))
+        );
+        assert_eq!(
+            convert(&Type::LTime, Value::Time(2)),
+            Ok(Value::LTime(2_000_000))
+        );
+        // A span comes to the nearest millisecond.
+        assert_eq!(
+            convert(&Type::Time, Value::LTime(2_499_999)),
+            Ok(Value::Time(2))
+        );
+        assert_eq!(
+            convert(&Type::Time, Value::LTime(2_500_000)),
+            Ok(Value::Time(3))
+        );
+        assert_eq!(Value::LTime(1_000_005).to_string(), "LT#1000005ns");
+    }
+
+    #[test]
+    fn a_string_of_a_length_keeps_so_many_characters() {
+        let four = Type::Str(Text {
+            max: Some(4),
+            coding: Coding::Utf8,
+        });
+        assert_eq!(
+            four.coerce(Value::Str("d\u{e9}j\u{e0} vu".into())),
+            Ok(Value::Str("d\u{e9}j\u{e0}".into()))
+        );
+        let long = "x".repeat(STRING_LIMIT as usize + 5);
+        let Ok(Value::Str(kept)) = Type::STRING.coerce(Value::Str(long)) else {
+            panic!()
+        };
+        assert_eq!(kept.len(), STRING_LIMIT as usize);
     }
 }

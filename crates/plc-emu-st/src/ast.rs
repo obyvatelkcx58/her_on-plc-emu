@@ -1,5 +1,7 @@
 //! The syntax tree of Structured Text, as [`crate::parse`] reads it. Names are in upper case.
 
+use std::fmt;
+
 use crate::{Direct, Pos, value::Value};
 
 /// A type as a declaration writes it.
@@ -8,6 +10,8 @@ pub enum TypeRef {
     /// A type by name: elementary (`INT`), or declared (a structure, an enumeration, a function
     /// block, a class, an interface); one of a namespace may be named in full, `PLANT.MOTOR`.
     Named(String, Pos),
+    /// `STRING[80]`: a string type by name, and the characters there is room for.
+    Sized(String, Box<Expr>, Pos),
     /// `ARRAY[low..high, ...] OF type`.
     Array(Vec<(Expr, Expr)>, Box<TypeRef>),
     /// `ARRAY[*, ...] OF type`: of so many dimensions, whatever their bounds.
@@ -51,8 +55,19 @@ pub struct VarDecl {
     pub init: Option<Init>,
     /// `AT %MW100`: where it is located.
     pub at: Option<At>,
+    /// `R_EDGE` or `F_EDGE`: the block sees the edge of this input, not its value.
+    pub edge: Option<Edge>,
     /// Where it is declared.
     pub pos: Pos,
+}
+
+/// The edge of an input that a block sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    /// `R_EDGE`: the rising one.
+    Rising,
+    /// `F_EDGE`: the falling one.
+    Falling,
 }
 
 /// Where a variable is located.
@@ -125,8 +140,28 @@ pub enum PouKind {
     Class,
     /// `INTERFACE`: methods without statements.
     Interface,
-    /// `METHOD` of a function block, a class or an interface.
+    /// `METHOD` of a function block, a class or an interface, or one side of a property.
     Method,
+}
+
+/// The sides of a property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// `PROPERTY_GET`: a method that gives its value.
+    Get,
+    /// `PROPERTY_SET`: a method that takes its value, as an input of the property's name.
+    Set,
+}
+
+impl Side {
+    /// The name a property's side is found by among the methods of its block: one no program
+    /// can write.
+    pub fn of(self, property: &str) -> String {
+        match self {
+            Side::Get => format!("GET {property}"),
+            Side::Set => format!("SET {property}"),
+        }
+    }
 }
 
 /// A name of a function block, a class or an interface, and where it stands.
@@ -174,6 +209,18 @@ pub struct Pou {
     pub is_abstract: bool,
     /// `OVERRIDE`: the method takes the place of one of the block or class extended.
     pub is_override: bool,
+    /// Which side of a property a method is, if it is one.
+    pub side: Option<Side>,
+}
+
+impl Pou {
+    /// What a method is found by among those of its block.
+    pub fn key(&self) -> String {
+        match self.side {
+            Some(side) => side.of(&self.name),
+            None => self.name.clone(),
+        }
+    }
 }
 
 /// A declared type.
@@ -194,10 +241,20 @@ pub struct TypeDecl {
 pub enum TypeKind {
     /// `STRUCT ... END_STRUCT`: its fields.
     Struct(Vec<VarDecl>),
-    /// `(A, B := 5, C)`: its values, each with the number it is given, if any.
-    Enum(Vec<(String, Option<Expr>)>),
-    /// Another name for a type.
-    Alias(TypeRef),
+    /// `(A, B := 5, C) UINT := B`.
+    Enum {
+        /// Its values, each with the number it is given, if any.
+        values: Vec<(String, Option<Expr>)>,
+        /// The integer type its values are kept in, if it says.
+        base: Option<TypeRef>,
+        /// The value a variable starts with, if it is not the first one.
+        default: Option<Expr>,
+    },
+    /// `DWORD (RED := 16#FF0000, GREEN := 16#FF00) := GREEN`: a type with names for some of its
+    /// values, and the value a variable starts with, if it is not the first one.
+    Named(TypeRef, Vec<(String, Expr)>, Option<Expr>),
+    /// Another name for a type, and the value its variables start with, if it says.
+    Alias(TypeRef, Option<Init>),
 }
 
 /// `TASK name(SINGLE := Start, INTERVAL := T#20ms, PRIORITY := 1);` of a configuration.
@@ -280,6 +337,11 @@ pub struct Unit {
     pub access: Vec<AccessPath>,
     /// `VAR_CONFIG` of its configuration.
     pub settings: Vec<Setting>,
+    /// The namespaces it declares `INTERNAL`, by their full names: what is in one is for the
+    /// namespace around it alone.
+    pub internal: Vec<String>,
+    /// The conditions of its `ASSERT`s as the source writes them, by where each `ASSERT` is.
+    pub asserts: Vec<(Pos, String)>,
 }
 
 /// A one-operand operator.
@@ -354,6 +416,8 @@ impl BinOp {
 pub enum Expr {
     /// A literal.
     Lit(Value, Pos),
+    /// `WORD#16#FF`: a literal of a type.
+    Typed(String, Value, Pos),
     /// A name: a variable, a constant, an enumeration value.
     Name(String, Pos),
     /// A direct address: `%MW100`.
@@ -382,6 +446,7 @@ impl Expr {
     pub fn pos(&self) -> Pos {
         match self {
             Expr::Lit(_, pos)
+            | Expr::Typed(_, _, pos)
             | Expr::Name(_, pos)
             | Expr::Direct(_, pos)
             | Expr::Member(_, _, pos)
@@ -396,13 +461,90 @@ impl Expr {
     }
 }
 
-/// An argument of a call: `expr`, `name := expr` or `name => variable`.
+/// The expression as the source would write it, with brackets round what is inside: what a
+/// failed `ASSERT` reports.
+impl fmt::Display for Expr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = |f: &mut fmt::Formatter<'_>, expr: &Expr| match expr {
+            Expr::Binary(..) => write!(f, "({expr})"),
+            _ => write!(f, "{expr}"),
+        };
+        let list = |f: &mut fmt::Formatter<'_>, items: &[String]| f.write_str(&items.join(", "));
+        match self {
+            Expr::Lit(Value::Str(text), _) => write!(f, "'{text}'"),
+            Expr::Lit(value, _) => write!(f, "{value}"),
+            Expr::Typed(ty, Value::Str(text), _) => write!(f, "{ty}#'{text}'"),
+            Expr::Typed(ty, value, _) => write!(f, "{ty}#{value}"),
+            Expr::Name(name, _) => f.write_str(name),
+            Expr::Direct(direct, _) => write!(f, "{direct}"),
+            Expr::EnumValue(ty, value, _) => write!(f, "{ty}#{value}"),
+            Expr::Member(base, name, _) => {
+                inner(f, base)?;
+                write!(f, ".{name}")
+            }
+            Expr::Part(base, width, index, _) => {
+                inner(f, base)?;
+                let size = match width {
+                    1 => 'X',
+                    8 => 'B',
+                    16 => 'W',
+                    _ => 'D',
+                };
+                write!(f, ".%{size}{index}")
+            }
+            Expr::Index(base, indices, _) => {
+                inner(f, base)?;
+                f.write_str("[")?;
+                list(f, &indices.iter().map(Expr::to_string).collect::<Vec<_>>())?;
+                f.write_str("]")
+            }
+            Expr::Deref(base, _) => {
+                inner(f, base)?;
+                f.write_str("^")
+            }
+            Expr::Unary(op, operand, _) => {
+                f.write_str(match op {
+                    UnOp::Neg => "-",
+                    UnOp::Not => "NOT ",
+                })?;
+                inner(f, operand)
+            }
+            Expr::Binary(op, left, right, _) => {
+                inner(f, left)?;
+                write!(f, " {} ", op.symbol())?;
+                inner(f, right)
+            }
+            Expr::Call(callee, args, _) => {
+                let args: Vec<String> = { args.iter() }
+                    .map(|arg| {
+                        let value = arg.value.as_ref().map(Expr::to_string).unwrap_or_default();
+                        match &arg.name {
+                            None => value,
+                            Some(name) if arg.output => {
+                                let not = if arg.negated { "NOT " } else { "" };
+                                format!("{not}{name} => {value}")
+                            }
+                            Some(name) => format!("{name} := {value}"),
+                        }
+                    })
+                    .collect();
+                write!(f, "{callee}(")?;
+                list(f, &args)?;
+                f.write_str(")")
+            }
+        }
+    }
+}
+
+/// An argument of a call: `expr`, `name := expr`, `name => variable` or `NOT name => variable`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Arg {
     /// The parameter's name, when the call gives it.
     pub name: Option<String>,
     /// `=>`: the parameter is an output.
     pub output: bool,
+    /// `NOT name => variable`: the variable takes the opposite of the output.
+    pub negated: bool,
     /// The value, or the variable an output goes to; an output may be left unconnected.
     pub value: Option<Expr>,
     /// Where it is.

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use crate::{
     Pos, ProgramInfo,
     ast::{Access, BinOp, PouKind, UnOp, VarClass},
-    builtins::{Builtin, StdFb},
+    builtins::{Builtin, Operation, StdFb},
     value::{Type, Value},
 };
 
@@ -37,6 +37,8 @@ pub(crate) struct Var {
     /// Its first cell, from that of what it is a variable of. Before the one of a `VAR_IN_OUT`
     /// is the cell that links it to its argument.
     pub offset: usize,
+    /// For an input of `R_EDGE` or `F_EDGE`, the variable that sees its edge.
+    pub edge: Option<u32>,
 }
 
 impl Var {
@@ -48,6 +50,12 @@ impl Var {
     /// Whether a cell before its value links it to its argument.
     pub fn is_linked(&self) -> bool {
         self.class == VarClass::InOut && !matches!(self.ty, Type::Open { .. })
+    }
+
+    /// Whether the emulator made it, for a chart or for an edge: no program can name it, and
+    /// it is not listed with the others.
+    pub fn is_hidden(&self) -> bool {
+        self.name.contains(' ')
     }
 }
 
@@ -88,6 +96,9 @@ pub(crate) struct Pou {
     pub namespace: String,
     /// How many cells its variables take.
     pub size: usize,
+    /// Its inputs of `R_EDGE` and `F_EDGE`: the cell of each, the first of the block that sees
+    /// its edge, and that block.
+    pub edges: Vec<(usize, usize, StdFb)>,
 }
 
 #[derive(Debug)]
@@ -314,6 +325,8 @@ pub(crate) enum Callee {
     Super(usize),
     /// A method of the object at a place or, without one, of the running one.
     Method(Option<Place>, Bound),
+    /// A method of the `MUTEX` or the `SEMA` at a place.
+    StdMethod(StdFb, Operation, Place),
 }
 
 /// Which method a call means.
@@ -346,7 +359,8 @@ pub(crate) struct Call {
     pub callee: Callee,
     pub inputs: Vec<(u32, Ir)>,
     pub in_outs: Vec<(u32, Place, Pass)>,
-    pub outputs: Vec<(u32, Place)>,
+    /// Each with whether the variable takes the opposite: `NOT Q => b`.
+    pub outputs: Vec<(u32, Place, bool)>,
     pub en: Option<Ir>,
     pub eno: Option<Place>,
     pub pos: Pos,
@@ -367,7 +381,24 @@ impl Call {
 }
 
 /// The values of a branch of CASE, as ranges, and its statements.
-pub(crate) type CaseBranch = (Vec<(i64, i64)>, Vec<Stmt>);
+pub(crate) type CaseBranch = (Vec<(i128, i128)>, Vec<Stmt>);
+
+/// An `ASSERT`.
+#[derive(Debug, Clone)]
+pub(crate) struct Assert {
+    pub check: Check,
+    /// The condition as the source writes it.
+    pub text: String,
+    pub file: String,
+    pub pos: Pos,
+}
+
+/// What an `ASSERT` checks: a comparison is kept apart, to show both sides when it fails.
+#[derive(Debug, Clone)]
+pub(crate) enum Check {
+    Holds(Ir),
+    Compare(BinOp, Ir, Ir),
+}
 
 #[derive(Debug, Clone)]
 pub(crate) enum Stmt {
@@ -389,10 +420,10 @@ pub(crate) enum Stmt {
     Exit,
     Continue,
     Return,
+    Assert(Box<Assert>),
 }
 
 impl Code {
-    /// How many cells a value of this type takes.
     /// The cell, from the first of a value of type `ty`, and the type of its member `field`, as
     /// another machine sees it: a field of a structure, or a public variable of a block that is
     /// its own.
@@ -410,14 +441,14 @@ impl Code {
                 seen.then(|| (var.offset, var.ty.clone()))
             }
             Type::StdFb(kind) => {
-                let fields = kind.fields();
-                let at = fields.iter().position(|known| known.name == field)?;
-                Some((at, fields[at].ty.clone()))
+                let at = kind.field(field)?;
+                Some((at, kind.fields()[at].ty.clone()))
             }
             _ => None,
         }
     }
 
+    /// How many cells a value of this type takes.
     pub fn size(&self, ty: &Type) -> usize {
         match ty {
             Type::Array { len, elem, .. } => len * self.size(elem),

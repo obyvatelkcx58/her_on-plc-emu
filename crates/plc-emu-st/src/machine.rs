@@ -66,6 +66,12 @@ pub trait Host {
         (trigger == Trigger::Rose).then(|| self.now_ms())
     }
 
+    /// Takes an `ASSERT` whose condition is false, where it is and what it says; the program
+    /// goes on. By default it is logged.
+    fn assertion(&mut self, failed: &Error) {
+        self.log(&failed.to_string());
+    }
+
     /// Takes the error that stopped program `program`, which had interrupted another: whether
     /// that one goes on. By default it does not, and stops with the error.
     fn faulted(&mut self, program: usize, error: &Error) -> bool {
@@ -340,7 +346,7 @@ impl Machine {
         }
         for program in &self.code.programs {
             for var in &self.code.pous[program.pou].vars {
-                if var.retain && var.is_own() {
+                if var.retain && var.is_own() && !var.is_hidden() {
                     let name = format!("{}.{}", program.info.name, var.label);
                     let at = self.home(var, program.at);
                     self.flatten(&name, &var.ty, at, None, 0, &mut out);
@@ -414,7 +420,7 @@ impl Machine {
             }
             Type::Fb(index) => {
                 for var in &self.code.pous[*index].vars {
-                    if var.is_own() {
+                    if var.is_own() && !var.is_hidden() {
                         let name = format!("{name}.{}", var.label);
                         let home = self.home(var, at);
                         let depth = depth + u32::from(home != at + var.offset);
@@ -524,7 +530,7 @@ impl Machine {
             }
             Type::Fb(index) => {
                 for var in &self.code.pous[*index].vars {
-                    if var.is_own() {
+                    if var.is_own() && !var.is_hidden() {
                         self.mark(
                             &format!("{name}.{}", var.label),
                             &var.ty,
@@ -565,7 +571,7 @@ impl Machine {
         }
         for program in &self.code.programs {
             for var in &self.code.pous[program.pou].vars {
-                if var.is_own() {
+                if var.is_own() && !var.is_hidden() {
                     let name = format!("{}.{}", program.info.name, var.label);
                     let at = self.home(var, program.at);
                     let targets = Some(&mut targets);
@@ -580,7 +586,7 @@ impl Machine {
                     self.flatten(&shared.label, &shared.place.ty, at, targets, 0, &mut out);
                     continue;
                 };
-                let word = self.cells.get(at).and_then(Value::as_i64).unwrap_or(0) as u64;
+                let word = self.cells.get(at).and_then(Value::bits).unwrap_or(0);
                 let bits = (word >> part.from) & ((1u64 << part.width) - 1);
                 let value = if part.width == 1 {
                     Value::Bool(bits == 1)
@@ -661,7 +667,7 @@ impl Machine {
                 self.find(&name, &field.ty, at + field.offset, wanted)
             }),
             Type::Fb(index) => { self.code.pous[*index].vars.iter() }
-                .filter(|var| var.is_own())
+                .filter(|var| var.is_own() && !var.is_hidden())
                 .find_map(|var| {
                     let name = format!("{name}.{}", var.label);
                     self.find(&name, &var.ty, self.home(var, at), wanted)
@@ -687,7 +693,7 @@ impl Machine {
         }
         for program in &self.code.programs {
             for var in &self.code.pous[program.pou].vars {
-                if found.is_none() && var.is_own() {
+                if found.is_none() && var.is_own() && !var.is_hidden() {
                     let name = format!("{}.{}", program.info.name, var.label);
                     found = self.find(&name, &var.ty, self.home(var, program.at), path);
                 }

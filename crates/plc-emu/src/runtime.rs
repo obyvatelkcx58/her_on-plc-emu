@@ -20,7 +20,7 @@
 //! The world reaches the devices' values the same way, as `DEVICE.NAME`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -101,16 +101,21 @@ fn tag_type(tag: &Tag) -> Type {
         DataType::Uint64 => Type::ULINT,
         DataType::Float32 => Type::Real,
         DataType::Float64 => Type::LReal,
-        DataType::String(_) => Type::Str,
+        DataType::String(_) => Type::STRING,
     }
 }
 
 fn to_value(ty: &Type, x: f64) -> Value {
     match ty {
         Type::Bool => Value::Bool(x != 0.0),
+        Type::Int {
+            bits: 64,
+            signed: false,
+        } if x >= 9_223_372_036_854_775_808.0 => Value::Big(x.round() as u64),
         Type::Int { .. } => Value::Int(x.round() as i64),
         Type::Real => Value::Real(f64::from(x as f32)),
         Type::Time => Value::Time(x.round() as i64),
+        Type::LTime => Value::LTime(x.round() as i64),
         _ => Value::Real(x),
     }
 }
@@ -284,7 +289,7 @@ fn direct_type(words: u16, bit: bool, declared: Option<&Type>) -> Result<(DataTy
                     signed: true,
                 },
             )
-            | (4, Type::Time) => DataType::Int64,
+            | (4, Type::Time | Type::LTime) => DataType::Int64,
             (
                 4,
                 Type::Int {
@@ -406,7 +411,7 @@ impl Resolver for Names<'_> {
         if let Some((_, value)) = self.consts.iter().find(|(known, _)| known == name) {
             let ty = match value {
                 Value::Int(_) => Type::UDINT,
-                Value::Str(_) => Type::Str,
+                Value::Str(_) => Type::STRING,
                 _ => Type::Bool,
             };
             let value = value.clone();
@@ -509,6 +514,18 @@ struct ScanHost<'a> {
     events: &'a EventLog,
     source: &'a str,
     interrupts: Option<Interrupts<'a>>,
+    asserts: &'a mut Asserts,
+}
+
+/// The `ASSERT`s of the site's programs that failed.
+#[derive(Debug, Default)]
+pub struct Asserts {
+    /// How many times one failed.
+    pub count: u64,
+    /// What the last one said, after the name of its device.
+    pub last: Option<String>,
+    /// Where those that failed are: each is logged the first time it fails.
+    seen: HashSet<String>,
 }
 
 /// What the programs of a scan need to interrupt one another: their tasks, and what the
@@ -651,6 +668,16 @@ impl Host for ScanHost<'_> {
 
     fn log(&mut self, text: &str) {
         self.events.push(self.source, "program", text);
+    }
+
+    fn assertion(&mut self, failed: &plc_emu_st::Error) {
+        let asserts = &mut *self.asserts;
+        asserts.count += 1;
+        asserts.last = Some(format!("{}: {failed}", self.source));
+        let at = format!("{} {}:{}", failed.file, failed.pos.line, failed.pos.col);
+        if asserts.seen.insert(format!("{} {at}", self.source)) {
+            self.events.push(self.source, "assert", failed.to_string());
+        }
     }
 
     fn idle(&mut self) -> f64 {
@@ -903,6 +930,8 @@ pub struct Runtime {
     started: Instant,
     /// What converting PLCopen files left out.
     pub warnings: Vec<String>,
+    /// The `ASSERT`s that failed.
+    pub asserts: Asserts,
 }
 
 impl Runtime {
@@ -1053,6 +1082,7 @@ impl Runtime {
             rng,
             started: Instant::now(),
             warnings: sources.warnings,
+            asserts: Asserts::default(),
         };
         runtime.cold_start_all();
         Ok(runtime)
@@ -1127,6 +1157,7 @@ impl Runtime {
             stations,
             directory,
             events,
+            asserts,
             ..
         } = self;
         let station = &mut stations[at];
@@ -1144,6 +1175,7 @@ impl Runtime {
             events,
             source: &station.config.name,
             interrupts: None,
+            asserts,
         };
         machine.start(&mut host);
     }
@@ -1179,6 +1211,7 @@ impl Runtime {
             world,
             directory,
             events,
+            asserts,
             ..
         } = self;
         let Some(world) = world.as_mut() else { return };
@@ -1208,6 +1241,7 @@ impl Runtime {
                 go_on: false,
                 faults: Vec::new(),
             }),
+            asserts,
         };
         let triggers = world.machine.triggers(&mut host);
         for (index, trigger) in triggers.into_iter().enumerate() {
@@ -1231,6 +1265,7 @@ impl Runtime {
             events,
             clock,
             rng,
+            asserts,
             ..
         } = self;
         let station = &mut stations[at];
@@ -1271,6 +1306,7 @@ impl Runtime {
                     go_on: station.config.on_fault == OnFault::Continue,
                     faults: Vec::new(),
                 }),
+                asserts,
             };
             let triggers = machine.triggers(&mut host);
             for (index, trigger) in triggers.into_iter().enumerate() {

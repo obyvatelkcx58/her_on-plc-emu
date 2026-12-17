@@ -99,9 +99,15 @@ impl Cell {
     fn of(value: &Value) -> Cell {
         match value {
             Value::Bool(flag) => Cell::Bits(u64::from(*flag)),
-            Value::Int(n) | Value::Time(n) | Value::Date(n) | Value::Tod(n) | Value::Dt(n) => {
-                Cell::Bits(*n as u64)
-            }
+            Value::Int(n)
+            | Value::Time(n)
+            | Value::Date(n)
+            | Value::Tod(n)
+            | Value::Dt(n)
+            | Value::LTime(n)
+            | Value::LTod(n)
+            | Value::LDt(n) => Cell::Bits(*n as u64),
+            Value::Big(n) => Cell::Bits(*n),
             Value::Real(x) => Cell::Bits(x.to_bits()),
             Value::Str(text) => Cell::Text(text.clone()),
             // Never: they come an element and a member at a time, and references stay home.
@@ -113,7 +119,13 @@ impl Cell {
     fn value(&self, like: &Value) -> Option<Value> {
         Some(match (self, like) {
             (Cell::Bits(bits), Value::Bool(_)) => Value::Bool(*bits != 0),
+            // A ULINT above 2^63 takes its own kind where it is stored.
             (Cell::Bits(bits), Value::Int(_)) => Value::Int(*bits as i64),
+            (Cell::Bits(bits), Value::Big(_)) if *bits > i64::MAX as u64 => Value::Big(*bits),
+            (Cell::Bits(bits), Value::Big(_)) => Value::Int(*bits as i64),
+            (Cell::Bits(bits), Value::LTime(_)) => Value::LTime(*bits as i64),
+            (Cell::Bits(bits), Value::LTod(_)) => Value::LTod(*bits as i64),
+            (Cell::Bits(bits), Value::LDt(_)) => Value::LDt(*bits as i64),
             (Cell::Bits(bits), Value::Time(_)) => Value::Time(*bits as i64),
             (Cell::Bits(bits), Value::Date(_)) => Value::Date(*bits as i64),
             (Cell::Bits(bits), Value::Tod(_)) => Value::Tod(*bits as i64),
