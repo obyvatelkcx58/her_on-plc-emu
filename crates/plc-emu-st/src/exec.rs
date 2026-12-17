@@ -154,7 +154,7 @@ pub(crate) struct Exec<'a> {
     budget: u64,
     depth: u32,
     here: Here,
-    /// What the resource has of its own that the program runs in: [`crate::code::Program::own`].
+    /// Where the resource's cells for [`Base::Own`] begin.
     pub own: usize,
     /// The program that runs, if one does.
     program: Option<usize>,
@@ -362,7 +362,6 @@ impl<'a> Exec<'a> {
     fn fixed_cell(&self, place: &Place) -> Option<usize> {
         let mut cell = match place.base {
             Base::Cell(Root::Global, offset) => offset,
-            Base::Cell(Root::Resource, offset) => self.own + offset,
             Base::Cell(Root::This, offset) => self.here.this + offset,
             Base::Cell(Root::Frame, offset) => self.here.frame + offset,
             _ => return None,
@@ -381,7 +380,6 @@ impl<'a> Exec<'a> {
         let pos = place.pos;
         let mut at = match &place.base {
             Base::Cell(Root::Global, offset) => at_cell(*offset),
-            Base::Cell(Root::Resource, offset) => at_cell(self.own + offset),
             Base::Cell(Root::This, offset) => at_cell(self.here.this + offset),
             Base::Cell(Root::Frame, offset) => at_cell(self.here.frame + offset),
             Base::Object => Located {
@@ -393,6 +391,10 @@ impl<'a> Exec<'a> {
                 class: None,
                 range: None,
             },
+            Base::Own(number) => {
+                let value = self.cells.get(self.own + number).cloned();
+                self.follow(&value.unwrap_or_default(), pos)?
+            }
             Base::Deref(ir) => {
                 let value = self.eval(ir)?;
                 self.follow(&value, pos)?

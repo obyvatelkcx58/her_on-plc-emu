@@ -184,8 +184,7 @@ pub(crate) struct Program {
     pub interrupts: Vec<usize>,
     /// The resource it runs in, if it runs in one.
     pub resource: Option<usize>,
-    /// The first of the cells in which that resource has a reference to each of its global
-    /// variables that others have too.
+    /// The first of that resource's cells for [`Base::Own`].
     pub own: usize,
 }
 
@@ -202,8 +201,6 @@ pub(crate) struct Shared {
 pub(crate) enum Root {
     /// The start of the memory.
     Global,
-    /// What the resource has of its own that the program runs in: [`Program::own`].
-    Resource,
     /// The program or the function block whose statements run, its methods' among them.
     This,
     /// The variables of the function or the method that runs.
@@ -216,6 +213,9 @@ pub(crate) enum Base {
     /// The object whose statements run: `THIS^`.
     Object,
     Ext(u32),
+    /// Of the global variables whose names several resources have, the one of this number of the
+    /// resource that the program runs in: each resource has cells that refer to its own.
+    Own(usize),
     /// What the reference that an expression gives refers to.
     Deref(Box<Ir>),
 }

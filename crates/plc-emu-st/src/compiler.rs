@@ -164,13 +164,15 @@ pub(crate) struct Compiler<'u, 'r> {
     resources: Vec<String>,
     /// The global variables of the resources by name: the resource and the number of each.
     resource_index: HashMap<String, Vec<(usize, u32)>>,
-    /// The names that more than one resource has a global variable of. Each resource has as many
-    /// cells, with a reference to its own.
+    /// The names that more than one resource has a global variable of.
     repeated: Vec<String>,
+    /// The first of the cells for [`Base::Own`]: as many for each resource as there are such
+    /// names.
+    owns: usize,
     /// The resource that the configuration says something of.
     within: Option<usize>,
-    /// What the code of each POU names of the global variables of resources, and the functions
-    /// that it calls.
+    /// What the code of each POU names of the global variables of resources, with the place where
+    /// it does; and the functions it calls and the blocks that are global variables.
     uses: Vec<(usize, String, Error)>,
     calls: HashSet<(usize, usize)>,
     /// The types that give names to values: [`Type::Enum`] and [`Declared::names`] have their
@@ -392,6 +394,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
             resources: Vec::new(),
             resource_index: HashMap::new(),
             repeated: Vec::new(),
+            owns: 0,
             within: None,
             uses: Vec::new(),
             calls: HashSet::new(),
@@ -1257,6 +1260,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                         expr,
                         file: self.file.clone(),
                         scope: self.scope.clone(),
+                        within: None,
                     });
                 }
                 let Some(edge) = decl.edge else {
@@ -1327,13 +1331,13 @@ impl<'u, 'r> Compiler<'u, 'r> {
         if decl.init.is_some() {
             return error(self, "its initial value is for VAR_GLOBAL to give".into());
         }
-        let of_resource = |found: &Vec<(usize, u32)>| found[0].1;
-        let slot = { self.global_index.get(&decl.name).copied() }.or_else(|| {
-            let of_resource = { self.resource_index.get(&decl.name) }.map(of_resource);
-            of_resource.filter(|_| self.current.is_some())
-        });
+        let of_resource = self.resource_index.get(&decl.name);
+        let of_resource = of_resource.filter(|_| self.within.is_none());
+        let slot = { self.global_index.get(&decl.name) }
+            .or(of_resource.map(|found| &found[0].1))
+            .copied();
         if let Some(slot) = slot {
-            self.used(&decl.name, decl.pos);
+            self.used(&decl.name, slot, decl.pos);
             let (ty, global) = (
                 self.resolve_type(&decl.ty)?,
                 &self.code.globals[slot as usize],
@@ -1941,7 +1945,13 @@ impl<'u, 'r> Compiler<'u, 'r> {
         let mut globals = std::mem::take(&mut self.code.globals);
         let size = self.place_vars(&mut globals, 0);
         self.code.globals = globals;
-        size
+        self.owns = size?;
+        Ok(self.own(Some(self.resources.len())))
+    }
+
+    /// The first of the cells for [`Base::Own`] that a resource has.
+    fn own(&self, resource: Option<usize>) -> usize {
+        self.owns + resource.unwrap_or(0) * self.repeated.len()
     }
 
     fn measure(&mut self, ty: &Type) -> Result<usize, Error> {
@@ -2097,6 +2107,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
         }
         let read_only = self.is_read_only(name);
         if let Some(&slot) = self.global_index.get(name) {
+            self.used(name, slot, pos);
             let mut found = Self::binding(&self.code.globals[slot as usize], Root::Global, pos);
             found.constant |= read_only;
             return Some(found);
@@ -2130,34 +2141,79 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 .find(|(of, _)| *of == within)
                 .map(|(_, slot)| own(*slot));
         }
-        let mut binding = own(found[0].1);
-        if let Some(place) = { self.repeated.iter() }.position(|known| known == name) {
+        let slot = found[0].1;
+        let mut binding = own(slot);
+        if let Some(number) = { self.repeated.iter() }.position(|known| known == name) {
             let alike = { found.iter() }.all(|(_, slot)| own(*slot).value == binding.value);
             binding.value = binding.value.filter(|_| alike);
             if self.current.is_none() && binding.value.is_none() {
                 return None;
             }
-            let ty = self.code.globals[found[0].1 as usize].ty.clone();
-            binding.place = Place::new(Base::Cell(Root::Resource, place), ty, pos);
-            binding.place.steps.push(Step::Through);
-            if let Type::Alias(to) = &binding.place.ty {
-                binding.place.ty = (**to).clone();
-                binding.place.steps.push(Step::Through);
-            }
+            // The steps of one that is elsewhere, or at an address, are for its own cells.
+            let ty = &self.code.globals[slot as usize].ty;
+            binding.place.base = Base::Own(number);
+            binding.place.steps = vec![Step::Through; usize::from(matches!(ty, Type::Alias(_)))];
         }
-        self.used(name, pos);
+        self.used(name, slot, pos);
         Some(binding)
     }
 
-    /// Notes that the code being compiled names a global variable of a resource.
-    fn used(&mut self, name: &str, pos: Pos) {
-        if let Some(current) = self.current
-            && self.resources.len() > 1
-            && self.resource_index.contains_key(name)
-        {
-            let problem = self.error(pos, name);
-            self.uses.push((current, name.to_owned(), problem));
+    /// Notes what the code being compiled names of the global variables, for
+    /// [`Compiler::check_uses`].
+    fn used(&mut self, name: &str, slot: u32, pos: Pos) {
+        let Some(current) = self.current.filter(|_| self.resources.len() > 1) else {
+            return;
+        };
+        let mut blocks = Vec::new();
+        blocks_in(&self.code, &self.code.globals[slot as usize].ty, &mut blocks);
+        { self.calls }.extend(blocks.into_iter().map(|block| (current, block)));
+        if self.resource_index.contains_key(name) {
+            let place = self.error(pos, "");
+            self.uses.push((current, name.to_owned(), place));
         }
+    }
+
+    /// The programs of a resource use its own global variables and those of the configuration, not
+    /// those of another resource. When there is one alone, a program outside of it may use them
+    /// too.
+    fn check_uses(&self) -> Result<(), Error> {
+        for program in { self.code.programs.iter() }.filter(|program| !program.is_block) {
+            let mut reached = HashSet::new();
+            let mut todo = vec![program.pou];
+            while let Some(pou) = todo.pop() {
+                if reached.insert(pou) {
+                    let found = &self.code.pous[pou];
+                    todo.extend(found.base.iter().chain(found.methods.values()));
+                    let calls = self.calls.iter().filter(|(by, _)| *by == pou);
+                    todo.extend(calls.map(|(_, called)| called));
+                    for var in &found.vars {
+                        blocks_in(&self.code, &var.ty, &mut todo);
+                    }
+                }
+            }
+            for (pou, name, place) in self.uses.iter().filter(|(pou, ..)| reached.contains(pou)) {
+                let found = &self.resource_index[name];
+                let is_there = match program.resource {
+                    Some(resource) => found.iter().any(|(of, _)| *of == resource),
+                    None => found.len() == 1,
+                };
+                if !is_there {
+                    let (of, slot) = found[0];
+                    let wrong = format!(
+                        "{} of {} is for the programs of that resource: {} runs {}",
+                        self.code.globals[slot as usize].label,
+                        self.resources[of],
+                        program.info.name,
+                        match program.resource {
+                            Some(resource) => format!("in {}", self.resources[resource]),
+                            None => "outside of it".to_owned(),
+                        }
+                    );
+                    return Err(Error::new(&place.file, place.pos, wrong));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The program instance that a path of the configuration names: of the resource it begins
@@ -2173,13 +2229,8 @@ impl<'u, 'r> Compiler<'u, 'r> {
 
     /// Why a name stands for nothing.
     fn unknown(&self, name: &str, pos: Pos) -> Error {
-        let is_in = |resource: &usize| {
-            let globals = self.resource_index.get(name).into_iter().flatten();
-            self.outside.contains_key(&(Some(*resource), name.to_owned()))
-                || globals.into_iter().any(|(of, _)| of == resource)
-        };
         let found: Vec<&str> = { 0..self.resources.len() }
-            .filter(is_in)
+            .filter(|resource| self.is_in(Some(*resource), name))
             .map(|resource| self.resources[resource].as_str())
             .collect();
         self.error(
@@ -2188,7 +2239,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 (Some(within), _) => format!("{} has no {name}", self.resources[within]),
                 (None, []) => format!("{name} is not declared"),
                 (None, found) => format!(
-                    "{name} is in {}: say which, as {}.{name}",
+                    "{name} is not the same in {}: say which, as {}.{name}",
                     found.join(" and in "),
                     found[0]
                 ),
@@ -2278,7 +2329,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     Object::Place(place, constant) => (place, constant),
                     Object::None => {
                         let name = dotted(base).unwrap_or_default();
-                        return Err(self.error(base.pos(), format!("{name} is not declared")));
+                        return Err(self.unknown(&name, base.pos()));
                     }
                 };
                 let itself = self.member(&mut place, field, *pos)?;
@@ -4588,30 +4639,28 @@ fn overlaps_in(code: &Code, ty: &Type, at: usize, out: &mut Vec<(usize, usize)>)
     }
 }
 
-/// A path of a configuration without the name of its resource or configuration in front.
-fn strip_resource(path: &Expr, resources: &[String], names: &dyn Fn(&str) -> bool) -> Expr {
+/// The first two names of a path.
+fn front(path: &Expr) -> Option<(&str, &str)> {
     match path {
-        Expr::Member(base, field, pos) => match &**base {
-            Expr::Name(name, _) if resources.contains(name) && !names(name) => {
-                Expr::Name(field.clone(), *pos)
-            }
-            _ => Expr::Member(
-                Box::new(strip_resource(base, resources, names)),
-                field.clone(),
-                *pos,
-            ),
+        Expr::Member(base, field, _) => match &**base {
+            Expr::Name(name, _) => Some((name, field)),
+            base => front(base),
         },
-        Expr::Index(base, indices, pos) => Expr::Index(
-            Box::new(strip_resource(base, resources, names)),
-            indices.clone(),
-            *pos,
-        ),
-        Expr::Part(base, width, index, pos) => Expr::Part(
-            Box::new(strip_resource(base, resources, names)),
-            *width,
-            *index,
-            *pos,
-        ),
+        Expr::Index(base, ..) | Expr::Part(base, ..) => front(base),
+        _ => None,
+    }
+}
+
+/// A path without the name in front.
+fn without_front(path: &Expr) -> Expr {
+    let rest = |base: &Expr| Box::new(without_front(base));
+    match path {
+        Expr::Member(base, field, pos) if matches!(**base, Expr::Name(..)) => {
+            Expr::Name(field.clone(), *pos)
+        }
+        Expr::Member(base, field, pos) => Expr::Member(rest(base), field.clone(), *pos),
+        Expr::Index(base, indices, pos) => Expr::Index(rest(base), indices.clone(), *pos),
+        Expr::Part(base, width, index, pos) => Expr::Part(rest(base), *width, *index, *pos),
         other => other.clone(),
     }
 }
@@ -4686,6 +4735,7 @@ pub(crate) fn compile(
     let global_links = c.compile_links()?;
 
     let memory = c.programs(units, globals)?;
+    c.check_uses()?;
     let mut cells = vec![Value::Bool(false); memory];
     for index in 0..c.code.globals.len() {
         let var = c.code.globals[index].clone();
@@ -4694,6 +4744,25 @@ pub(crate) fn compile(
             None => c.default_value(&var.ty, Pos::default())?,
         };
         c.code.spread(&var.ty, value, &mut cells, var.offset);
+    }
+    for (number, name) in c.repeated.iter().enumerate() {
+        for &(resource, slot) in &c.resource_index[name] {
+            let var = &c.code.globals[slot as usize];
+            let (to, range) = match var.ext {
+                Some(id) => (Address::Host(id, Vec::new()), (0, 1)),
+                None => {
+                    let range = (var.offset, var.offset + c.code.size(&var.ty));
+                    (Address::Cell(var.offset), range)
+                }
+            };
+            cells[c.own(Some(resource)) + number] = Value::Ref(Some(Box::new(Reference {
+                to,
+                call: 0,
+                class: None,
+                range,
+                bounds: Vec::new(),
+            })));
+        }
     }
     let instances = || c.code.programs.iter().filter(|program| !program.is_block);
     for program in instances() {
@@ -4736,10 +4805,12 @@ pub(crate) fn compile(
     fn fault(file: &str) -> impl Fn(Fault) -> Error + '_ {
         move |fault| Error::new(file, fault.pos, fault.message)
     }
-    for (link, file) in &global_links {
+    for (link, file, own) in &global_links {
+        exec.own = *own;
         exec.link(link, 0, 0).map_err(fault(file))?;
     }
     for program in { code.programs.iter() }.filter(|program| !program.is_block) {
+        exec.own = program.own;
         let file = &code.pous[program.pou].file;
         for link in &code.pous[program.pou].links {
             exec.link(link, program.at, program.at)
@@ -4887,6 +4958,12 @@ impl<'u> Compiler<'u, '_> {
         Ok(declared)
     }
 
+    /// The resource of this name; `None` is for what a configuration has outside of them.
+    fn resource(&self, name: &str) -> Option<usize> {
+        let known = |known: &String| known.eq_ignore_ascii_case(name);
+        self.resources.iter().position(known)
+    }
+
     /// Global variables: constants of one value first, since array bounds and initial values
     /// lean on them.
     fn declare_globals(
@@ -4894,25 +4971,57 @@ impl<'u> Compiler<'u, '_> {
         units: &[&'u Unit],
         overrides: &[(String, Value)],
     ) -> Result<(), Error> {
+        let mut blocks: Vec<(&'u Unit, Option<usize>, &'u VarBlock)> = Vec::new();
+        for unit in units {
+            blocks.extend(unit.globals.iter().map(|block| (*unit, None, block)));
+        }
+        for unit in units {
+            for found in &unit.resources {
+                if !found.name.is_empty() && self.resource(&found.name).is_none() {
+                    self.resources.push(found.name.clone());
+                }
+                let within = self.resource(&found.name);
+                blocks.extend(found.globals.iter().map(|block| (*unit, within, block)));
+            }
+        }
+        let mut first: HashMap<&str, Option<usize>> = HashMap::new();
+        for (_, within, block) in blocks.iter().filter(|(_, within, _)| within.is_some()) {
+            for decl in &block.vars {
+                if *first.entry(&decl.name).or_insert(*within) != *within
+                    && !self.repeated.contains(&decl.name)
+                {
+                    self.repeated.push(decl.name.clone());
+                }
+            }
+        }
         let mut overrides: HashMap<String, (Value, bool)> = overrides
             .iter()
             .map(|(name, value)| (name.to_uppercase(), (value.clone(), false)))
             .collect();
         for simple in [true, false] {
-            for unit in units {
+            for (unit, within, block) in &blocks {
                 self.file = unit.file.clone();
-                for block in &unit.globals {
-                    for decl in &block.vars {
-                        let is_simple = block.constant
-                            && matches!(&decl.ty, TypeRef::Named(name, _) if Type::elementary(name).is_some())
-                            && matches!(&decl.init, None | Some(Init::Value(_)));
-                        if is_simple == simple {
-                            self.declare_global(decl, block, &mut overrides)?;
-                        }
+                self.within = *within;
+                for decl in &block.vars {
+                    let is_simple = block.constant
+                        && matches!(&decl.ty, TypeRef::Named(name, _) if Type::elementary(name).is_some())
+                        && matches!(&decl.init, None | Some(Init::Value(_)));
+                    if is_simple == simple {
+                        self.declare_global(decl, block, &mut overrides)?;
                     }
                 }
             }
         }
+        for unit in units {
+            self.file = unit.file.clone();
+            for found in &unit.resources {
+                self.within = self.resource(&found.name);
+                for decl in found.externals.iter().flat_map(|block| &block.vars) {
+                    self.check_external(decl)?;
+                }
+            }
+        }
+        self.within = None;
         let mut unused: Vec<&str> = overrides
             .iter()
             .filter(|(_, (_, used))| !used)
@@ -4930,9 +5039,9 @@ impl<'u> Compiler<'u, '_> {
     }
 
     /// What the initial values of references refer to: those of the global variables, with
-    /// their files, and those of each POU into it, the ones of the blocks it extends and holds
-    /// among them.
-    fn compile_links(&mut self) -> Result<Vec<(Link, String)>, Error> {
+    /// their files and the first cell for [`Base::Own`] of their resource, and those of each POU
+    /// into it, the ones of the blocks it extends and holds among them.
+    fn compile_links(&mut self) -> Result<Vec<(Link, String, usize)>, Error> {
         let mut global = Vec::new();
         let count = self.code.pous.len();
         let mut own: Vec<Vec<Link>> = vec![Vec::new(); count];
@@ -4941,6 +5050,7 @@ impl<'u> Compiler<'u, '_> {
             self.file = link.file;
             self.scope = link.scope;
             self.current = link.owner;
+            self.within = link.within;
             let var = match link.owner {
                 Some(owner) => self.code.pous[owner].vars[link.slot as usize].clone(),
                 None => self.code.globals[link.slot as usize].clone(),
@@ -4952,7 +5062,7 @@ impl<'u> Compiler<'u, '_> {
                     this: None,
                     place,
                 };
-                global.push((made, self.file.clone()));
+                global.push((made, self.file.clone(), self.own(self.within)));
                 continue;
             };
             let kind = self.code.pous[owner].kind;
@@ -4968,17 +5078,23 @@ impl<'u> Compiler<'u, '_> {
             own[owner].push(made);
         }
         self.current = None;
+        self.within = None;
         self.scope = Scope::default();
         let mut done = vec![false; count];
         for index in 0..count {
             self.gather_links(index, &own, &temps, &mut done);
         }
         // Those in the function blocks of the global variables.
-        for var in &self.code.globals {
+        let of_resources = self.resource_index.values().flatten();
+        let of: HashMap<usize, usize> = { of_resources }
+            .map(|(resource, slot)| (*slot as usize, *resource))
+            .collect();
+        for (slot, var) in self.code.globals.iter().enumerate() {
             if var.is_own() {
+                let own = self.own(of.get(&slot).copied());
                 let mut nested = Vec::new();
                 self.code.links_in(&var.ty, var.offset, &mut nested);
-                global.extend(nested.into_iter().map(|link| (link, String::new())));
+                global.extend(nested.into_iter().map(|link| (link, String::new(), own)));
             }
         }
         Ok(global)
@@ -5053,12 +5169,24 @@ impl<'u> Compiler<'u, '_> {
             keeps: false,
             single,
             interrupts: Vec::new(),
+            resource: self.within,
+            own: self.own(self.within),
         }
     }
 
-    /// What a configuration says of the task of this name.
-    fn task(&mut self, units: &[&'u Unit], name: &str, pos: Pos) -> Result<TaskOf, Error> {
-        let mut tasks = units.iter().flat_map(|unit| &unit.tasks);
+    /// What a configuration says of the task of this name: one of the same resource, or one
+    /// outside of the resources.
+    fn task(
+        &mut self,
+        units: &[&'u Unit],
+        of: &'u Resource,
+        name: &str,
+        pos: Pos,
+    ) -> Result<TaskOf, Error> {
+        let others = units.iter().flat_map(|unit| &unit.resources).filter(|other| {
+            other.name.is_empty() || other.name.eq_ignore_ascii_case(&of.name)
+        });
+        let mut tasks = std::iter::once(of).chain(others).flat_map(|found| &found.tasks);
         let Some(task) = tasks.find(|known| known.name == name) else {
             return Err(self.error(pos, format!("there is no task {name}")));
         };
@@ -5146,10 +5274,32 @@ impl<'u> Compiler<'u, '_> {
     /// The program instances: of the configuration, or else one of every program. Their
     /// variables come after the global ones, from cell `at` on: the cells of the memory.
     fn programs(&mut self, units: &[&'u Unit], mut at: usize) -> Result<usize, Error> {
-        let mut programs = Vec::new();
-        for unit in units {
+        let mut programs: Vec<Program> = Vec::new();
+        let mut named: HashMap<String, HashSet<Option<usize>>> = HashMap::new();
+        for found in units.iter().flat_map(|unit| &unit.resources) {
+            for instance in &found.instances {
+                let name = instance.name.to_uppercase();
+                named.entry(name).or_default().insert(self.resource(&found.name));
+            }
+        }
+        let placed = units.iter().flat_map(|unit| {
+            let of_resource = |found: &'u Resource| found.instances.iter().map(move |at| (found, at));
+            { unit.resources.iter().flat_map(of_resource) }.map(|found| (*unit, found))
+        });
+        for (unit, (found, instance)) in placed {
             self.file = unit.file.clone();
-            for instance in &unit.instances {
+            self.within = self.resource(&found.name);
+            {
+                // Where resources have programs of the same name, theirs is in front of it.
+                let others = &named[&instance.name.to_uppercase()];
+                let name = match self.within.filter(|_| others.len() > 1) {
+                    Some(within) => format!("{}.{}", self.resources[within], instance.name),
+                    None => instance.name.clone(),
+                };
+                if programs.iter().any(|known| known.info.name.eq_ignore_ascii_case(&name)) {
+                    let problem = format!("the program {name} is declared twice");
+                    return Err(self.error(instance.pos, problem));
+                }
                 let Some(&pou) = self
                     .pou_index
                     .get(&instance.program)
@@ -5161,7 +5311,7 @@ impl<'u> Compiler<'u, '_> {
                     ));
                 };
                 let task = match &instance.task {
-                    Some(task) => self.task(units, task, instance.pos)?,
+                    Some(task) => self.task(units, found, task, instance.pos)?,
                     None => (None, None, None),
                 };
                 let home = Place::new(Base::Cell(Root::Global, at), Type::Fb(pou), instance.pos);
@@ -5171,16 +5321,17 @@ impl<'u> Compiler<'u, '_> {
                     &instance.args,
                     instance.pos,
                 )?;
-                let mut program = self.program(instance.name.clone(), pou, at, call, task);
+                let mut program = self.program(name.clone(), pou, at, call, task);
                 program.keeps = instance.retain == Some(true);
                 programs.push(program);
                 for (block, task) in &instance.blocks {
-                    let task = self.task(units, task, instance.pos)?;
-                    programs.push(self.task_block(&instance.name, pou, at, block, task)?);
+                    let task = self.task(units, found, task, instance.pos)?;
+                    programs.push(self.task_block(&name, pou, at, block, task)?);
                 }
                 at += self.code.pous[pou].size;
             }
         }
+        self.within = None;
         if programs.is_empty() {
             for pou in 0..self.code.pous.len() {
                 let found = &self.code.pous[pou];
@@ -5193,15 +5344,17 @@ impl<'u> Compiler<'u, '_> {
                 at += found.size;
             }
         }
-        // Of the programs due in a scan, the one of the highest priority runs first; those of
-        // the same priority, and after them those of none, in the order they are declared.
+        // Of the programs due in a scan, those of one resource after those of another, the one of
+        // the highest priority runs first; those of the same priority, and after them those of
+        // none, in the order they are declared.
         let rank = |program: &Program| program.info.priority.unwrap_or(i64::MAX);
-        programs.sort_by_key(rank);
+        programs.sort_by_key(|program| (program.resource, rank(program)));
         for index in 0..programs.len() {
             programs[index].interrupts = (0..programs.len())
                 .filter(|&other| {
                     let task = &programs[other];
-                    rank(task) < rank(&programs[index])
+                    task.resource == programs[index].resource
+                        && rank(task) < rank(&programs[index])
                         && (task.single.is_some() || task.info.interval_ms.is_some())
                 })
                 .collect();
@@ -5220,21 +5373,20 @@ impl<'u> Compiler<'u, '_> {
     ) -> Result<Vec<(Place, Value, String)>, Error> {
         self.outside = { self.code.programs.iter() }
             .filter(|program| !program.is_block)
-            .map(|program| (program.info.name.to_uppercase(), (program.at, program.pou)))
+            .map(|program| {
+                let name = program.info.name.to_uppercase();
+                let name = name.rsplit('.').next().unwrap_or_default().to_owned();
+                ((program.resource, name), (program.at, program.pou))
+            })
             .collect();
-        let resources: Vec<String> = units
-            .iter()
-            .flat_map(|unit| unit.resources.clone())
-            .collect();
+        let configurations: Vec<&String> =
+            { units.iter() }.flat_map(|unit| &unit.configurations).collect();
         let mut settings = Vec::new();
         let mut shared: Vec<Shared> = Vec::new();
         for unit in units {
             self.file = unit.file.clone();
             for setting in &unit.settings {
-                let named = |name: &str| {
-                    self.outside.contains_key(name) || self.global_index.contains_key(name)
-                };
-                let path = strip_resource(&setting.path, &resources, &named);
+                let path = self.enter(&setting.path, &configurations);
                 let (mut place, _) = self.place(&path)?;
                 let named_ty = match &setting.ty {
                     Some(ty) => Some(self.resolve_type(ty)?),
@@ -5330,14 +5482,12 @@ impl<'u> Compiler<'u, '_> {
                 settings.push((place, value, self.file.clone()));
             }
             for access in &unit.access {
-                let named = |name: &str| {
-                    self.outside.contains_key(name) || self.global_index.contains_key(name)
-                };
-                let path = strip_resource(&access.path, &resources, &named);
+                let path = self.enter(&access.path, &configurations);
                 let found = self.place(&path)?;
                 self.share(access, access.label.clone(), found, &mut shared)?;
             }
         }
+        self.within = None;
         for index in 0..self.code.programs.len() {
             let program = &self.code.programs[index];
             if program.is_block {
@@ -5380,6 +5530,41 @@ impl<'u> Compiler<'u, '_> {
         self.outside.clear();
         self.code.shared = shared;
         Ok(settings)
+    }
+
+    /// A path of the configuration from the resource on that it begins with: without the names
+    /// of the configuration and the resource, which it may leave out.
+    fn enter(&mut self, path: &Expr, configurations: &[&String]) -> Expr {
+        let mut path = path.clone();
+        self.within = None;
+        while let Some((first, second)) = front(&path) {
+            let resource = self.resource(first);
+            if resource.is_some() && (self.is_in(resource, second) || !self.is_known(first)) {
+                self.within = resource;
+                return without_front(&path);
+            }
+            if self.is_known(first) || !configurations.iter().any(|known| *known == first) {
+                break;
+            }
+            path = without_front(&path);
+        }
+        path
+    }
+
+    /// Whether a resource has a program or a global variable of this name.
+    fn is_in(&self, resource: Option<usize>, name: &str) -> bool {
+        let mut globals = self.resource_index.get(name).into_iter().flatten();
+        self.outside.contains_key(&(resource, name.to_owned()))
+            || globals.any(|(of, _)| Some(*of) == resource)
+    }
+
+    /// Whether the configuration, or a resource of it, has a program or a global variable of this
+    /// name.
+    fn is_known(&self, name: &str) -> bool {
+        let mut of_resources = (0..self.resources.len()).map(Some);
+        self.global_index.contains_key(name)
+            || self.is_in(None, name)
+            || of_resources.any(|resource| self.is_in(resource, name))
     }
 
     /// Gives a variable a name that `VAR_ACCESS` declares, if it is of the type it says.
