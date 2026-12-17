@@ -1,5 +1,5 @@
 # The auxiliary controller of the example: the ventilation of the pump house, in ladder logic
-# (plcopen/ventilation.xml), on a controller of the GE kind (personality ge-fanuc). %R1 is
+# (plcopen/ventilation.xml), on a controller of the GE kind (vendor ge-fanuc). %R1 is
 # holding register 40001, %Q1 coil 1 and %I1 discrete input 10001; a REAL in %R takes two, low
 # word first.
 

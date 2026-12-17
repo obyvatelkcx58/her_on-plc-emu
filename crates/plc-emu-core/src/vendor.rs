@@ -531,7 +531,7 @@ impl Vendor {
         BUILTIN.iter().map(|(name, _)| *name).collect()
     }
 
-    /// The other names the built-in personality `name` answers to.
+    /// The other names the built-in vendor `name` answers to.
     pub fn aliases(name: &str) -> Vec<&'static str> {
         ALIASES
             .iter()
@@ -540,7 +540,7 @@ impl Vendor {
             .collect()
     }
 
-    /// The built-in personality named `name`, or known by that other name: `schneider` is
+    /// The built-in vendor named `name`, or known by that other name: `schneider` is
     /// `schneider-modicon`.
     pub fn builtin(name: &str) -> Option<Vendor> {
         let folded = name.to_lowercase().replace([' ', '_'], "-");
@@ -552,23 +552,23 @@ impl Vendor {
         Some(Vendor::parse(text).unwrap_or_else(|e| panic!("vendors/{name}.toml: {e}")))
     }
 
-    /// The personality a TOML text describes.
+    /// The vendor a TOML text describes.
     pub fn parse(text: &str) -> Result<Vendor, String> {
-        let personality: Vendor = toml::from_str(text).map_err(|e| e.to_string())?;
-        personality.check()?;
-        Ok(personality)
+        let vendor: Vendor = toml::from_str(text).map_err(|e| e.to_string())?;
+        vendor.check()?;
+        Ok(vendor)
     }
 
-    /// The personality `name` says: a built-in one, or the file at that path, relative to
+    /// The vendor `name` says: a built-in one, or the file at that path, relative to
     /// `base`.
     pub fn named(name: &str, base: &Path) -> Result<Vendor, String> {
-        if let Some(personality) = Vendor::builtin(name) {
-            return Ok(personality);
+        if let Some(vendor) = Vendor::builtin(name) {
+            return Ok(vendor);
         }
         let path = base.join(name);
         let text = std::fs::read_to_string(&path).map_err(|e| {
             format!(
-                "{name} is not a built-in personality ({}) and {}: {e}",
+                "{name} is not a built-in vendor ({}) and {}: {e}",
                 Vendor::builtins().join(", "),
                 path.display()
             )
@@ -617,7 +617,7 @@ impl Vendor {
             })
             .ok_or_else(|| {
                 format!(
-                    "{address}: the {} personality has no {exact} addresses",
+                    "{address}: the {} vendor has no {exact} addresses",
                     self.name
                 )
             })?;
@@ -685,12 +685,9 @@ mod tests {
     #[test]
     fn builtins_parse() {
         for name in Vendor::builtins() {
-            let personality = Vendor::builtin(name).unwrap();
-            assert_eq!(personality.name, name);
-            assert!(
-                !personality.description.is_empty(),
-                "{name} says what it is"
-            );
+            let vendor = Vendor::builtin(name).unwrap();
+            assert_eq!(vendor.name, name);
+            assert!(!vendor.description.is_empty(), "{name} says what it is");
         }
         // The generic file is the default, spelled out.
         assert_eq!(Vendor::builtin("generic").unwrap(), Vendor::default());

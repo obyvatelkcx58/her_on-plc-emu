@@ -62,7 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The personality `advantech-adam`: a controller of the Advantech ADAM-5510KW series, with the Modbus addresses, the connections and the scan time of its manual.
+- The vendor `advantech-adam`: a controller of the Advantech ADAM-5510KW series, with the Modbus addresses, the connections and the scan time of its manual.
 - `plc-emu run SITE --split DEVICE,...` runs a site in parts with one command: it starts a process of their own for these devices, starts it again should it end, and stops it with itself. See "A site in parts" in the README.
 - A site in parts can have a `retain` file: the main part's, which keeps the values of all the devices.
 - Serial port access abstraction (backend common trait). The feature `tokio-serial`: the serial ports are on the crate `tokio-serial`, as in 0.9.1. It brings `serialport`, under the MPL-2.0.
@@ -151,7 +151,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `[hardware]` in vendors hw specs: what the device is and does, its processor, the time of an instruction on bits, on words and in floating point, and the system's share of a scan. The emulator counts the instructions of each scan and ends the scan when the hardware would: the requests that wait for the end of a scan are served then, and the next scan starts no sooner.
-- The processors of the Modicon (BMX P34 2020), Siemens (CPU 1214C) and GE (IC695CPE305) vendors hw specs, from their data sheets, and a description of the hardware of every personality.
+- The processors of the Modicon (BMX P34 2020), Siemens (CPU 1214C) and GE (IC695CPE305) vendors hw specs, from their data sheets, and a description of the hardware of every vendor.
 - `scan = 0`: a cyclic task, whose next scan starts as soon as the last one ends.
 - `map_keys` in a site: the keys its maps carry for another program, taken in silence.
 - Durations in microseconds and nanoseconds (`0.08us`, `60ns`).
@@ -168,7 +168,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `plc-emu`: Modbus TCP devices that run their programs a scan at a time behind register maps, with the personality of a family of controllers; the commands `run`, `check`, `test`, `probe`, `vendors`, `libraries` and `convert`.
+- `plc-emu`: Modbus TCP devices that run their programs a scan at a time behind register maps, with the vendor of a family of controllers; the commands `run`, `check`, `test`, `probe`, `vendors`, `libraries` and `convert`.
 - Structured Text: programs, function blocks, functions, the standard function blocks, configurations and tasks; `plc-emu check` finds the errors, wrong types of call inputs and outputs among them.
 - Ladder and function block diagram from PLCopen XML, converted to Structured Text.
 - Register maps in TOML: Modicon addresses, data types, scale and offset, access, ranges, bit fields and alarms.
@@ -176,5 +176,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The world: programs that simulate the process the devices control.
 - Scenario tests in TOML, run through Modbus.
 - A REST API to read the devices, set and force values, change variables and make a device go silent, answer exceptions or slow down.
-- `plc-emu probe`: measures a real controller with reads only, and drafts a personality from what it sees.
+- `plc-emu probe`: measures a real controller with reads only, and drafts a vendor from what it sees.
 - The `lib:control` library of function blocks, and a pump station example.

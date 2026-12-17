@@ -24,7 +24,7 @@ name = "station"
 description = "Station controller"
 listen = "127.0.0.1:5020"
 unit_id = 1
-personality = "schneider-modicon"
+vendor = "schneider-modicon"
 maps = ["maps/station.toml"]
 programs = ["lib:control", "st/station.st"]
 initial = { levelStart = 40.0, levelStop = 80.0, levelLowLow = 10.0, levelHigh = 95.0, rampRate = 50.0 }
@@ -34,7 +34,7 @@ name = "flowmeter"
 description = "Flow meter on the pumps' outlet"
 listen = "127.0.0.1:5021"
 unit_id = 1
-personality = "generic"
+vendor = "generic"
 maps = ["maps/flowmeter.toml"]
 programs = ["st/flowmeter.st"]
 overrides = { unit_id = "strict" }
@@ -45,7 +45,7 @@ description = "Variable speed drive of a pump"
 listen = "127.0.0.1:5022"
 unit_id = 11                        # pump-1 and pump-2 at unit ids 11 and 12
 replicate = 2
-personality = "generic"
+vendor = "generic"
 maps = ["maps/drive.toml"]
 programs = ["lib:control", "st/drive.st"]
 scan = "50ms"
@@ -55,7 +55,7 @@ name = "vent"
 description = "Pump house ventilation"
 listen = "127.0.0.1:5023"
 unit_id = 1
-personality = "ge-fanuc"
+vendor = "ge-fanuc"
 maps = ["maps/vent.toml"]
 programs = ["plcopen/ventilation.xml"]
 initial = { fanOnTemp = 30.0, fanOffTemp = 27.0 }

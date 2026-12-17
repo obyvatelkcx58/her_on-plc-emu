@@ -1,4 +1,4 @@
-# A pump's variable speed drive in the example: an interface of its own (personality generic)
+# A pump's variable speed drive in the example: an interface of its own (vendor generic)
 # that refuses what its map does not name, writes to what it only shows, and values out of range.
 
 [map]

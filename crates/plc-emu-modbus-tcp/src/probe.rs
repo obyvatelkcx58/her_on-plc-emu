@@ -3,7 +3,7 @@
 //! What a manual does not say (how long an answer takes, whether answers wait for the end of
 //! the scan, what a gap in the memory reads as) can be seen from outside. The probe sees it
 //! with reads only: functions 1, 2, 3, 4, 17 and 43. It never sends a function that writes.
-//! Its report can be turned into the draft of a personality.
+//! Its report can be turned into the draft of a vendor.
 
 use std::{
     fmt::Write as _,
@@ -179,9 +179,9 @@ impl Report {
         self.scan.is_some()
     }
 
-    /// The draft of a personality that behaves as the probe saw. What the probe cannot see
+    /// The draft of a vendor that behaves as the probe saw. What the probe cannot see
     /// (the functions that write, the byte order) is left to the reader.
-    pub fn personality(&self) -> String {
+    pub fn vendor(&self) -> String {
         let mut text = String::new();
         let _ = writeln!(
             text,

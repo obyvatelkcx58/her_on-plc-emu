@@ -5,7 +5,7 @@
 //! ```toml
 //! [map]
 //! name = "Pump station"
-//! byte_order = "CDAB"  # of every value that does not say; the device's personality's if left out
+//! byte_order = "CDAB"  # of every value that does not say; the device's vendor's if left out
 //! address_base = 0     # 0: 40120 is holding register 120 on the wire; 1: it is register 119
 //!
 //! [points]

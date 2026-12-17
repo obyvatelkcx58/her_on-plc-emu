@@ -7,7 +7,7 @@
 //! - A frame is a unit id, a request or an answer, and a CRC: 256 bytes at most. A silence of 3.5
 //!   characters ends it, or of 1.75 ms above 19200 baud.
 //! - A device answers to its own unit id alone. No gateway answers in its place here, so what a
-//!   personality says of other unit ids counts for TCP only. A frame whose CRC is wrong gets no
+//!   vendor says of other unit ids counts for TCP only. A frame whose CRC is wrong gets no
 //!   answer either.
 //! - A request to unit id 0 is for every device of the line, and none of them answers it.
 //! - What [`Serial`] takes for the baud rate, the parity and the stop bits that are left out.

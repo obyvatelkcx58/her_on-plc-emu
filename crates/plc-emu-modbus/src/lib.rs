@@ -2,7 +2,7 @@
 //! (`plc-emu-modbus-tcp`) and a serial line (`plc-emu-modbus-rtu`) ask the same [`Unit`].
 //!
 //! What is in its registers is the device's own business ([`Device::read`], [`Device::write`]);
-//! what this crate adds is what its personality says about the wire: which functions it knows,
+//! what this crate adds is what its vendor says about the wire: which functions it knows,
 //! how much one request may ask for, how long an answer takes and whether it waits for the end
 //! of the scan.
 //!
@@ -97,16 +97,16 @@ impl Unit {
             Comm::Exception(code) => return Err(exception(ExceptionCode::new(code))),
             Comm::Slow(seconds) => seconds,
         };
-        let personality = device.personality();
-        let timing = &personality.timing;
+        let vendor = device.vendor();
+        let timing = &vendor.timing;
         if timing.answer == Answer::EndOfScan {
             self.end_of_scan().await;
         }
         let function = request.function_code().value();
-        let result = if !personality.supports(function) {
+        let result = if !vendor.supports(function) {
             Err(ExceptionCode::IllegalFunction)
         } else {
-            check_limits(&request, &personality.limits).and_then(|()| execute(device, request))
+            check_limits(&request, &vendor.limits).and_then(|()| execute(device, request))
         };
         let jitter = timing.jitter.0 * self.rng.lock().unwrap_or_else(|e| e.into_inner()).unit();
         let wait = timing.delay.0 + jitter + slow;
@@ -123,7 +123,7 @@ impl Unit {
     pub async fn answer_pdu(&self, pdu: Vec<u8>) -> Option<Vec<u8>> {
         let function = *pdu.first().filter(|function| **function < 0x80)?;
         let answer = self.answer(decode(pdu)).await.transpose()?;
-        // A personality may allow a read that no answer holds.
+        // A vendor may allow a read that no answer holds.
         Some(encode(function, answer)).filter(|pdu| pdu.len() <= MAX_PDU)
     }
 
@@ -132,10 +132,10 @@ impl Unit {
     async fn end_of_scan(&self) {
         let Some(scans) = &self.scans else { return };
         let mut scans = scans.clone();
-        let personality = self.device.personality();
-        let per_scan = personality.timing.per_scan;
+        let vendor = self.device.vendor();
+        let per_scan = vendor.timing.per_scan;
         // A device whose scans stand still answers all the same, late.
-        let patience = Duration::from_secs_f64((personality.scan.0 * 4.0).max(1.0));
+        let patience = Duration::from_secs_f64((vendor.scan.0 * 4.0).max(1.0));
         let arrived = *scans.borrow_and_update();
         let _turn = match per_scan {
             0 => None,
@@ -164,7 +164,7 @@ impl Unit {
     }
 }
 
-/// Over a limit of the personality: exception 03.
+/// Over a limit of the vendor: exception 03.
 fn check_limits(request: &Request<'_>, limits: &Limits) -> Result<(), ExceptionCode> {
     let within = |count: usize, limit: u16| count >= 1 && count <= usize::from(limit);
     let ok = match request {
@@ -204,7 +204,7 @@ fn bits(cells: Vec<u16>) -> Vec<bool> {
 /// Does what a request asks of a device.
 fn execute(device: &Device, request: Request<'static>) -> Result<Response, ExceptionCode> {
     let holding = Area::HoldingRegister;
-    let identity = &device.personality().identity;
+    let identity = &device.vendor().identity;
     match request {
         Request::ReadCoils(address, count) => device
             .read(Area::Coil, address, count)

@@ -1,7 +1,7 @@
-//! A device: its memory, the tags its register maps name, and its personality.
+//! A device: its memory, the tags its register maps name, and its vendor.
 //!
 //! Two sides use it. A protocol frontend reads and writes raw cells through [`Device::read`] and
-//! [`Device::write`], which answer as the personality says. A program reads and writes named
+//! [`Device::write`], which answer as the vendor says. A program reads and writes named
 //! values in engineering units through an [`Image`], which holds the device for the length of a
 //! scan, so that a master never sees half of one.
 
@@ -144,7 +144,7 @@ pub enum Refusal {
 /// How a device's communication is disturbed, for tests.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Comm {
-    /// As the personality says.
+    /// As the vendor says.
     Normal,
     /// No answer: a master times out.
     Silent,
@@ -246,7 +246,7 @@ const OVERLAP_NOTES: usize = 10;
 #[derive(Debug)]
 pub struct Device {
     name: String,
-    personality: Vendor,
+    vendor: Vendor,
     tags: Vec<Tag>,
     by_name: HashMap<String, TagId>,
     by_folded_name: HashMap<String, TagId>,
@@ -263,16 +263,16 @@ pub struct Device {
 }
 
 impl Device {
-    /// A device named `name` that serves `maps` as `personality` says. `access` overrides what
+    /// A device named `name` that serves `maps` as `vendor` says. `access` overrides what
     /// a master may do with the tags it names.
     pub fn new(
         name: &str,
-        personality: Vendor,
+        vendor: Vendor,
         maps: &[RegisterMap],
         access: &BTreeMap<String, Access>,
         events: Arc<EventLog>,
     ) -> Result<Device, String> {
-        let shared = &personality.addressing;
+        let shared = &vendor.addressing;
         let storage = |area: Area| match area {
             Area::InputRegister if shared.shared_registers => Area::HoldingRegister,
             Area::DiscreteInput if shared.shared_bits => Area::Coil,
@@ -326,7 +326,7 @@ impl Device {
                         byte_order: point
                             .byte_order
                             .or(map.byte_order)
-                            .unwrap_or(personality.byte_order),
+                            .unwrap_or(vendor.byte_order),
                         scale: point.scale,
                         offset: point.offset,
                         bits: None,
@@ -454,7 +454,7 @@ impl Device {
         }
         Ok(Device {
             name: name.to_owned(),
-            personality,
+            vendor,
             tags,
             by_name,
             by_folded_name,
@@ -504,8 +504,8 @@ impl Device {
     }
 
     /// How it behaves on the wire.
-    pub fn personality(&self) -> &Vendor {
-        &self.personality
+    pub fn vendor(&self) -> &Vendor {
+        &self.vendor
     }
 
     /// Its tags.
@@ -565,7 +565,7 @@ impl Device {
     }
 
     fn storage(&self, area: Area) -> Area {
-        let shared = &self.personality.addressing;
+        let shared = &self.vendor.addressing;
         match area {
             Area::InputRegister if shared.shared_registers => Area::HoldingRegister,
             Area::DiscreteInput if shared.shared_bits => Area::Coil,
@@ -598,7 +598,7 @@ impl Device {
     }
 
     fn exists(&self, memory: &Memory, area: Area, address: u16) -> bool {
-        let addressing = &self.personality.addressing;
+        let addressing = &self.vendor.addressing;
         let size = if area.is_bits() {
             addressing.bits
         } else {
@@ -607,13 +607,13 @@ impl Device {
         memory.mapped(area, address) || u32::from(address) < size
     }
 
-    /// What a master reads: `count` cells of `area` from `address`, as the personality allows.
+    /// What a master reads: `count` cells of `area` from `address`, as the vendor allows.
     pub fn read(&self, area: Area, address: u16, count: u16) -> Result<Vec<u16>, Refusal> {
         let end = u32::from(address) + u32::from(count);
         if count == 0 || end > 0x1_0000 {
             return Err(Refusal::IllegalAddress);
         }
-        let addressing = &self.personality.addressing;
+        let addressing = &self.vendor.addressing;
         let state = self.lock();
         if addressing.unmapped_read == UnmappedRead::IllegalAddress
             && (address..=(end - 1) as u16).any(|at| !self.exists(&state.memory, area, at))
@@ -638,7 +638,7 @@ impl Device {
         Ok(cells)
     }
 
-    /// What a master writes: `values` to `area` from `address`, as the personality allows.
+    /// What a master writes: `values` to `area` from `address`, as the vendor allows.
     pub fn write(&self, area: Area, address: u16, values: &[u16]) -> Result<(), Refusal> {
         self.modify(area, address, values.len(), |_| values.to_vec())
     }
@@ -667,7 +667,7 @@ impl Device {
         if count == 0 || end > 0x1_0000 {
             return Err(Refusal::IllegalAddress);
         }
-        let addressing = &self.personality.addressing;
+        let addressing = &self.vendor.addressing;
         let mut state = self.lock();
         let mut kept = vec![true; count];
         for (offset, keep) in kept.iter_mut().enumerate() {
@@ -1013,11 +1013,11 @@ mod tests {
         fillBand = { source = "alarms", bits = "6-7" }
     "#;
 
-    fn device(personality: Vendor) -> Device {
+    fn device(vendor: Vendor) -> Device {
         let map = RegisterMap::parse(MAP, "test", "test").unwrap();
         Device::new(
             "dev",
-            personality,
+            vendor,
             &[map],
             &BTreeMap::new(),
             Arc::new(EventLog::new(16)),
@@ -1156,7 +1156,7 @@ mod tests {
             ready = { source = "flags", bits = 7 }
         "#;
         let map = RegisterMap::parse(BYTES, "test", "test").unwrap();
-        let personality = Vendor {
+        let vendor = Vendor {
             addressing: Addressing {
                 range_write: RangeWrite::IllegalValue,
                 ..Addressing::default()
@@ -1164,7 +1164,7 @@ mod tests {
             ..Vendor::default()
         };
         let events = Arc::new(EventLog::new(4));
-        let device = Device::new("dev", personality, &[map], &BTreeMap::new(), events).unwrap();
+        let device = Device::new("dev", vendor, &[map], &BTreeMap::new(), events).unwrap();
         let holding = Area::HoldingRegister;
         assert_eq!(device.read(holding, 1, 2), Ok(vec![0x00C8, 0xFFFE]));
         let (count, trim, gain) = (
@@ -1209,7 +1209,7 @@ mod tests {
         "#;
         let map = RegisterMap::parse(RANGED, "test", "test").unwrap();
         let make = |range_write| {
-            let personality = Vendor {
+            let vendor = Vendor {
                 addressing: Addressing {
                     range_write,
                     ..Addressing::default()
@@ -1219,7 +1219,7 @@ mod tests {
             let events = Arc::new(EventLog::new(4));
             Device::new(
                 "dev",
-                personality,
+                vendor,
                 std::slice::from_ref(&map),
                 &BTreeMap::new(),
                 events,
@@ -1370,7 +1370,7 @@ mod tests {
             "test",
         )
         .unwrap();
-        let personality = Vendor {
+        let vendor = Vendor {
             addressing: Addressing {
                 range_write: RangeWrite::IllegalValue,
                 ..Addressing::default()
@@ -1378,7 +1378,7 @@ mod tests {
             ..Vendor::default()
         };
         let events = Arc::new(EventLog::new(4));
-        let device = Device::new("dev", personality, &[map], &BTreeMap::new(), events).unwrap();
+        let device = Device::new("dev", vendor, &[map], &BTreeMap::new(), events).unwrap();
         let names: Vec<&str> = device.tags().iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names[..3], ["cells[1]", "cells[2]", "cells[3]"]);
         assert_eq!(
@@ -1422,14 +1422,8 @@ mod tests {
         )
         .unwrap();
         let events = Arc::new(EventLog::new(4));
-        let device = Device::new(
-            "dev",
-            Vendor::default(),
-            &[map],
-            &BTreeMap::new(),
-            events,
-        )
-        .unwrap();
+        let device =
+            Device::new("dev", Vendor::default(), &[map], &BTreeMap::new(), events).unwrap();
         assert_eq!(device.notes().len(), OVERLAP_NOTES + 1);
         assert_eq!(device.notes()[OVERLAP_NOTES], "and 40 more values overlap");
     }
@@ -1439,14 +1433,7 @@ mod tests {
         let build = |text: &str| {
             let map = RegisterMap::parse(text, "test", "test").unwrap();
             let events = Arc::new(EventLog::new(4));
-            Device::new(
-                "dev",
-                Vendor::default(),
-                &[map],
-                &BTreeMap::new(),
-                events,
-            )
-            .map(|_| ())
+            Device::new("dev", Vendor::default(), &[map], &BTreeMap::new(), events).map(|_| ())
         };
         let element = build(
             "[points]\na = { address = 40001, type = \"uint16\", count = 2 }\n\"a[2]\" = { address = 40010, type = \"uint16\" }",
@@ -1472,14 +1459,8 @@ mod tests {
         )
         .unwrap();
         let events = Arc::new(EventLog::new(4));
-        let device = Device::new(
-            "dev",
-            Vendor::default(),
-            &[map],
-            &BTreeMap::new(),
-            events,
-        )
-        .unwrap();
+        let device =
+            Device::new("dev", Vendor::default(), &[map], &BTreeMap::new(), events).unwrap();
         let holding = Area::HoldingRegister;
         let (serial, label) = (device.tag("serial").unwrap(), device.tag("label").unwrap());
         assert_eq!(

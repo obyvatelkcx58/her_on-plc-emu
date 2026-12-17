@@ -34,10 +34,10 @@ const MAP: &str = r#"
     door = { address = 10003, type = "bool" }
 "#;
 
-fn device(name: &str, personality: Vendor) -> Arc<Device> {
+fn device(name: &str, vendor: Vendor) -> Arc<Device> {
     let map = RegisterMap::parse(MAP, "test", "test").unwrap();
     let events = Arc::new(EventLog::new(64));
-    Arc::new(Device::new(name, personality, &[map], &BTreeMap::new(), events).unwrap())
+    Arc::new(Device::new(name, vendor, &[map], &BTreeMap::new(), events).unwrap())
 }
 
 /// Serves `endpoints` on a free local port.
@@ -148,9 +148,9 @@ async fn reads_and_writes_as_the_map_allows() {
 
 #[tokio::test]
 async fn a_personality_says_which_functions_and_who_it_is() {
-    let mut personality = Vendor::builtin("schneider-modicon").unwrap();
-    personality.timing = Default::default();
-    let device = device("m340", personality);
+    let mut vendor = Vendor::builtin("schneider-modicon").unwrap();
+    vendor.timing = Default::default();
+    let device = device("m340", vendor);
     let mut client = connect(listen(vec![Endpoint::new(1, device.clone())]).await, 1).await;
 
     // Modicon: functions 3 and 4 read the same words, plain memory reads zero and takes writes.
@@ -318,9 +318,9 @@ async fn unit_ids_tell_devices_apart() {
 
 #[tokio::test]
 async fn the_connection_limit_refuses_or_drops_the_oldest() {
-    let mut personality = Vendor::default();
-    personality.connections.max = 2;
-    let device = device("two", personality.clone());
+    let mut vendor = Vendor::default();
+    vendor.connections.max = 2;
+    let device = device("two", vendor.clone());
     let address = listen(vec![Endpoint::new(1, device.clone())]).await;
     let mut first = connect(address, 1).await;
     let mut second = connect(address, 1).await;
@@ -340,8 +340,8 @@ async fn the_connection_limit_refuses_or_drops_the_oldest() {
             .any(|e| e.kind == "connection")
     );
 
-    personality.connections.overflow = Overflow::DropOldest;
-    let device = self::device("drop", personality);
+    vendor.connections.overflow = Overflow::DropOldest;
+    let device = self::device("drop", vendor);
     let address = listen(vec![Endpoint::new(1, device.clone())]).await;
     let mut first = connect(address, 1).await;
     let mut second = connect(address, 1).await;
@@ -358,9 +358,9 @@ async fn the_connection_limit_refuses_or_drops_the_oldest() {
 
 #[tokio::test]
 async fn a_silent_connection_is_closed_after_the_idle_timeout() {
-    let mut personality = Vendor::default();
-    personality.connections.idle_timeout = Seconds(0.15);
-    let address = listen(vec![Endpoint::new(1, device("idle", personality))]).await;
+    let mut vendor = Vendor::default();
+    vendor.connections.idle_timeout = Seconds(0.15);
+    let address = listen(vec![Endpoint::new(1, device("idle", vendor))]).await;
     let mut client = connect(address, 1).await;
     for _ in 0..4 {
         assert!(client.read_holding_registers(130, 1).await.unwrap().is_ok());
@@ -400,11 +400,11 @@ async fn communication_can_be_disturbed() {
 
 #[tokio::test]
 async fn an_answer_takes_the_time_the_personality_says() {
-    let mut personality = Vendor::default();
-    personality.timing.delay = Seconds(0.05);
-    personality.timing.jitter = Seconds(0.02);
+    let mut vendor = Vendor::default();
+    vendor.timing.delay = Seconds(0.05);
+    vendor.timing.jitter = Seconds(0.02);
     let mut client = connect(
-        listen(vec![Endpoint::new(1, device("slow", personality))]).await,
+        listen(vec![Endpoint::new(1, device("slow", vendor))]).await,
         1,
     )
     .await;
@@ -436,12 +436,12 @@ fn ticking(period: Duration) -> watch::Receiver<u64> {
 #[tokio::test]
 async fn requests_wait_for_the_end_of_the_scan() {
     let period = Duration::from_millis(100);
-    let mut personality = Vendor {
+    let mut vendor = Vendor {
         scan: Seconds(0.1),
         ..Vendor::default()
     };
-    personality.timing.answer = Answer::EndOfScan;
-    let device = device("scan", personality);
+    vendor.timing.answer = Answer::EndOfScan;
+    let device = device("scan", vendor);
     let endpoint = Endpoint {
         unit_id: 1,
         device,
@@ -464,13 +464,13 @@ async fn requests_wait_for_the_end_of_the_scan() {
 
 #[tokio::test]
 async fn a_scan_serves_only_so_many_requests() {
-    let mut personality = Vendor {
+    let mut vendor = Vendor {
         scan: Seconds(0.1),
         ..Vendor::default()
     };
-    personality.timing.answer = Answer::EndOfScan;
-    personality.timing.per_scan = 2;
-    let device = device("few", personality);
+    vendor.timing.answer = Answer::EndOfScan;
+    vendor.timing.per_scan = 2;
+    let device = device("few", vendor);
     let scans = ticking(Duration::from_millis(100));
     let address = listen(vec![Endpoint {
         unit_id: 1,

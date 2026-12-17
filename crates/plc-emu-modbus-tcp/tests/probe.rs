@@ -13,21 +13,21 @@ const MAP: &str = r#"
     level = { address = 40001, type = "uint16" }
 "#;
 
-fn device(personality: Vendor) -> Arc<Device> {
+fn device(vendor: Vendor) -> Arc<Device> {
     let map = RegisterMap::parse(MAP, "test", "test").unwrap();
     let events = Arc::new(EventLog::new(64));
-    Arc::new(Device::new("dev", personality, &[map], &BTreeMap::new(), events).unwrap())
+    Arc::new(Device::new("dev", vendor, &[map], &BTreeMap::new(), events).unwrap())
 }
 
 #[tokio::test]
 async fn it_sees_a_controller_that_answers_between_scans() {
-    let mut personality = Vendor::builtin("schneider-modicon").unwrap();
-    personality.scan = Seconds(0.04);
-    personality.timing.per_scan = 0;
-    personality.timing.scan_jitter = Seconds(0.0);
-    personality.connections.max = 3;
-    assert_eq!(personality.timing.answer, Answer::EndOfScan);
-    let device = device(personality);
+    let mut vendor = Vendor::builtin("schneider-modicon").unwrap();
+    vendor.scan = Seconds(0.04);
+    vendor.timing.per_scan = 0;
+    vendor.timing.scan_jitter = Seconds(0.0);
+    vendor.connections.max = 3;
+    assert_eq!(vendor.timing.answer, Answer::EndOfScan);
+    let device = device(vendor);
 
     // A scan every 40 ms, which counts up a register.
     let (ticks, scans) = watch::channel(0_u64);
@@ -64,7 +64,7 @@ async fn it_sees_a_controller_that_answers_between_scans() {
         ..Options::default()
     };
     let report = probe(target, &options).await;
-    println!("{report}\n{}", report.personality());
+    println!("{report}\n{}", report.vendor());
 
     let scan = report.scan.expect("served once a scan");
     assert!((0.03..0.06).contains(&scan), "{scan}");
@@ -102,7 +102,7 @@ async fn it_sees_a_controller_that_answers_between_scans() {
     );
     assert_eq!(report.connections, Some((3, 5, true)));
 
-    let draft = report.personality();
+    let draft = report.vendor();
     assert!(draft.contains("answer = \"end-of-scan\""), "{draft}");
     assert!(
         draft.contains("max = 3") && draft.contains("overflow = \"refuse\""),
@@ -112,18 +112,18 @@ async fn it_sees_a_controller_that_answers_between_scans() {
         draft.contains("vendor_name = \"Schneider Electric\""),
         "{draft}"
     );
-    let parsed = Vendor::parse(&draft).expect("the draft is a personality");
+    let parsed = Vendor::parse(&draft).expect("the draft is a vendor");
     assert_eq!(parsed.timing.answer, Answer::EndOfScan);
 }
 
 #[tokio::test]
 async fn it_sees_a_strict_device_that_answers_at_once() {
-    let mut personality = Vendor::default();
-    personality.timing.delay = Seconds(0.004);
-    personality.timing.jitter = Seconds(0.002);
+    let mut vendor = Vendor::default();
+    vendor.timing.delay = Seconds(0.004);
+    vendor.timing.jitter = Seconds(0.002);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = listener.local_addr().unwrap();
-    tokio::spawn(serve(listener, vec![Endpoint::new(1, device(personality))]));
+    tokio::spawn(serve(listener, vec![Endpoint::new(1, device(vendor))]));
 
     let options = Options {
         samples: 30,
@@ -150,7 +150,7 @@ async fn it_sees_a_strict_device_that_answers_at_once() {
         report.same_words, None,
         "function 4 has nothing at that address"
     );
-    let draft = report.personality();
+    let draft = report.vendor();
     assert!(
         draft.contains("unmapped_read = \"illegal-address\""),
         "{draft}"

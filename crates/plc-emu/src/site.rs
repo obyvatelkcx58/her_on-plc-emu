@@ -27,17 +27,17 @@
 //!                                   # "pty:line" is a pseudo-terminal, which a master on this
 //!                                   # host opens at the path line
 //! unit_id = 1
-//! personality = "schneider-modicon" # a built-in one, or a file
+//! vendor = "schneider-modicon" # a built-in one, or a file
 //! maps = ["maps/plc.toml"]
 //! programs = ["lib:control", "st/plc.st"]  # ST or IL, PLCopen XML (ladder, FBD, SFC, IL), or a
 //!                                        # library built into the emulator
-//! scan = "50ms"                     # left out, the tasks' interval or the personality's scan;
+//! scan = "50ms"                     # left out, the tasks' interval or the vendor's scan;
 //!                                   # 0: cyclic, the next scan as soon as the last one ends
 //! params = { FLOW_MAX = 400.0 }     # global variables of the programs, set from here
 //! initial = { level = 55.0 }        # values of the map at start; an array's name sets every
 //!                                   # element, "arr[3]" one
 //! access = { flow = "read-write" }  # what a master may do, against the map
-//! overrides = { timing = { delay = "5ms" }, clock = { offset = -2.5 } }   # of the personality
+//! overrides = { timing = { delay = "5ms" }, clock = { offset = -2.5 } }   # of the vendor
 //! replicate = 3                     # plc-1, plc-2, plc-3, at unit ids 1, 2 and 3
 //! on_fault = "stop"                 # a program error stops the device (stop), or is logged (continue)
 //! ```
@@ -110,7 +110,7 @@ struct RawDevice {
     listen: Option<String>,
     serial: Option<Serial>,
     unit_id: Option<u8>,
-    personality: Option<String>,
+    vendor: Option<String>,
     #[serde(default)]
     maps: Vec<String>,
     #[serde(default)]
@@ -172,7 +172,7 @@ pub struct DeviceConfig {
     /// Its unit id.
     pub unit_id: u8,
     /// How it behaves on the wire, with the site's overrides.
-    pub personality: Vendor,
+    pub vendor: Vendor,
     /// What is in its memory.
     pub maps: Vec<RegisterMap>,
     /// Its program files.
@@ -270,10 +270,10 @@ impl Site {
         let mut devices = Vec::new();
         for raw in raw.devices {
             let place = format!("device {}", raw.name);
-            let personality_name = raw.personality.as_deref().unwrap_or("generic");
-            let personality =
+            let personality_name = raw.vendor.as_deref().unwrap_or("generic");
+            let vendor =
                 Vendor::named(personality_name, base).map_err(|e| anyhow!("{place}: {e}"))?;
-            let personality = tuned(personality, &raw.overrides)
+            let vendor = tuned(vendor, &raw.overrides)
                 .with_context(|| format!("{place}: overrides"))?;
             let mut maps = Vec::new();
             for map in &raw.maps {
@@ -335,7 +335,7 @@ impl Site {
                     listen,
                     serial: serial.clone(),
                     unit_id,
-                    personality: personality.clone(),
+                    vendor: vendor.clone(),
                     maps: maps.clone(),
                     programs: raw.programs.iter().map(|p| program_path(base, p)).collect(),
                     scan: raw.scan.map(|s| s.0),
@@ -516,10 +516,10 @@ pub(crate) fn address(text: &str) -> Result<SocketAddr> {
         .ok_or_else(|| anyhow!("{text} names no address"))
 }
 
-/// The personality with the site's overrides: its TOML, with theirs laid over it.
-fn tuned(personality: Vendor, overrides: &toml::Table) -> Result<Vendor> {
+/// The vendor with the site's overrides: its TOML, with theirs laid over it.
+fn tuned(vendor: Vendor, overrides: &toml::Table) -> Result<Vendor> {
     if overrides.is_empty() {
-        return Ok(personality);
+        return Ok(vendor);
     }
     fn merge(base: &mut toml::Value, over: &toml::Value) {
         match (base, over) {
@@ -536,7 +536,7 @@ fn tuned(personality: Vendor, overrides: &toml::Table) -> Result<Vendor> {
             (base, over) => *base = over.clone(),
         }
     }
-    let mut value = toml::Value::try_from(&personality)?;
+    let mut value = toml::Value::try_from(&vendor)?;
     merge(&mut value, &toml::Value::Table(overrides.clone()));
     Vendor::parse(&toml::to_string(&value)?).map_err(|e| anyhow!(e))
 }
@@ -645,7 +645,7 @@ mod tests {
             name = "pump"
             listen = "127.0.0.1:1502"
             unit_id = 10
-            personality = "modicon"
+            vendor = "modicon"
             maps = ["map.toml"]
             replicate = 3
             params = { LIMIT = 5.5, NAME = "x", PERIOD = "T#1m30s", FLAGS = [true, false] }
@@ -665,11 +665,11 @@ mod tests {
         assert_eq!(site.devices[2].index, 3);
         assert_eq!(site.devices[4].listen.unwrap().port(), 1601);
         let pump = &site.devices[0];
-        assert_eq!(pump.personality.name, "schneider-modicon");
-        assert_eq!(pump.personality.timing.delay, Seconds(0.007));
-        assert_eq!(pump.personality.connections.max, 2);
+        assert_eq!(pump.vendor.name, "schneider-modicon");
+        assert_eq!(pump.vendor.timing.delay, Seconds(0.007));
+        assert_eq!(pump.vendor.connections.max, 2);
         assert_eq!(
-            pump.personality.byte_order,
+            pump.vendor.byte_order,
             plc_emu_core::ByteOrder::CDAB,
             "the rest stays"
         );

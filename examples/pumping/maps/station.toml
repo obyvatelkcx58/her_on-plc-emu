@@ -1,4 +1,4 @@
-# The station controller of the example: a controller of the Modicon kind (personality
+# The station controller of the example: a controller of the Modicon kind (vendor
 # schneider-modicon), whose %MW memory the map names. Its program is st/station.st.
 
 [map]

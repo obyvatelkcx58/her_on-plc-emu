@@ -288,10 +288,10 @@ async fn run(command: Command) -> Result<ExitCode> {
             let report = plc_emu_modbus_tcp::probe(target, &options).await;
             println!("{report}");
             if let Some(path) = draft {
-                std::fs::write(&path, report.personality())
+                std::fs::write(&path, report.vendor())
                     .with_context(|| format!("writing {}", path.display()))?;
                 println!(
-                    "A draft personality is in {}: check it before you use it.",
+                    "A draft vendor is in {}: check it before you use it.",
                     path.display()
                 );
             }
@@ -300,20 +300,20 @@ async fn run(command: Command) -> Result<ExitCode> {
         Command::Vendors { name } => {
             match name {
                 Some(name) => {
-                    let personality = Vendor::builtin(&name)
-                        .ok_or_else(|| anyhow!("{name} is not a built-in personality"))?;
-                    println!("{}", toml::to_string(&personality)?);
+                    let vendor = Vendor::builtin(&name)
+                        .ok_or_else(|| anyhow!("{name} is not a built-in vendor"))?;
+                    println!("{}", toml::to_string(&vendor)?);
                 }
                 None => {
                     for name in Vendor::builtins() {
-                        let personality = Vendor::builtin(name).expect("built in");
+                        let vendor = Vendor::builtin(name).expect("built in");
                         let aliases = Vendor::aliases(name);
                         let also = if aliases.is_empty() {
                             String::new()
                         } else {
                             format!(" (also {})", aliases.join(", "))
                         };
-                        println!("{name}{also}\n    {}\n", personality.description);
+                        println!("{name}{also}\n    {}\n", vendor.description);
                     }
                 }
             }
@@ -496,7 +496,7 @@ fn show(site: &Site, running: &Running) {
             "  {:<16} {:<28} {:<18} {runs}",
             reach.name,
             place,
-            reach.device.personality().name,
+            reach.device.vendor().name,
         );
     }
     if let Some(http) = running.http {
@@ -568,7 +568,7 @@ fn check(files: &[PathBuf]) -> Result<ExitCode> {
             println!(
                 "  {:<16} {:<18} {} values, scan {} ms, programs: {}",
                 station.config.name,
-                station.device.personality().name,
+                station.device.vendor().name,
                 station.device.tags().len(),
                 station.period_ms(),
                 if programs.is_empty() {

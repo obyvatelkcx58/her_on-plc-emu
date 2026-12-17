@@ -1,4 +1,4 @@
-# The generic personality: a strict Modbus TCP server. Every key a personality can set is here,
+# The generic vendor: a strict Modbus TCP server. Every key a vendor can set is here,
 # with the value it takes when a file leaves it out.
 
 name = "generic"

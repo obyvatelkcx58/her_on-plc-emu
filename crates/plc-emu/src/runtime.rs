@@ -8,7 +8,7 @@
 //!   anything but letters and digits written `_`), in engineering units; an array of the map
 //!   (a point with a `count`) is an array, `arr[3]`, with the map's indices;
 //! - its device's memory, by direct address: `%MW100`, `x AT %MD10 : REAL`, where the
-//!   personality says; an array there, `log AT %MW200 : ARRAY[0..9] OF INT`, takes one value of
+//!   vendor says; an array there, `log AT %MW200 : ARRAY[0..9] OF INT`, takes one value of
 //!   the address's size after another, and an array of `BOOL` at `%MX200.0` one bit after
 //!   another;
 //! - the world's global variables, by their names;
@@ -440,8 +440,8 @@ impl Resolver for Names<'_> {
             );
         };
         let device = &self.directory.devices[me];
-        let personality = device.personality();
-        let located = personality.locate(&DirectAddress {
+        let vendor = device.vendor();
+        let located = vendor.locate(&DirectAddress {
             location: address.location,
             size: address.size,
             index: address.index,
@@ -474,7 +474,7 @@ impl Resolver for Names<'_> {
             words: located.words,
             bit: located.bit,
             data,
-            order: personality.byte_order,
+            order: vendor.byte_order,
             ty,
             dims,
         };
@@ -869,8 +869,8 @@ pub struct Station {
     pub last_scan_us: u64,
     /// The longest one.
     pub max_scan_us: u64,
-    /// How long its last scan takes on the hardware of its personality, in microseconds; 0
-    /// when the personality gives no processor times.
+    /// How long its last scan takes on the hardware of its vendor, in microseconds; 0
+    /// when the vendor gives no processor times.
     pub hardware_scan_us: u64,
     /// The instructions of its last scan.
     pub instructions: Instructions,
@@ -956,7 +956,7 @@ impl Runtime {
         for config in &site.devices {
             let device = Device::new(
                 &config.name,
-                config.personality.clone(),
+                config.vendor.clone(),
                 &config.maps,
                 &config.access,
                 events.clone(),
@@ -1036,7 +1036,7 @@ impl Runtime {
                 .map_err(|e| anyhow!("device {}: {e}", config.name))?;
             let (machine, bindings) = built.map_or((None, Vec::new()), |(m, b)| (Some(m), b));
             let programs = machine.as_ref().map(Machine::programs).unwrap_or_default();
-            let period_ms = period(config.scan, &programs, config.personality.scan.0);
+            let period_ms = period(config.scan, &programs, config.vendor.scan.0);
             // Devices do not start in step: each at its own moment of its first period. One that
             // runs in another part of the site is never due here.
             let start = rng.unit() * period_ms;
@@ -1269,7 +1269,7 @@ impl Runtime {
             ..
         } = self;
         let station = &mut stations[at];
-        let jitter = station.config.personality.timing.scan_jitter.0 * 1000.0 * rng.unit();
+        let jitter = station.config.vendor.timing.scan_jitter.0 * 1000.0 * rng.unit();
         // The first scan is as late as the site was to start, which says nothing of the host.
         // The others are late by the clock, not by `now`: the scans before them in this step
         // took their time.
@@ -1288,8 +1288,8 @@ impl Runtime {
             && let Some(machine) = station.machine.as_mut()
         {
             let begun = Instant::now();
-            let clock_of = &device.personality().clock;
-            let hardware = &station.config.personality.hardware;
+            let clock_of = &device.vendor().clock;
+            let hardware = &station.config.vendor.hardware;
             let mut host = ScanHost {
                 own: Some((at, device.image())),
                 directory,
@@ -1453,7 +1453,7 @@ impl Runtime {
         }
         let programs = machine.as_ref().map(Machine::programs).unwrap_or_default();
         station.tasks = Tasks::new(&programs);
-        station.period_ms = period(config.scan, &programs, config.personality.scan.0);
+        station.period_ms = period(config.scan, &programs, config.vendor.scan.0);
         station.machine = machine;
         station.bindings = bindings;
         station.fault = None;

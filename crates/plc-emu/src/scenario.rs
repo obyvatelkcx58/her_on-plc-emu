@@ -1,5 +1,5 @@
 //! Scenario tests: a site started on free ports, and steps that write, wait and check through
-//! Modbus, as a master would, so that the maps, the personality and the programs are tested
+//! Modbus, as a master would, so that the maps, the vendor and the programs are tested
 //! together.
 //!
 //! ```toml
@@ -72,7 +72,7 @@
 //! host needs to compute it, the same way every run. The expectations of `within` are checked
 //! every 50 ms, of the host in real time and of the site in simulated time. Simulated time leaves
 //! out what belongs to the host's: a device answers at once, whatever the `delay`, `jitter` and
-//! `answer` of its personality, `time_scale` says nothing, and a site without a `seed` takes 1.
+//! `answer` of its vendor, `time_scale` says nothing, and a site without a `seed` takes 1.
 //! `plc-emu test --time real` or `--time simulated` runs every scenario so, whatever it says.
 //!
 //! **Report.** `plc-emu test --report FILE` writes how it went to a file as well, as JSON, for
@@ -653,11 +653,11 @@ impl Run<'_> {
         let single = self
             .running
             .device(device)
-            .is_some_and(|d| d.device.personality().supports(6))
+            .is_some_and(|d| d.device.vendor().supports(6))
             && !self
                 .running
                 .device(device)
-                .is_some_and(|d| d.device.personality().supports(16));
+                .is_some_and(|d| d.device.vendor().supports(16));
         let wait = self.timeout;
         let client = self.client(device).await?;
         let answer = match area {

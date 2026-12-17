@@ -8,7 +8,7 @@ its memory does not have, has a word order of its own, serves requests between t
 program, takes so many connections and no more, and its values move because a program moves them.
 `plc-emu` runs the device's program, in IEC 61131-3 Structured Text or Instruction List, or drawn
 in ladder, function blocks or a sequential function chart and exported as PLCopen XML, behind a
-register map, with the "personality" of a family of controllers on the wire.
+register map, with the "vendor" of a family of controllers on the wire.
 
 - **Programs**: Structured Text (ST) and Instruction List (IL), run once a scan, at an interval or
   on an event; ladder (LD), function block diagram (FBD) and sequential function chart (SFC) from
@@ -25,7 +25,7 @@ register map, with the "personality" of a family of controllers on the wire.
 - **Scenario tests** in TOML, run through Modbus as a master would, in real time or in a
   simulated one, in which minutes of a process take a moment and every run goes the same way.
 - **A REST API** to read the devices, set and force values, poke variables and inject faults.
-- **A probe** that measures a real controller with reads only, to calibrate a personality.
+- **A probe** that measures a real controller with reads only, to calibrate a vendor.
 
 ## Contents
 
@@ -98,16 +98,16 @@ listen = "0.0.0.0:5020"           # Modbus TCP
 serial = { port = "/dev/ttyUSB0" }   # Modbus RTU, beside listen or in its place: see Serial lines;
                                   # without the two the device is not on the network
 unit_id = 1
-personality = "schneider-modicon" # a built-in one, or a file
+vendor = "schneider-modicon" # a built-in one, or a file
 maps = ["maps/plc.toml"]
 programs = ["lib:control", "st/plc.st"]  # Structured Text, PLCopen XML, or a built-in library
-scan = "50ms"                     # left out, the tasks' interval or the personality's scan;
+scan = "50ms"                     # left out, the tasks' interval or the vendor's scan;
                                   # 0: cyclic, the next scan as soon as the last one ends
 params = { FLOW_MAX = 400.0 }     # global variables of the programs, set from here
 initial = { level = 55.0 }        # values of the map at start; an array's name sets every
                                   # element, "arr[3]" one
 access = { flow = "read-write" }  # what a master may do, against the map
-overrides = { timing = { delay = "5ms" }, clock = { offset = -2.5 } }   # of the personality
+overrides = { timing = { delay = "5ms" }, clock = { offset = -2.5 } }   # of the vendor
 replicate = 3                     # plc-1, plc-2, plc-3, at unit ids 1, 2 and 3
 on_fault = "stop"                 # a program error stops the device (stop), or is logged (continue)
 ```
@@ -135,8 +135,8 @@ replicate = 3                     # unit ids 11, 12 and 13 on one line
 Only `port` is a must. What is left out is as the Modbus specification has it: 19200 baud, `even`
 parity (or `odd`, or `none`), and 1 stop bit, 2 without parity.
 
-The maps, the programs and the personality do what they do over TCP, but for what a serial line has
-no place for: a device answers to its own unit id alone, whatever its personality says of others,
+The maps, the programs and the vendor do what they do over TCP, but for what a serial line has
+no place for: a device answers to its own unit id alone, whatever its vendor says of others,
 and `connections` does not count. A write to unit id 0 reaches every device of the line, and none
 answers it. A request with a wrong CRC gets no answer.
 
@@ -170,7 +170,7 @@ One TOML file per type of device, one line per value:
 ```toml
 [map]
 name = "Pump station"
-byte_order = "CDAB"  # of every value that does not say; the personality's if left out
+byte_order = "CDAB"  # of every value that does not say; the vendor's if left out
 address_base = 1     # 1: 40001 is holding register 0 on the wire; 0: it is register 1
 
 [points]
@@ -205,7 +205,7 @@ levelBand = { source = "alarms", bits = "6-7", labels = ["Normal", "Low", "Very 
 - `initial`: what a value holds when the device starts, 0 or no text when left out. A number,
   `true` or `false`, or the text of a string; a site's `initial` overrides it.
 - `access`: `read` (the default), `read-write` or `write`; `min` and `max` bound what a master may
-  write, and the personality says what a value out of range gets.
+  write, and the vendor says what a value out of range gets.
 - `retain = true`: the value outlives the emulator, where the site names a file to keep such
   values in (`retain` in `[site]`): a setpoint a device stores, a counter that goes on.
 - `count` makes a point an array: so many values of its type, one after another from its address.
@@ -228,7 +228,7 @@ master never reads half of one. A program reaches outside itself by name:
 
 - the values of its device's maps, by their names (in any case; anything but letters and digits
   written `_`), in engineering units; an array of the map is an array, `arr[i]`;
-- its device's memory, by direct address (`%MW100`, `x AT %MD10 : REAL`), where the personality
+- its device's memory, by direct address (`%MW100`, `x AT %MD10 : REAL`), where the vendor
   says; an array there takes one value of the address's size after another
   (`log AT %MW200 : ARRAY[0..9] OF INT`), and an array of `BOOL` at a bit one bit after another
   (`flags AT %MX300.0 : ARRAY[0..31] OF BOOL`);
@@ -451,7 +451,7 @@ heater(IN := temperature, ON_AT := 18.0, OFF_AT := 22.0);
 
 ## Vendors
 
-A personality is how a family of controllers behaves on the wire, whatever its program does. The
+A vendor is how a family of controllers behaves on the wire, whatever its program does. The
 built-in ones answer to their maker's name too (`schneider`, `rockwell`, `ge`, `siemens`,
 `beckhoff`, `advantech`); a site may name a file of its own, and `overrides` changes any key of one.
 
@@ -481,7 +481,7 @@ The others give no times: Rockwell gives one for each instruction on each contro
 kind; Beckhoff, CODESYS and OpenPLC run on processors of every size. Their scans take what they take
 the emulator until `[hardware]` gives times, from a data sheet or measured.
 
-**What is documented and what is assumed.** Each personality file lists in `references` the
+**What is documented and what is assumed.** Each vendor file lists in `references` the
 documents its values come from, and marks with `# assumed` the values no document gives:
 
 - Schneider Electric: requests served each MAST cycle (8 for a BMX P34 20, 32 for an M580
@@ -504,11 +504,11 @@ documents its values come from, and marks with `# assumed` the values no documen
 
 How long an answer takes, its jitter and how much longer a scan may run are not in any manual:
 they are assumptions until measured with `plc-emu probe`. `plc-emu vendor NAME` prints a
-personality with its references.
+vendor with its references.
 
 ## Timing and the probe
 
-A personality's `[timing]` says when and how fast a device answers:
+A vendor's `[timing]` says when and how fast a device answers:
 
 ```toml
 [timing]
@@ -551,7 +551,7 @@ What a manual does not say can be seen from outside. `plc-emu probe` asks a real
 reads only, functions 1, 2, 3, 4, 17 and 43, and never a function that writes: what it answers,
 how much a request may ask, what is past its memory, how long an answer takes, whether answers
 wait for the end of the scan and how often a value changes. With `--draft` it writes a
-personality that behaves as it saw:
+vendor that behaves as it saw:
 
 ```bash
 plc-emu probe 192.168.1.10 --unit 1 --register 100 --watch 200 --draft my-plc.toml
@@ -785,7 +785,7 @@ does: `wait = "2s"` takes two seconds, and a host too busy to scan on time can f
 runs at its own moment of it, and the scenario takes as long as the host needs to compute it, the
 same way every run. The example's `watchdog.toml` goes through half a minute of the station in
 well under a second. What belongs to the host's time is left out: a device answers at once,
-whatever the `delay`, `jitter` and `answer` of its personality, `time_scale` says nothing, and a
+whatever the `delay`, `jitter` and `answer` of its vendor, `time_scale` says nothing, and a
 site without a `seed` takes 1. So test the logic of the programs in simulated time, and how a
 device answers in real time. `plc-emu test --time simulated` (or `--time real`) runs every
 scenario so, whatever it says.
@@ -829,7 +829,7 @@ parameters and request bodies are exact; responses are described, with examples.
 | Method and path | What it does |
 | --- | --- |
 | `GET /api/health` | The site's name, uptime and devices |
-| `GET /api/devices` | Every device: address, serial line, personality, scan, state, counters, the time of its last scan on the emulator and on the hardware, how late its scans start (`late_us`, `max_late_us`, `mean_late_us`, `overruns`), and `here`, false when only its values are known: it runs in a [part of the site](#a-site-in-parts) that cannot be asked |
+| `GET /api/devices` | Every device: address, serial line, vendor, scan, state, counters, the time of its last scan on the emulator and on the hardware, how late its scans start (`late_us`, `max_late_us`, `mean_late_us`, `overruns`), and `here`, false when only its values are known: it runs in a [part of the site](#a-site-in-parts) that cannot be asked |
 | `GET /api/devices/{name}` | One device, with its programs, the notes on its maps, its timing, clock and hardware, and the instructions of its last scan |
 | `GET /api/devices/{name}/points` | The values of its maps, in engineering units; a string's, its text; an array's, each element as `name[3]` |
 | `PUT /api/devices/{name}/points/{point}` | `{"value": 12.5}`, or a string's `{"value": "text"}`, sets a value as its program would; `{"force": 12.5}` forces it, `{"force": null}` releases it |

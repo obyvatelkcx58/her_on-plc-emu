@@ -48,7 +48,7 @@ struct Shared {
 impl Shared {
     fn unit(&self, id: u8) -> Option<&Unit> {
         match self.units.as_slice() {
-            [only] if only.device.personality().unit_id == UnitIdPolicy::Any => Some(only),
+            [only] if only.device.vendor().unit_id == UnitIdPolicy::Any => Some(only),
             units => units.iter().find(|unit| unit.unit_id == id),
         }
     }
@@ -60,7 +60,7 @@ impl Shared {
     /// Takes a new connection, or refuses it.
     fn accept(self: &Arc<Self>, stream: TcpStream, peer: SocketAddr) -> Option<Guarded> {
         let first = self.first();
-        let limits = &first.personality().connections;
+        let limits = &first.vendor().connections;
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         if limits.max > 0 && open.len() >= limits.max as usize {
             first.stats().refused.fetch_add(1, Ordering::Relaxed);
@@ -114,7 +114,7 @@ impl Shared {
     ) -> Result<Option<Response>, ExceptionCode> {
         match self.unit(id) {
             Some(unit) => unit.answer(request).await,
-            None => match self.first().personality().unknown_unit {
+            None => match self.first().vendor().unknown_unit {
                 UnknownUnit::Silent => Ok(None),
                 UnknownUnit::GatewayTargetFailed => Err(ExceptionCode::GatewayTargetDevice),
                 UnknownUnit::GatewayPathUnavailable => Err(ExceptionCode::GatewayPathUnavailable),

@@ -66,7 +66,7 @@ pub struct Reachable {
 #[schema(example = json!({"mode": "exception", "code": 6, "seconds": "10s"}))]
 pub struct CommChange {
     /// `silent`: no answer; `exception`: every request gets an exception; `slow`: every answer
-    /// takes longer; `normal`: as the personality says.
+    /// takes longer; `normal`: as the vendor says.
     #[schema(pattern = "^(normal|silent|exception|slow)$")]
     pub mode: String,
     /// The exception code of `exception`; 4 when left out.

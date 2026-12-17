@@ -20,7 +20,7 @@ It provides:
 ## Repository Scope
 
 - The engine only: what any user of the emulator can use. The sites, maps, vendors and libraries of one's own devices belong in the project that uses the emulator, which may take this repository as a git submodule.
-- A built-in personality stands for a family of controllers and takes its values from its maker's documents: list them in `references` and mark `# assumed` every value they do not give.
+- A built-in vendor stands for a family of controllers and takes its values from its maker's documents: list them in `references` and mark `# assumed` every value they do not give.
 - `plc-emu probe` reads, never writes: function codes 1, 2, 3, 4, 17 and 43 only.
 
 ## Dev stack
@@ -48,7 +48,7 @@ Before making changes, read:
 
 - `README.md` covers what the emulator does and how to use it: the commands, the formats, the vendors, the REST API and the example. Keep it in step with the code.
 - Each format is documented once, in the module docs of the code that reads it; `README.md` shows it by example.
-- A personality says in its own file what it stands for and where its values come from (`description`, `references`, `# assumed`).
+- A vendor says in its own file what it stands for and where its values come from (`description`, `references`, `# assumed`).
 
 ## Development Principles
 
@@ -66,13 +66,13 @@ Before making changes, read:
 
 - Edition 2024. Formatting by `rustfmt.toml` (nightly options); lints by `[workspace.lints]` and `clippy.toml`, and warnings are errors.
 - No `unwrap`, `expect` or `panic!` outside tests, but for what cannot fail; an error says what was wrong and where (file, line, name).
-- A new key of a site, map, personality or scenario keeps `deny_unknown_fields`, gets a default that keeps the files of old working, and is documented where its format is.
+- A new key of a site, map, vendor or scenario keeps `deny_unknown_fields`, gets a default that keeps the files of old working, and is documented where its format is.
 - Unit tests next to the code, integration tests in `tests/`, the behaviour of a whole site as a scenario in `examples/*/tests`.
 
 ## Validation
 
 - `make fmt-check`, `make clippy` and `make test` pass: unit tests, doc tests and the scenarios of the examples.
 - `make check` reads the example site and its programs, `make scenarios` runs its scenario tests.
-- A personality: `plc-emu vendors NAME` prints it as it is read; a scenario shows what it changes.
+- A vendor: `plc-emu vendors NAME` prints it as it is read; a scenario shows what it changes.
 - Timing and the wire: try them with a Modbus master and, where they imitate a real controller, compare with `plc-emu probe` of one.
 - `make` lists the Makefile targets, `make -n <target>` shows what a target runs.

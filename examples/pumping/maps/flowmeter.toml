@@ -1,5 +1,5 @@
 # The flow meter of the example: an instrument with input registers only, which answers its own
-# unit id and no other (personality generic, unit_id strict).
+# unit id and no other (vendor generic, unit_id strict).
 
 [map]
 name = "Example flow meter"

@@ -5,7 +5,7 @@
 //! | Method and path | What it does |
 //! | --- | --- |
 //! | `GET /api/health` | The site's name, uptime and devices, and how late the world's scans start |
-//! | `GET /api/devices` | Every device: address, serial line, personality, scan, state, counters, how late its scans start (`late_us`, `max_late_us`, `mean_late_us`, and `overruns`: the scans so late that a cycle was left out); `here`: false when only its values are known |
+//! | `GET /api/devices` | Every device: address, serial line, vendor, scan, state, counters, how late its scans start (`late_us`, `max_late_us`, `mean_late_us`, and `overruns`: the scans so late that a cycle was left out); `here`: false when only its values are known |
 //! | `GET /api/devices/{name}` | One device, with its programs and the notes on its maps |
 //! | `GET /api/devices/{name}/points` | The values of its maps, in engineering units; a string's, its text; an array's, each element as `name[3]` |
 //! | `PUT /api/devices/{name}/points/{point}` | `{"value": 12.5}` (`{"value": "text"}` for a string) sets a value as its program would; `{"force": 12.5}` forces it, `{"force": null}` releases it |
@@ -315,7 +315,7 @@ fn summary(api: &Api, at: usize, runtime: &Runtime) -> Json_ {
     json!({
         "name": reach.name,
         "description": station.config.description,
-        "personality": device.personality().name,
+        "vendor": device.vendor().name,
         "address": reach.address.map(|a| a.to_string()),
         "serial": reach.serial.as_ref().map(|s| s.to_string()),
         "here": station.config.here,
@@ -387,7 +387,7 @@ async fn health(State(api): State<Arc<Api>>) -> Reply {
 
 /// Every device.
 ///
-/// Its address, serial line, personality, scan, state and counters, the time of its last scan on the emulator
+/// Its address, serial line, vendor, scan, state and counters, the time of its last scan on the emulator
 /// and on the hardware, and how late its scans start (`late_us`, `max_late_us`, `mean_late_us`,
 /// and `overruns`: the scans so late that a cycle was left out). `here` is false for one that
 /// runs in another part of the site which cannot be asked: only its values are known then.
@@ -441,9 +441,9 @@ async fn device(State(api): State<Arc<Api>>, Path(name): Path<String>) -> Reply 
             .collect::<Vec<_>>()
     );
     answer["notes"] = json!(station.device.notes());
-    answer["timing"] = json!(station.device.personality().timing);
-    answer["clock"] = json!(station.device.personality().clock);
-    answer["hardware"] = json!(station.device.personality().hardware);
+    answer["timing"] = json!(station.device.vendor().timing);
+    answer["clock"] = json!(station.device.vendor().clock);
+    answer["hardware"] = json!(station.device.vendor().hardware);
     let count = station.instructions;
     answer["instructions"] = json!({ "bit": count.bit, "word": count.word, "float": count.float });
     Ok(Json(answer))

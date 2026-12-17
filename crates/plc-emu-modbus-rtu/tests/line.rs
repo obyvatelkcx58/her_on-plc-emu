@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use plc_emu_core::{Comm, Device, EventLog, Vendor, RegisterMap, SiteTime};
+use plc_emu_core::{Comm, Device, EventLog, RegisterMap, SiteTime, Vendor};
 use plc_emu_modbus::Endpoint;
 use plc_emu_modbus_rtu::{Line, Parity, Serial};
 use plc_emu_serial::Port;
@@ -45,16 +45,16 @@ const FILL_2: &str = "02 03 02 00 c8 fd d2";
 
 /// A device with plain memory around its map, whose `fill` is `fill`.
 fn device(fill: f64) -> Device {
-    let mut personality = Vendor::default();
-    personality.functions.extend([7, 8]);
-    personality.addressing.words = 1000;
-    personality.addressing.bits = 3000;
-    personality.identity.vendor_name = "Maker".into();
-    personality.identity.product_code = "Model 1".into();
-    personality.identity.server_id = 42;
+    let mut vendor = Vendor::default();
+    vendor.functions.extend([7, 8]);
+    vendor.addressing.words = 1000;
+    vendor.addressing.bits = 3000;
+    vendor.identity.vendor_name = "Maker".into();
+    vendor.identity.product_code = "Model 1".into();
+    vendor.identity.server_id = 42;
     let map = RegisterMap::parse(MAP, "test", "test").unwrap();
     let events = Arc::new(EventLog::new(64));
-    let device = Device::new("dev", personality, &[map], &BTreeMap::new(), events).unwrap();
+    let device = Device::new("dev", vendor, &[map], &BTreeMap::new(), events).unwrap();
     set(&device, "fill", fill);
     device
 }
