@@ -1277,7 +1277,8 @@ impl<'a> Exec<'a> {
         self.arguments(declared, this, call, inputs, in_outs, false)?;
         // Where a task of its own runs a block, a program that calls it passes its values, and
         // the task runs its statements.
-        let runs_it = |program: &Program| program.is_block && program.at == this;
+        let runs_it =
+            |program: &Program| program.is_block && (program.at, program.pou) == (this, class);
         if code.programs.iter().any(runs_it)
             && !self.program.is_some_and(|program| runs_it(&code.programs[program]))
         {
