@@ -802,7 +802,8 @@ impl Machine {
             .share(&self.code.overlaps, 0, &mut self.cells, at, 1);
     }
 
-    /// The global variables other machines may share: name as spelled, and type.
+    /// The global variables other machines may share: name as spelled, and type. Where several
+    /// resources have one of the same name, that of the resource is in front, `Cpu1.own`.
     pub fn globals(&self) -> Vec<(String, Type)> {
         { self.code.globals.iter() }
             .filter(|var| var.is_own() && is_portable(&var.ty))
@@ -814,11 +815,13 @@ impl Machine {
     /// and its type, if another machine may share it: one of elementary values, or an array of
     /// them.
     pub fn global(&self, name: &str) -> Option<(usize, Type)> {
-        let mut names = name.split('.');
-        let first = names.next()?;
-        let var = { self.code.globals.iter() }.find(|var| var.name == first && var.is_own())?;
+        let mut globals = self.code.globals.iter().filter(|var| var.is_own());
+        let (var, rest) = globals.find_map(|var| {
+            let rest = name.strip_prefix(&var.name)?;
+            (rest.is_empty() || rest.starts_with('.')).then_some((var, rest))
+        })?;
         let (mut at, mut ty) = (var.offset, var.ty.clone());
-        for field in names {
+        for field in rest.split('.').skip(1) {
             let (offset, inner) = self.code.member(&ty, field)?;
             at += offset;
             ty = inner;

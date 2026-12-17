@@ -83,6 +83,52 @@ fn pointers_access_paths_and_the_settings_of_a_configuration() {
     );
 }
 
+#[test]
+fn each_resource_has_its_own_variables_tasks_and_programs() {
+    let resource = |name: &str, step: u32, interval: &str| {
+        format!(
+            r#"<resource name="{name}"><task name="Cyclic" interval="{interval}" priority="1">
+              <pouInstance name="main" typeName="Main"/></task>
+              <globalVars persistent="true"><variable name="step"><type><INT/></type>
+                <initialValue><simpleValue value="{step}"/></initialValue></variable></globalVars>
+              </resource>"#
+        )
+    };
+    let xml = format!(
+        r#"<project><types><pous>
+          <pou name="Main" pouType="program"><interface>
+            <localVars><variable name="n"><type><INT/></type></variable></localVars>
+            <externalVars><variable name="step"><type><INT/></type></variable></externalVars>
+            </interface><body><ST><p>n := n + step;</p></ST></body></pou></pous></types>
+          <instances><configurations><configuration name="Plant">{}{}
+          </configuration></configurations></instances></project>"#,
+        resource("Left", 1, "T#100ms"),
+        resource("Right", 10, "T#500ms"),
+    );
+    let converted = plc_emu_plcopen::to_st(&xml, "plant.xml").unwrap();
+    assert_eq!(converted.warnings, Vec::<String>::new(), "{}", converted.st);
+    assert!(converted.st.contains("VAR_GLOBAL PERSISTENT"));
+    let unit = parse(&converted.st, "plant.st").unwrap_or_else(|e| panic!("{e}\n{}", converted.st));
+    let mut machine = Machine::build(&[&unit], &[], &mut NoHost::default())
+        .unwrap_or_else(|e| panic!("{e}\n{}", converted.st));
+    let programs: Vec<(String, Option<i64>)> = { machine.programs().into_iter() }
+        .map(|program| (program.name, program.interval_ms))
+        .collect();
+    assert_eq!(
+        programs,
+        [
+            ("Left.main".to_owned(), Some(100)),
+            ("Right.main".to_owned(), Some(500))
+        ]
+    );
+    for index in [0, 0, 1] {
+        run(&mut machine, index, 0);
+    }
+    assert_eq!(machine.watch("Left.main.n"), Some(Value::Int(2)));
+    assert_eq!(machine.watch("Right.main.n"), Some(Value::Int(10)));
+    assert_eq!(machine.watch("Right.step"), Some(Value::Int(10)));
+}
+
 /// A project of one function and one program, whose body is `il`.
 fn listed(il: &str) -> plc_emu_plcopen::Conversion {
     let variable =

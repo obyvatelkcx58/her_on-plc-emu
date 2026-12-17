@@ -337,11 +337,13 @@ fn var_blocks(out: &mut Output, holder: Node<'_, '_>, pou: &str) -> Result<()> {
             _ => continue,
         };
         let mut head = keyword.to_owned();
-        if flag(block, "constant") {
-            head.push_str(" CONSTANT");
+        for word in ["CONSTANT", "RETAIN", "PERSISTENT"] {
+            if flag(block, &word.to_lowercase()) {
+                head.push_str(&format!(" {word}"));
+            }
         }
-        if flag(block, "retain") {
-            head.push_str(" RETAIN");
+        if flag(block, "nonretain") {
+            head.push_str(" NON_RETAIN");
         }
         let mut lines = Vec::new();
         for variable in children(block, "variable") {
@@ -349,8 +351,7 @@ fn var_blocks(out: &mut Output, holder: Node<'_, '_>, pou: &str) -> Result<()> {
                 let name = named(variable)?.to_uppercase();
                 if !out.globals.insert(name.clone()) {
                     out.warnings.push(format!(
-                        "{pou}: the global variable {} is declared again; every resource runs \
-                         in one machine, so they share the first one",
+                        "{pou}: the global variable {} is declared again: the first one counts",
                         named(variable)?
                     ));
                     continue;
@@ -510,7 +511,10 @@ fn convert_configuration(out: &mut Output, configuration: Node<'_, '_>) -> Resul
     let name = named(configuration)?;
     out.line(&format!("CONFIGURATION {name}"));
     var_blocks(out, configuration, &name)?;
+    let globals = out.globals.clone();
     for resource in children(configuration, "resource") {
+        // Each resource has global variables of its own.
+        out.globals.clone_from(&globals);
         let resource_name = named(resource)?;
         out.line(&format!("RESOURCE {resource_name} ON PLC"));
         var_blocks(out, resource, &resource_name)?;

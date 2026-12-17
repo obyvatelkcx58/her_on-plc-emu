@@ -1608,6 +1608,14 @@ impl<'u, 'r> Compiler<'u, 'r> {
                             format!("{} is FINAL: nothing overrides it", ast.label),
                         ));
                     }
+                    // Vendors whose function blocks have methods do not have the word.
+                    let says_so = ast.is_override || base.is_abstract;
+                    if !says_so && self.code.pous[index].kind == PouKind::Class {
+                        return Err(self.error(
+                            ast.pos,
+                            format!("{} is in what it extends: say OVERRIDE", ast.label),
+                        ));
+                    }
                     if self.signature(overridden) != self.signature(method) {
                         return Err(self.error(
                             ast.pos,
@@ -2235,17 +2243,18 @@ impl<'u, 'r> Compiler<'u, 'r> {
 
     /// Why a name stands for nothing.
     fn unknown(&self, name: &str, pos: Pos) -> Error {
+        let first = name.split('.').next().unwrap_or(name);
         let found: Vec<&str> = { 0..self.resources.len() }
-            .filter(|resource| self.is_in(Some(*resource), name))
+            .filter(|resource| self.is_in(Some(*resource), first))
             .map(|resource| self.resources[resource].as_str())
             .collect();
         self.error(
             pos,
             match (self.within, found.as_slice()) {
                 (_, []) => format!("{name} is not declared"),
-                (Some(within), _) => format!("{} has no {name}", self.resources[within]),
+                (Some(within), _) => format!("{} has no {first}", self.resources[within]),
                 (None, found) => format!(
-                    "{name} is not the same in {}: say which, as {}.{name}",
+                    "{first} is not the same in {}: say which, as {}.{first}",
                     found.join(" and in "),
                     found[0]
                 ),
@@ -2288,6 +2297,12 @@ impl<'u, 'r> Compiler<'u, 'r> {
             return Ok(());
         }
         match current.or_else(of_class) {
+            Some(var)
+                if current.is_none() && matches!(var.class, VarClass::InOut | VarClass::Temp) =>
+            {
+                let why = "is for the statements of its block: a method has parameters of its own";
+                Err(self.error(pos, format!("{} {why}", var.label)))
+            }
             Some(var) => self.reach(var.access, var.owner, &var.label, pos),
             None => Ok(()),
         }
@@ -2940,6 +2955,37 @@ impl<'u, 'r> Compiler<'u, 'r> {
         Ok(())
     }
 
+    /// The type of what a function or a method gives.
+    fn result(&self, index: usize, pos: Pos) -> Result<Type, Error> {
+        let pou = &self.code.pous[index];
+        let ty = pou.ret.map(|slot| pou.vars[slot as usize].ty.clone());
+        ty.ok_or_else(|| {
+            let problem = "has no result: call it in a statement of its own";
+            self.error(pos, format!("{} {problem}", pou.label))
+        })
+    }
+
+    /// The call of a function that the sources declare, and its number, if `name` is one.
+    fn function_call(
+        &mut self,
+        name: &str,
+        args: &[Arg],
+        pos: Pos,
+    ) -> Result<Option<(usize, Call)>, Error> {
+        self.unambiguous(name, pos)?;
+        let Some(index) = self.find_pou(name) else {
+            return Ok(None);
+        };
+        if self.code.pous[index].kind != PouKind::Function {
+            return Err(self.error(pos, format!("{name} is not a function")));
+        }
+        if let Some(current) = self.current {
+            self.calls.insert((current, index));
+        }
+        let call = self.call(Callee::Function(index), name, args, pos)?;
+        Ok(Some((index, call)))
+    }
+
     fn call_expr(
         &mut self,
         callee: &Expr,
@@ -2953,36 +2999,15 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 Callee::StdMethod(..) => return Ok((Ir::Call(Box::new(call)), Some(Type::Bool))),
                 _ => return Err(self.error(pos, no_value)),
             };
-            let pou = &self.code.pous[method];
-            let Some(slot) = pou.ret else {
-                return Err(self.error(
-                    pos,
-                    format!(
-                        "{} has no result: call it in a statement of its own",
-                        pou.label
-                    ),
-                ));
-            };
-            let ty = pou.vars[slot as usize].ty.clone();
+            let ty = self.result(method, pos)?;
             return Ok((Ir::Call(Box::new(call)), Some(ty)));
         }
         let Some(name) = dotted(callee) else {
             return Err(self.error(pos, no_value));
         };
-        self.unambiguous(&name, pos)?;
-        if let Some(index) = self.find_pou(&name) {
-            if self.code.pous[index].kind != PouKind::Function {
-                return Err(self.error(pos, format!("{name} is not a function")));
-            }
-            if let Some(current) = self.current {
-                self.calls.insert((current, index));
-            }
-            let call = self.call(Callee::Function(index), &name, args, pos)?;
-            let ty = self.code.pous[index]
-                .vars
-                .first()
-                .map(|result| result.ty.clone());
-            return Ok((Ir::Call(Box::new(call)), ty));
+        if let Some((function, call)) = self.function_call(&name, args, pos)? {
+            let ty = self.result(function, pos)?;
+            return Ok((Ir::Call(Box::new(call)), Some(ty)));
         }
         if name.contains('.') {
             let first = name.split('.').next().unwrap_or_default();
@@ -3961,15 +3986,20 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 }
             };
         self.given_once(args, name)?;
+        // EN and ENO have no place among the arguments by order.
+        let order = params.iter().copied();
+        let order: Vec<u32> = order
+            .filter(|slot| !matches!(vars[*slot as usize].0.as_str(), "EN" | "ENO"))
+            .collect();
         let mut call = Call::new(callee, pos);
         let mut next = 0;
         let mut given = Vec::with_capacity(args.len());
         for arg in args {
             let slot = match &arg.name {
                 None => {
-                    let Some(&slot) = params.get(next) else {
+                    let Some(&slot) = order.get(next) else {
                         return Err(
-                            self.error(arg.pos, format!("{name} takes {} arguments", params.len()))
+                            self.error(arg.pos, format!("{name} takes {} arguments", order.len()))
                         );
                     };
                     next += 1;
@@ -4005,7 +4035,9 @@ impl<'u, 'r> Compiler<'u, 'r> {
             if given.contains(&slot) {
                 return Err(self.error(arg.pos, format!("{name} is given {parameter} twice")));
             }
-            given.push(slot);
+            if arg.value.is_some() || class != VarClass::InOut {
+                given.push(slot);
+            }
             let number = if by_position {
                 params.iter().position(|known| *known == slot).unwrap_or(0) as u32
             } else {
@@ -4059,13 +4091,38 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 }
             }
         }
-        if matches!(call.callee, Callee::Super(_))
-            && !(call.inputs.is_empty() && call.in_outs.is_empty() && call.outputs.is_empty())
-        {
-            return Err(self.error(
-                pos,
-                "SUPER() takes no arguments: the block's inputs are its own",
-            ));
+        let is_whole = match &call.callee {
+            Callee::Super(_) => {
+                if !(call.inputs.is_empty() && call.in_outs.is_empty() && call.outputs.is_empty()) {
+                    return Err(self.error(
+                        pos,
+                        "SUPER() takes no arguments: the block's inputs are its own",
+                    ));
+                }
+                true
+            }
+            // A task calls a program, with what the configuration says.
+            Callee::Block(place) => matches!(place.ty, Type::Fb(index)
+                if self.code.pous[index].kind == PouKind::Program),
+            _ => false,
+        };
+        let by_order = !args.is_empty() && args.iter().all(|arg| arg.name.is_none());
+        let left_out = order.iter().find(|slot| {
+            let (_, class, ty) = &vars[**slot as usize];
+            let needed = match class {
+                VarClass::InOut => true,
+                VarClass::Input => by_order || matches!(ty, Type::Open { .. }),
+                _ => false,
+            };
+            needed && !given.contains(slot)
+        });
+        if let Some(slot) = left_out.filter(|_| !is_whole) {
+            let (parameter, class, _) = &vars[*slot as usize];
+            let why = match class {
+                VarClass::InOut => "a VAR_IN_OUT is a variable of the caller",
+                _ => "a call without names gives every input",
+            };
+            return Err(self.error(pos, format!("{name} needs {parameter}: {why}")));
         }
         Ok(call)
     }
@@ -4345,6 +4402,12 @@ impl Visitor for Compiler<'_, '_> {
                 _ => false,
             };
         if !instance {
+            // A function may have no result.
+            if let Some(name) = dotted(callee)
+                && let Some((_, call)) = self.function_call(&name, args, pos)?
+            {
+                return Ok(Stmt::Eval(Ir::Call(Box::new(call))));
+            }
             return Ok(Stmt::Eval(self.call_expr(callee, args, pos)?.0));
         }
         let (place, _) = self.place(callee)?;

@@ -1528,7 +1528,12 @@ impl<'a> Parser<'a> {
                 }
                 "RESOURCE" if !in_resource => {
                     self.next();
-                    let (_, name, _) = self.name()?;
+                    let (_, name, pos) = self.name()?;
+                    let mut known = unit.resources[outer..].iter();
+                    if known.any(|known| known.name.eq_ignore_ascii_case(&name)) {
+                        let problem = format!("RESOURCE {name} is declared twice");
+                        return Err(Error::new(self.file, pos, problem));
+                    }
                     if self.eat_word("ON") {
                         self.name()?;
                     }
@@ -1544,7 +1549,11 @@ impl<'a> Parser<'a> {
                 }
                 "TASK" => {
                     self.next();
-                    let (name, _, _) = self.name()?;
+                    let (name, label, pos) = self.name()?;
+                    if { unit.resources[at].tasks.iter() }.any(|known| known.name == name) {
+                        let problem = format!("TASK {label} is declared twice");
+                        return Err(Error::new(self.file, pos, problem));
+                    }
                     let mut interval_ms = None;
                     let mut priority = None;
                     let mut single = None;

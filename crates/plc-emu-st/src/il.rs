@@ -800,6 +800,11 @@ impl Kind {
         *self == Kind::known("BOOL")
     }
 
+    fn is_integer(&self) -> bool {
+        let ty = self.declared().and_then(Type::elementary);
+        matches!(ty, Some(Type::Int { .. }))
+    }
+
     /// Whether a variable of this type holds what one of the other does: a `WORD`, a `UINT`.
     fn holds(&self, other: &Kind) -> bool {
         let ty = |kind: &Kind| Type::elementary(kind.declared()?);
@@ -1187,6 +1192,10 @@ impl Writer<'_> {
             return Ok(None);
         }
         let mut value = self.current("a condition")?.boolean();
+        if value.kind.is_integer() {
+            value.text = format!("{} <> 0", value.beside(BinOp::Ne, true));
+            value.shape = Shape::Binary(BinOp::Ne);
+        }
         value.kind = Kind::known("BOOL");
         self.result = Some(value);
         if live {
