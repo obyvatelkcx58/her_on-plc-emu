@@ -111,11 +111,12 @@ pub fn to_st(
     exit: Exit<'_>,
     types: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Body, Error> {
-    let error = |(line, message): Fault| Error::new(file, Pos { line, col: 1 }, message);
+    let error = |(line, col, message): Fault| Error::new(file, Pos { line, col }, message);
     let mut reader = Reader {
         chars: without_comments(source),
         at: 0,
         line: 1,
+        col: 1,
         labels: HashMap::new(),
         types,
     };
@@ -151,6 +152,7 @@ pub fn to_st(
                 let Some(to) = reader.labels.get(&label.to_uppercase()) else {
                     return Err(error((
                         instruction.line,
+                        1,
                         format!("there is no label {label}"),
                     )));
                 };
@@ -187,14 +189,14 @@ pub fn to_st(
         known = kinds;
     }
     let line = known.keys().next().map_or(1, |at| flow.code[*at].line);
-    Err(error((line, unknown("comes to this label"))))
+    Err(error((line, 1, unknown("comes to this label"))))
 }
 
 /// The type of the current result at each label it is still needed at.
 type Kinds = BTreeMap<usize, Kind>;
 
 /// What is wrong, and in which line.
-type Fault = (u32, String);
+type Fault = (u32, u32, String);
 type Result<T, E = Fault> = std::result::Result<T, E>;
 
 /// On what an instruction depends: nothing, the current result, or its opposite.
@@ -323,6 +325,7 @@ struct Reader<'a> {
     chars: Vec<char>,
     at: usize,
     line: u32,
+    col: u32,
     /// The instruction each label stands before, by its name in upper case.
     labels: HashMap<String, usize>,
     types: &'a dyn Fn(&str) -> Option<String>,
@@ -342,6 +345,9 @@ impl Reader<'_> {
     fn bump(&mut self) {
         if self.peek() == Some('\n') {
             self.line += 1;
+            self.col = 1;
+        } else {
+            self.col += 1;
         }
         self.at += 1;
     }
@@ -364,7 +370,7 @@ impl Reader<'_> {
     }
 
     fn fault<T>(&self, message: impl Into<String>) -> Result<T> {
-        Err((self.line, message.into()))
+        Err((self.line, self.col, message.into()))
     }
 
     fn word(&mut self) -> String {
@@ -458,7 +464,9 @@ impl Reader<'_> {
         loop {
             self.skip(true);
             match (self.peek(), group) {
-                (None, Some(line)) => return Err((line, "this ( is never closed".into())),
+                (None, Some(line)) => {
+                    return Err((line, 1, "this ( is never closed".into()));
+                }
                 (None, None) => return Ok(code),
                 (Some(')'), Some(_)) => {
                     self.bump();
@@ -466,29 +474,29 @@ impl Reader<'_> {
                 }
                 _ => {}
             }
-            let line = self.line;
+            let (line, col) = (self.line, self.col);
             let word = self.head();
             if word.is_empty() {
                 let found = self.until(&['\n']);
-                return Err((line, format!("expected an instruction, found {found}")));
+                return Err((line, col, format!("expected an instruction, found {found}")));
             }
             self.skip(false);
             if self.starts(":=") {
-                return Err((line, format!("{word} := is not an instruction of IL")));
+                return Err((line, col, format!("{word} := is not an instruction of IL")));
             }
             if self.eat(':') {
                 if word.contains(['.', '[', '^']) {
-                    return Err((line, format!("{word} is no name for a label")));
+                    return Err((line, col, format!("{word} is no name for a label")));
                 }
                 if group.is_some() {
-                    return Err((line, format!("the label {word} is inside parentheses")));
+                    return Err((line, col, format!("the label {word} is inside parentheses")));
                 }
                 if self
                     .labels
                     .insert(word.to_uppercase(), code.len())
                     .is_some()
                 {
-                    return Err((line, format!("two labels are named {word}")));
+                    return Err((line, col, format!("two labels are named {word}")));
                 }
                 continue;
             }
@@ -498,7 +506,7 @@ impl Reader<'_> {
                 Op::Load { .. } | Op::Not | Op::Binary { .. } | Op::Function(..) | Op::Formal(..)
             );
             if group.is_some() && !simple {
-                return Err((line, format!("{word} cannot be inside parentheses")));
+                return Err((line, col, format!("{word} cannot be inside parentheses")));
             }
             code.push(Instruction { line, op });
         }
@@ -588,18 +596,25 @@ impl Reader<'_> {
     }
 
     fn name(&mut self, word: &str) -> Result<String> {
+        let start = self.col;
         match self.until(&[')', '\n']) {
             name if name.is_empty() => self.fault(format!("{word} takes an operand")),
-            name => self.alone(name),
+            name => self.alone_at(name, start),
         }
     }
 
     /// An operand, after which nothing else may stand in its line: `LD a AND b` is two
     /// instructions.
     fn alone(&self, operand: String) -> Result<String> {
+        self.alone_at(operand, self.col)
+    }
+
+    fn alone_at(&self, operand: String, start: u32) -> Result<String> {
         let (mut depth, mut quote, mut before) = (0, None, None);
         let mut chars = operand.chars();
+        let mut offset = 0u32;
         while let Some(c) = chars.next() {
+            offset += 1;
             let in_word = |c: char| c.is_alphanumeric() || c == '_';
             match quote {
                 Some(_) if c == '$' => {
@@ -612,7 +627,12 @@ impl Reader<'_> {
                     let ends = before.is_some_and(|c| in_word(c) || "])^'\"".contains(c));
                     let begins = rest.starts_with(|c| in_word(c) || "%'\"".contains(c));
                     if depth == 0 && ends && begins {
-                        return self.fault(format!("{rest} belongs in a line of its own"));
+                        let at = start.saturating_add(offset);
+                        return Err((
+                            self.line,
+                            at,
+                            format!("{rest} belongs in a line of its own"),
+                        ));
                     }
                 }
                 None => match c {
@@ -686,7 +706,7 @@ impl Reader<'_> {
             parameters.push((head, value));
             self.skip(true);
             if !self.eat(',') && self.peek() != Some(')') {
-                return Err((open, "this ( is never closed".into()));
+                return Err((open, 1, "this ( is never closed".into()));
             }
         }
     }
@@ -974,7 +994,7 @@ struct Writer<'a> {
 
 impl Writer<'_> {
     fn fault<T>(&self, message: impl Into<String>) -> Result<T> {
-        Err((self.line, message.into()))
+        Err((self.line, 1, message.into()))
     }
 
     fn push(&mut self, statement: String) {
@@ -1003,7 +1023,11 @@ impl Writer<'_> {
         let is_label = |at: usize| targets.values().any(|to| *to == at);
         for to in targets.values().filter(|to| live[**to]) {
             if *to == 0 {
-                return Err((code[0].line, "nothing is loaded before this label".into()));
+                return Err((
+                    code[0].line,
+                    1,
+                    "nothing is loaded before this label".into(),
+                ));
             }
             self.joins.entry(*to).or_insert(Join {
                 name: format!("_il_{}part{}", self.scope, number(*to)),
@@ -1078,7 +1102,7 @@ impl Writer<'_> {
         hidden.extend(self.kept);
         let mut kinds = Kinds::new();
         for (at, join) in self.joins {
-            let kind = join.kind().map_err(|message| (join.line, message))?;
+            let kind = join.kind().map_err(|message| (join.line, 1, message))?;
             hidden.push((join.name, kind.declared().unwrap_or("").to_owned()));
             kinds.insert(at, kind);
         }

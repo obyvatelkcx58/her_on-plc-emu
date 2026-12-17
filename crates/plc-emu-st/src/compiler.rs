@@ -1649,7 +1649,11 @@ impl<'u, 'r> Compiler<'u, 'r> {
         let mut flat = Vec::new();
         self.init_items(elem, items, &mut flat, dims, pos)?;
         let default = self.default_value(elem, 0, pos)?;
-        flat.resize(dims.iter().product(), default);
+        let room = dims.iter().product();
+        if flat.len() > room {
+            return Err(self.error(pos, format!("more than the {room} values the array holds")));
+        }
+        flat.resize(room, default);
         Ok(flat)
     }
 

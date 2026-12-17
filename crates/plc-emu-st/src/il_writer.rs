@@ -182,8 +182,8 @@ impl<'a> IlWriter<'a> {
     }
 
     /// A call: its operands on its line, its parameters with names one a line.
-    fn calling(&mut self, open: String, (named, params): Params) {
-        if !named && params.iter().all(|(_, worked)| worked.is_empty()) {
+    fn calling(&mut self, open: String, (_, params): Params) {
+        if params.iter().all(|(_, worked)| worked.is_empty()) {
             let texts: Vec<&str> = params.iter().map(|(text, _)| text.as_str()).collect();
             let line = format!("{open}{})", texts.join(", "));
             self.items.push(Item::Code(0, line));
@@ -784,6 +784,13 @@ impl Visitor for IlWriter<'_> {
 
     /// A call of a function or a method for its value.
     fn visit_call(&mut self, expr: &Expr, callee: &Expr, args: &[Arg]) -> Done {
+        if matches!(callee, Expr::Member(..)) {
+            self.fragment(
+                expr,
+                "IL calls no method, nor a function of a namespace, for its value",
+            );
+            return Ok(());
+        }
         if !is_operand(callee) {
             self.fragment(expr, "IL calls no method of what a call gives");
             return Ok(());

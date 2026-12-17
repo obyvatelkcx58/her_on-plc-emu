@@ -1072,7 +1072,14 @@ impl<'a> Parser<'a> {
     /// `error` with its line where `place` puts it.
     fn moved(&self, error: Error, place: impl Fn(u32) -> u32) -> Error {
         let line = place(error.pos.line);
-        Error::new(self.file, Pos { line, col: 1 }, error.message)
+        Error::new(
+            self.file,
+            Pos {
+                line,
+                col: error.pos.col,
+            },
+            error.message,
+        )
     }
 
     /// The `VAR` blocks at the head of a program; its `VAR_GLOBAL` ones go to the unit, and its
