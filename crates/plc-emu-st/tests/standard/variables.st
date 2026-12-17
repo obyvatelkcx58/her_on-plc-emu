@@ -214,7 +214,7 @@ END_VAR
     m := Sum(of_these := b);
     c(grid := g);
     k := r.Last(a);
-//! n := Sum(g); -> ARRAY OF ARRAY OF INT does not go into ARRAY[*] OF INT
+//! n := Sum(g); -> ARRAY[2..3] OF ARRAY[5..6] OF INT does not go into ARRAY[*] OF INT
 //! n := Sum(5); -> this is not a variable
 END_PROGRAM
 //= P.n = 6

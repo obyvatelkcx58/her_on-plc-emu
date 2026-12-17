@@ -230,7 +230,7 @@ END_VAR
     moves1 ?= opens1;
     is_valve := moves1 = NULL;
 //! moves1 := v; -> Valve does not implement Moves
-//! moves1 := opens1; -> an interface does not go into an interface
+//! moves1 := opens1; -> Opens does not go into Moves
 //! a := opens1.Close(); -> Opens has no method CLOSE
 //! a := none.Open(1); -> a reference that refers to nothing (NULL) is followed
 END_PROGRAM

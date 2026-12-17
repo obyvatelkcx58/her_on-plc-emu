@@ -40,8 +40,8 @@ END_VAR
         Fill, Drain: n := 1;
         Mode#Rinse: n := 2;
     END_CASE;
-//! m := Light#Red; -> an enumeration does not go into an enumeration
-//! a := m = l; -> an enumeration = an enumeration makes no sense
+//! m := Light#Red; -> LIGHT does not go into MODE
+//! a := m = l; -> MODE = LIGHT makes no sense
 //! a := Idle = Idle; -> IDLE is a value of MODE and of LIGHT: say which, as MODE#IDLE
 //! l := Purple; -> PURPLE is not declared
 END_PROGRAM
@@ -164,7 +164,7 @@ END_VAR
     c := b;
     t := a.filled.PT;
 //! a.depth := 1; -> there is no DEPTH in it
-//! a := n; -> a structure does not go into a structure
+//! a := n; -> LIMITS does not go into TANK
 //! a := 5; -> an integer does not go into a structure
 END_PROGRAM
 //= P.a.alarm.low = 10

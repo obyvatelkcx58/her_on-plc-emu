@@ -102,8 +102,8 @@ END_VAR
     r := 2;
     s := 'abcdef';
 //! n := 'a'; -> CHAR does not go into INT
-//! n := p; -> a structure does not go into INT
-//! p := a; -> ARRAY OF a structure does not go into a structure
+//! n := p; -> POINT does not go into INT
+//! p := a; -> ARRAY[0..1] OF POINT does not go into POINT
 //! k := 2; -> a constant cannot be changed
 //! 2 := n; -> this is not a variable
 //! nothing := 1; -> NOTHING is not declared

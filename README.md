@@ -457,7 +457,8 @@ ACTION pump: speed := 1500.0; END_ACTION
 tools that take it; others may refuse it:
 
 - conversions that may lose something, without a function: a `REAL` into an `INT`, a `DINT` into an
-  `INT`, an integer into a `BOOL` or an enumeration, a number of milliseconds into a `TIME`;
+  `INT`, an integer into a `BOOL`, `TRUE` unless it is 0, or into an enumeration, a number of
+  milliseconds into a `TIME`;
 - an integer as a condition, true unless it is 0; arithmetic on bit strings, `AND` and `NOT` on
   numbers, `MOD` on a `REAL`; `=` and `<>` on whole arrays, structures and function blocks; two
   equal labels in a `CASE`, where the first one counts;

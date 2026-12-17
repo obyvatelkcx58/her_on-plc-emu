@@ -977,7 +977,7 @@ fn what_does_not_add_up_is_refused_before_it_runs() {
     assert_eq!(error("b := r;"), "test.st:4:1: REAL does not go into BOOL");
     assert_eq!(
         error("a := i;"),
-        "test.st:4:1: INT does not go into ARRAY OF INT"
+        "test.st:4:1: INT does not go into ARRAY[1..2] OF INT"
     );
     assert_eq!(
         error("i := Nope(1);"),
@@ -1025,7 +1025,7 @@ fn what_does_not_add_up_is_refused_before_it_runs() {
             VAR_GLOBAL GAIN : LREAL := 2.0; END_VAR
             PROGRAM P VAR gain : Scale; END_VAR gain(K := GAIN); END_PROGRAM"
         ),
-        "test.st:3:54: K: a function block does not go into LREAL"
+        "test.st:3:54: K: Scale does not go into LREAL"
     );
 
     assert_eq!(
