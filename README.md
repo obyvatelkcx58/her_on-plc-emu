@@ -253,29 +253,44 @@ emulator's own order) and on whether a value is one (`IS_VALID` of a `REAL`, `IS
 standard function blocks (`TON`, `TOF`, `TP`, `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`,
 `RS`, `RTC`, `SEMA`, `MUTEX`), the counters and the timers typed too (`CTU_DINT`, `CTD_ULINT`,
 `TON_LTIME`), their parameters by their long names as well (`RESET`, `LOAD`, `SET1`, `RESET1`);
-and `CONFIGURATION` blocks for the tasks, with `VAR_CONFIG`, which gives a variable of a program
-its initial value or its address (where it is declared `AT %I*`), and `VAR_ACCESS`, names by which
-the REST API and the tests reach a variable, `READ_ONLY` unless declared `READ_WRITE`. A member of
-a structure may say where it lies in it (`AT %B2`, `AT %X3.0`): the emulator keeps the members by
-their names, so it reads that and leaves it. Not supported: `STRUCT OVERLAP`, `VAR_ACCESS` in a
-program, and a task of its own for an instance of a function block (`fb1 WITH Fast`). `REAL_TO_DWORD`
-and the like convert the number, where the standard copies the bits.
+and `CONFIGURATION` blocks for the resources and their tasks, with `VAR_CONFIG`, which gives a
+variable of a program its initial value or its address (where it, or a member of its structure, is
+declared `AT %I*`), and `VAR_ACCESS`, of a configuration or of a program, names by which the REST
+API and the tests reach a variable, `READ_ONLY` unless declared `READ_WRITE`. A member of a
+structure may say where it lies in it (`AT %B2`, `AT %X3.0`), and those of a `STRUCT OVERLAP` share
+the bytes they have in common, such as a `REAL` and its two `WORD`s.
+
+**Numbers and conversions.** A result of `REAL` values is a `REAL`, with its 7 digits, and one of
+`LREAL` values an `LREAL`; a literal beside a `REAL` is one too. `REAL_TO_INT` goes to the nearest
+number, from halfway to the even one (2.5 to 2, 3.5 to 4), and `TRUNC` cuts. `REAL_TO_DWORD`,
+`LREAL_TO_LWORD` and back copy the bits; `WORD_TO_BOOL` takes the lowest one. `-` and `NOT` bind
+before `**`: `-2.0 ** 2` is 4. A variable of a subrange, `Percent : INT (0..100)`, starts at its
+lowest value, and one outside it stops the program.
+
+**What is checked when the programs are read.** The types of operators, conditions, `CASE`, `FOR`,
+arguments and assignments (`level + 'x'`, `IF T#1s THEN`), constant indexes, `EXIT` outside a loop,
+a call that leaves out a `VAR_IN_OUT`, or, written without names, any input. A mistake is an error
+at its line, before the device starts; only what depends on values waits for the program to get
+there: a division by zero, an index, a subrange, a reference to nothing.
 
 **Strings.** `STRING`, `WSTRING` (UTF-16) and `USTRING` (UTF-8, literals `U#'déjà'` or
 `USTRING#'...'`), each of any length up to 32767 characters, or of the one declared, `STRING[20]`,
-past which what is stored is cut. `LEN` counts characters, `LEN_CODE_UNIT` the bytes or the
-16-bit units they take, and `LEN_MAX` what the string has room for. `STRING_TO_ARRAY_OF_BYTE`,
-`WSTRING_TO_ARRAY_OF_BYTE` and `USTRING_TO_ARRAY_OF_BYTE` give the bytes of a string, Latin-1 (`?`
-for what it has not), UTF-16 low byte first or UTF-8, as many as the array they go into holds
-(`bytes := STRING_TO_ARRAY_OF_BYTE(s)`, or `STRING_TO_ARRAY_OF_BYTE(s, bytes)`), and
-`ARRAY_OF_BYTE_TO_STRING` and its kin the string of bytes, up to the first 0.
+past which what is stored is cut. `s[1]` is the first character, a `CHAR`, to read and to write.
+`LEN` counts characters, `LEN_CODE_UNIT` the bytes or the 16-bit units they take, and `LEN_MAX` what
+the string has room for. `STRING_TO_ARRAY_OF_BYTE`, `WSTRING_TO_ARRAY_OF_BYTE` and
+`USTRING_TO_ARRAY_OF_BYTE` give the bytes of a string, Latin-1 (`?` for what it has not), UTF-16 low
+byte first or UTF-8, as many as the array they go into holds (`bytes :=
+STRING_TO_ARRAY_OF_BYTE(s)`, or `STRING_TO_ARRAY_OF_BYTE(s, bytes)`), and `ARRAY_OF_BYTE_TO_STRING`
+and its kin the string of bytes, up to the first 0.
 
 **Objects and references.** A function block `EXTENDS` another, `IMPLEMENTS` interfaces and has
 `METHOD`s; a `CLASS` is one with methods only. A method called through an interface, or on a
 block that others extend, is that of what the object is. A block runs its own body, and `SUPER()`
 the body of the one it extends; `THIS^` and `SUPER^` name the object. `ABSTRACT`, `FINAL` and
 `OVERRIDE` are checked, and so are `PUBLIC`, `PROTECTED`, `PRIVATE` and `INTERNAL`, public when
-none is declared. `NAMESPACE` qualifies the names in it, and `USING` brings them in; what is in a
+none is declared. A method that takes the place of an inherited one has its parameters and its
+access, and in a class it says `OVERRIDE`; what is `PRIVATE` is not inherited. `NAMESPACE`, one in
+another or not, qualifies the names in it, and `USING` brings them in; what is in a
 `NAMESPACE INTERNAL` is for the namespace around it alone. A property is a pair of methods,
 `PROPERTY_GET Level : INT` and `PROPERTY_SET Level : INT` (which finds the value in `Level`): `n :=
 tank.Level` calls the one, `tank.Level := 5` the other.
@@ -309,6 +324,12 @@ one, a task runs its programs at its `INTERVAL`, in every scan if it has none, o
 TASK Fast(INTERVAL := T#20ms, PRIORITY := 1);
 TASK OnStart(SINGLE := startCmd, PRIORITY := 0);
 ```
+
+An instance of a function block may have a task of its own, apart from its program's:
+`PROGRAM main WITH Slow : Main(counter WITH Fast)`. A configuration may have several resources, each
+with global variables, tasks and programs of its own; all of them run in the scan of the device,
+and no task interrupts a program of another resource. Where two have something of one name, it is
+`Left.level` and `Right.level` to the site, to the REST API and to the tests.
 
 A task with an interval runs at the scan of the device nearest to each of its moments. `startCmd`,
 a global variable, a value of the map or a direct address, is looked at once a scan, before the
@@ -384,20 +405,20 @@ operator of IL, or with a label, is in IL, in a program file as in PLCopen XML:
 ```
 
 It is converted to Structured Text: every operator of the standard with its modifiers (`N`, `C`,
-`(`), function blocks called with `CAL` or by an input (`CU counter`), functions with operands or
-with named parameters, labels, and jumps forwards and backwards. A mistake is an error at the line
-of its instruction; in PLCopen XML it leaves the body empty, with a warning that says where. A
-result worked out from a value of the map, whose type only the device knows, cannot be used any
-further after a call or at a label: store it in a variable first.
+`(`), one a line, `ST?` for a cast, function blocks called with `CAL` or by an input (`CU counter`),
+functions and methods with operands or with named parameters, labels, and jumps forwards and
+backwards. The transitions and the actions of a chart may be in IL too. A mistake is an error at
+the line of its instruction; in PLCopen XML it leaves the body empty, with a warning that says
+where. A result worked out from a value of the map, whose type only the device knows, cannot be
+used any further after a call or at a label: store it in a variable first.
 
 `plc-emu convert` goes the other way: it writes every body of a file of Structured Text in IL, in
 its place, and keeps the rest of the file as it is. The IL does the same and is no copy of the
 text: the comments inside a body are left out, and literals are written anew, `16#FF` as `255`. An
 `IF`, a `CASE` and the loops become jumps to labels, and a `FOR` keeps its end and its step in
 variables of its own when they are not constants. What IL has no instruction for stays Structured
-Text, with a warning: a body with `REF=` or `?=` as it is, and the call of a method, or of a
-function of a namespace, for its value as the operand of an `LD`, which the emulator reads and
-other tools may not.
+Text, with a warning: a body with `REF=` as it is, and a part of what a call gives (`f(x).y`) as the
+operand of an `LD`, which the emulator reads and other tools may not.
 
 **Ladder and function block diagram.** PLCopen XML (TC6 0201), the format Beremiz and OpenPLC
 Editor keep projects in and that CODESYS, TwinCAT and others export, is converted to Structured
@@ -431,6 +452,26 @@ TRANSITION full (PRIORITY := 1) FROM Fill TO Full := level >= 80.0; END_TRANSITI
 TRANSITION FROM Full TO Idle := level < 40.0; END_TRANSITION
 ACTION pump: speed := 1500.0; END_ACTION
 ```
+
+**Beyond the standard.** Some of what the standard refuses runs here, for programs written for the
+tools that take it; others may refuse it:
+
+- conversions that may lose something, without a function: a `REAL` into an `INT`, a `DINT` into an
+  `INT`, an integer into a `BOOL` or an enumeration, a number of milliseconds into a `TIME`;
+- an integer as a condition, true unless it is 0; arithmetic on bit strings, `AND` and `NOT` on
+  numbers, `MOD` on a `REAL`; `=` and `<>` on whole arrays, structures and function blocks; two
+  equal labels in a `CASE`, where the first one counts;
+- the variables of a function block from outside it (`pump.speedSet`), to read and to write; methods
+  that say neither `PUBLIC` nor `PRIVATE`, as public ones; a method of a function block that
+  overrides another without `OVERRIDE`;
+- global variables without `VAR_EXTERNAL`; functions that call themselves, 64 calls deep; a function
+  block as a variable of a function, new at each call; arguments by order and by name in one call;
+  a `VAR_IN_OUT` given a number of another type, copied in and back;
+- `POINTER TO`, `ADR`, `REF=`, `SIZEOF` and `__ISVALIDREF`.
+
+A function of one's own has no types such as `ANY_NUM`: the standard keeps those for its own
+functions. `tests/standard` of `plc-emu-st` shows each part of the languages by small programs with
+their results, and what is refused.
 
 **The emulator's functions.**
 

@@ -5,13 +5,50 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-17
+
+Structured Text, Instruction List and the textual charts follow IEC 61131-3 in full. Programs that the standard refuses, and that ran before, may now be refused when they are read: run `plc-emu check` on a site before the update. What still runs beyond the standard is listed in "Beyond the standard" in the README.
+
+### Added
+
+- Several resources in a `CONFIGURATION`, each with global variables, tasks and programs of its own. Where two of them have something of one name, it is `Left.level` and `Right.level` to the site, the REST API and the tests. Resources of PLCopen XML are converted the same way. See "Tasks" in the README.
+- A task of its own for an instance of a function block: `PROGRAM main WITH Slow : Main(counter WITH Fast)`.
+- `STRUCT OVERLAP`, whose members share their bytes. Members of a structure declared `AT %I*`, whose addresses `VAR_CONFIG` gives.
+- `VAR_ACCESS` in a program, `VAR_EXTERNAL` in a resource, `PROGRAM RETAIN`, and `INTERNAL` functions and types of a namespace.
+- The characters of a string, `s[1]` being the first.
+- `CASE` on values of any elementary type, with ranges: `T#0s..T#1m`, `'a'..'m'`.
+- One name in several enumerations, named with its type where it is not clear: `Mode#Idle`, `Light#Idle`.
+- Direct addresses of several numbers, `%IW2.5.7`. The key `levels` of `[iec]` in a vendor file says what each number counts.
+- In Instruction List: calls of methods and of functions in a namespace, `ST?`, and the transitions and the actions of a chart. `plc-emu convert` writes them.
+- The `Visitor` of the syntax tree is public: a conversion of Structured Text to another language is a `Visitor` of one's own, as in `tests/visitor.rs` of `plc-emu-st`.
+- `tests/standard` of `plc-emu-st`: a small program for each part of the languages, with its results and with what is refused, run as Structured Text and as Instruction List.
+
+### Changed
+
+- **Breaking change**: types are checked when the programs are read: those of operators, conditions, `CASE`, `FOR`, arguments and assignments. Before, `level + 'x'` stopped the device when the program got there.
+- **Breaking change**: a call gives every `VAR_IN_OUT`, and a call without names every input: `timer(TRUE)` is an error, `timer(IN := TRUE)` is not. Before, what was left out kept its value.
+- **Breaking change**: `REAL_TO_DWORD`, `LREAL_TO_LWORD` and the way back copy the bits, as the standard has it. Before, they converted the number.
+- **Breaking change**: a conversion to an integer rounds a half to the even number: 2.5 to 2, 3.5 to 4. Before, it went away from 0. `WORD_TO_BOOL` takes the lowest bit. Before, it was true unless the word was 0.
+- **Breaking change**: a result of `REAL` values is a `REAL`. Before, it was worked out as an `LREAL`, so that `r1 + r2 = r3` could be false where it is true on a controller.
+- **Breaking change**: the sign and `NOT` bind before `**`: `-2.0 ** 2` is 4. Before, it was -4.
+- **Breaking change**: a variable of a subrange starts at its lowest value, and a value outside the subrange is an error. Before, it started at 0 and took any value.
+- **Breaking change**: a method of a class that overrides another says `OVERRIDE`, and it has the same access. A `PRIVATE` variable or method is not inherited. A method does not reach the `VAR_TEMP` and the `VAR_IN_OUT` of its function block.
+- **Breaking change**: these are errors now: `EXIT` and `CONTINUE` outside a loop, the value of a function that has no result, a typed literal that its type does not hold (`INT#32768`), a parameter given twice, a `VAR_EXTERNAL` of another type than its global variable, a write to a `VAR_EXTERNAL CONSTANT`, a name that two `USING` bring in, a task or a program declared twice, `VAR_INPUT` in a class, and two instructions of IL in one line.
+- The compiler and the writer of Instruction List, now `il_writer.rs`, go through the syntax tree as a `Visitor`.
+- Dates are worked out in a simpler way, with the same results.
+
+### Fixed
+
+- A `FOR` that ends at the greatest or the lowest value of its type ends, in Instruction List too.
+- `JMPCN`, `CALCN` and `RETCN` after a number. Before, they jumped unless all its bits were 1.
+- `T#1m30s-t` and `T#0s..T#1m` without spaces, comments inside comments of another kind, and parameters of a standard function that a call by name leaves out.
+- PLCopen XML: a transition whose condition is empty never fires, with a warning, and a step may have any name that a variable may have, `Füllen` too, and no keyword. Before, such a chart kept the site from loading. `RETAIN`, `PERSISTENT` and `NON_RETAIN` are kept, and an external variable has the initial value of its global one.
+
 ## [0.12.1] - 2026-12-17
 
 ### Changed
 
 - Extracted `visitor.rs` file/module.
-- The compiler of Structured Text and the writer of Instruction List, now `il_writer.rs`, go through the syntax tree as a `Visitor`, the trait in `visitor.rs`. It is public: a conversion to another language is a `Visitor` of one's own, as in `tests/visitor.rs` of `plc-emu-st`.
-- Dates are worked out in a simpler way, with the same results.
 
 ## [0.12.0] - 2026-12-17
 

@@ -97,6 +97,18 @@ pub enum Access {
     Internal,
 }
 
+impl Access {
+    /// The word of the language for it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Access::Public => "PUBLIC",
+            Access::Protected => "PROTECTED",
+            Access::Private => "PRIVATE",
+            Access::Internal => "INTERNAL",
+        }
+    }
+}
+
 /// What kind of variable a block declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VarClass {

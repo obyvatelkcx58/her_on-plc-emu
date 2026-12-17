@@ -562,11 +562,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
             return Ok(());
         }
         let owner = owner.map_or("", |owner| self.code.pous[owner].label.as_str());
-        let access = match access {
-            Access::Private => "PRIVATE",
-            Access::Protected => "PROTECTED",
-            _ => "INTERNAL",
-        };
+        let access = access.word();
         Err(self.error(pos, format!("{what} is {access} to {owner}")))
     }
 
@@ -1622,6 +1618,16 @@ impl<'u, 'r> Compiler<'u, 'r> {
                             format!(
                                 "{} does not take and give what the one it overrides does",
                                 ast.label
+                            ),
+                        ));
+                    }
+                    if base.access != self.code.pous[method].access {
+                        return Err(self.error(
+                            ast.pos,
+                            format!(
+                                "{} is {} in what it extends, and stays so",
+                                ast.label,
+                                base.access.word()
                             ),
                         ));
                     }

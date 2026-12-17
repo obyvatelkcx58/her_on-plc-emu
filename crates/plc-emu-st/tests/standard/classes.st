@@ -110,6 +110,7 @@ END_PROGRAM
 //! CLASS D EXTENDS Square METHOD PUBLIC Area : INT Area := 1; END_METHOD END_CLASS -> Area is in what it extends: say OVERRIDE
 //! CLASS D EXTENDS Square METHOD PUBLIC OVERRIDE Twice : INT Twice := 1; END_METHOD END_CLASS -> Twice is FINAL: nothing overrides it
 //! CLASS D EXTENDS Square METHOD PUBLIC OVERRIDE Depth : INT Depth := 1; END_METHOD END_CLASS -> Depth overrides nothing: no block it extends has it
+//! CLASS D EXTENDS Square METHOD PROTECTED OVERRIDE Grow : INT Grow := 1; END_METHOD END_CLASS -> Grow is PUBLIC in what it extends, and stays so
 //! CLASS D EXTENDS D END_CLASS -> D extends itself
 //= P.n = 18
 //= P.m = 117

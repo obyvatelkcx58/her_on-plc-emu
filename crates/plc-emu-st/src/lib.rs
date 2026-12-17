@@ -32,13 +32,17 @@
 //! `RTC`, `SEMA`, `MUTEX`, the typed counters and timers); classes, interfaces, methods,
 //! properties and blocks that extend others, called on what an object is; namespaces;
 //! references and pointers (`REF_TO`, `POINTER TO`); charts written as text (`INITIAL_STEP`,
-//! `STEP`, `TRANSITION`, `ACTION`); and `CONFIGURATION` blocks, for the tasks, their intervals,
-//! their priorities and the variables whose edge runs them (`SINGLE`), with `VAR_CONFIG` and
-//! `VAR_ACCESS`: the programs of the task with the lowest `PRIORITY` come first, and one of a
-//! higher priority interrupts one of a lower between two statements when [`Host::due`] says its
-//! time has come, unless that one holds a `MUTEX`. What it does not: `STRUCT OVERLAP`,
-//! `VAR_ACCESS` in a program, a task for an instance of a function block. `RETAIN` and
+//! `STEP`, `TRANSITION`, `ACTION`); and `CONFIGURATION` blocks, for the resources with global
+//! variables of their own, for the tasks of programs and of single function blocks, their
+//! intervals, their priorities and the variables whose edge runs them (`SINGLE`), with
+//! `VAR_CONFIG` and `VAR_ACCESS`: the programs of the task with the lowest `PRIORITY` come first,
+//! and one of a higher priority interrupts one of a lower in its resource, between two statements,
+//! when [`Host::due`] says its time has come, unless that one holds a `MUTEX`. `RETAIN` and
 //! `PERSISTENT` variables keep their values through [`Machine::warm_reset`].
+//!
+//! Types are checked when the machine is built. `tests/standard` has a small program for each part
+//! of the languages, with its results and with what is refused; `tests/standard/beyond.st` is what
+//! runs here and not by the standard.
 //!
 //! The body of a program, a function block or a function may be in Instruction List instead,
 //! which [`il`] turns into statements: one that begins with an operator of IL, or with a label.

@@ -33,6 +33,10 @@
 //!
 //! [iec."%MW"]                    # where a program's %MW100 lives
 //! area = "holding-register"
+//!
+//! [iec."%IW"]
+//! area = "input-register"
+//! levels = [64, 1]               # an address has two numbers: %IW2.5 is register 2 * 64 + 5
 //! ```
 
 use std::{collections::BTreeMap, path::Path};

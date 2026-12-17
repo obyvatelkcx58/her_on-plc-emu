@@ -212,6 +212,50 @@ END_PROGRAM
 //= P.speed = 2
 //= P.half = 2
 
+//# CASE on values of any elementary type
+PROGRAM P
+VAR
+    c : CHAR := 'q';
+    t : TIME := T#90s;
+    b : BOOL := TRUE;
+    r : REAL := 2.5;
+    d : DATE := D#2026-02-28;
+    s : STRING := 'stop';
+    n1, n2, n3, n4, n5, n6 : INT;
+END_VAR
+    CASE c OF
+        'a'..'m' : n1 := 1;
+        'n'..'z' : n1 := 2;
+    END_CASE;
+    CASE t OF
+        T#0s..T#1m : n2 := 1;
+        T#90s, T#2m : n2 := 2;
+    END_CASE;
+    CASE b OF
+        TRUE : n3 := 1;
+        FALSE : n3 := 2;
+    END_CASE;
+    CASE r OF
+        0.0..2.0 : n4 := 1;
+    ELSE
+        n4 := 2;
+    END_CASE;
+    CASE d OF
+        D#2026-01-01..D#2026-12-31 : n5 := 1;
+    END_CASE;
+    CASE s OF
+        'go' : n6 := 1;
+        'stop' : n6 := 2;
+    END_CASE;
+//! CASE t OF 'x' : n2 := 3; END_CASE; -> CHAR does not go into TIME
+END_PROGRAM
+//= P.n1 = 2
+//= P.n2 = 2
+//= P.n3 = 1
+//= P.n4 = 2
+//= P.n5 = 1
+//= P.n6 = 2
+
 //# FOR up, down, by steps, not at all, and to the limit of a type
 PROGRAM P
 VAR
