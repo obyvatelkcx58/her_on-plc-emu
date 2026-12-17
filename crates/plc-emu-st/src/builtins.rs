@@ -572,6 +572,17 @@ pub fn operate(op: Operation, vars: &mut [Value], me: i64) -> Result<(bool, i32)
     }
 }
 
+/// What a date and time is put together from and taken apart into.
+const PARTS: [&str; 7] = [
+    "YEAR",
+    "MONTH",
+    "DAY",
+    "HOUR",
+    "MINUTE",
+    "SECOND",
+    "MILLISECOND",
+];
+
 /// A function the language or the emulator provides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(missing_docs)]
@@ -912,18 +923,35 @@ impl Builtin {
         )
     }
 
+    /// The names of its inputs, for a call that gives it `count`.
+    pub fn inputs(self, count: usize) -> Vec<String> {
+        use Builtin::*;
+        let names: &[&str] = match self {
+            Limit => &["MN", "IN", "MX"],
+            Sel => &["G", "IN0", "IN1"],
+            Shl | Shr | Rol | Ror => &["IN", "N"],
+            Left | Right => &["IN", "L"],
+            Mid | Delete => &["IN", "L", "P"],
+            Insert => &["IN1", "IN2", "P"],
+            Replace => &["IN1", "IN2", "L", "P"],
+            Atan2 => &["Y", "X"],
+            ConcatDateTod | ConcatDateLtod => &["DATE", "TOD"],
+            ConcatDate => &PARTS[..3],
+            ConcatTod | ConcatLtod => &PARTS[3..],
+            ConcatDt | ConcatLdt => &PARTS,
+            _ if self.arity().1 == 1 => &["IN"],
+            Mux => {
+                let values = (0..count.saturating_sub(1)).map(|n| format!("IN{n}"));
+                return std::iter::once("K".to_owned()).chain(values).collect();
+            }
+            _ => return (1..=count).map(|n| format!("IN{n}")).collect(),
+        };
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
     /// The outputs a call may take besides `ENO`, in the order of the parts its value is made
     /// of.
     pub fn outputs(self) -> &'static [&'static str] {
-        const PARTS: [&str; 7] = [
-            "YEAR",
-            "MONTH",
-            "DAY",
-            "HOUR",
-            "MINUTE",
-            "SECOND",
-            "MILLISECOND",
-        ];
         match self {
             Builtin::SplitDate => &PARTS[..3],
             Builtin::SplitTod => &PARTS[3..],

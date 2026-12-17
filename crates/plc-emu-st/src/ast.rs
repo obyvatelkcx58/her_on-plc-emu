@@ -210,6 +210,13 @@ pub struct Scope {
 impl Scope {
     /// The full names `name` may stand for, the nearest first.
     pub(crate) fn names(&self, name: &str) -> Vec<String> {
+        let mut out = self.own(name);
+        out.extend(self.used(name));
+        out
+    }
+
+    /// Those in the namespaces around, and outside of any.
+    pub(crate) fn own(&self, name: &str) -> Vec<String> {
         let mut out = Vec::new();
         let mut namespace = self.namespace.as_str();
         while !namespace.is_empty() {
@@ -217,12 +224,12 @@ impl Scope {
             namespace = namespace.rsplit_once('.').map_or("", |(outer, _)| outer);
         }
         out.push(name.to_owned());
-        out.extend(
-            self.using
-                .iter()
-                .map(|(using, _)| format!("{using}.{name}")),
-        );
         out
+    }
+
+    /// Those that `USING` brings in.
+    pub(crate) fn used(&self, name: &str) -> impl Iterator<Item = String> {
+        { self.using.iter() }.map(move |(using, _)| format!("{using}.{name}"))
     }
 }
 
@@ -346,6 +353,22 @@ pub struct Instance {
     pub pos: Pos,
 }
 
+/// `RESOURCE name ON type ... END_RESOURCE` of a configuration: a processor, and what runs on it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Resource {
+    /// Its name, as the source spells it. What a configuration has outside of its resources is
+    /// one without a name.
+    pub name: String,
+    /// Its `VAR_GLOBAL` blocks, for its own programs alone.
+    pub globals: Vec<VarBlock>,
+    /// Its `VAR_EXTERNAL` blocks: what it uses of the configuration's global variables.
+    pub externals: Vec<VarBlock>,
+    /// Its tasks.
+    pub tasks: Vec<Task>,
+    /// Its program instances.
+    pub instances: Vec<Instance>,
+}
+
 /// `name : path : type READ_WRITE;` of `VAR_ACCESS`, in a configuration or a program: a name for
 /// a variable wherever it is.
 #[derive(Debug, Clone, PartialEq)]
@@ -385,16 +408,14 @@ pub struct Unit {
     pub file: String,
     /// The types it declares.
     pub types: Vec<TypeDecl>,
-    /// Its `VAR_GLOBAL` blocks.
+    /// Its `VAR_GLOBAL` blocks, those of its configurations among them.
     pub globals: Vec<VarBlock>,
     /// Its programs, function blocks, functions, classes and interfaces.
     pub pous: Vec<Pou>,
-    /// The names of its configurations and their resources: a path may begin with them.
-    pub resources: Vec<String>,
-    /// The tasks of its configuration.
-    pub tasks: Vec<Task>,
-    /// The program instances of its configuration.
-    pub instances: Vec<Instance>,
+    /// The names of its configurations: a path may begin with one.
+    pub configurations: Vec<String>,
+    /// The resources of its configurations.
+    pub resources: Vec<Resource>,
     /// `VAR_ACCESS` of its configuration.
     pub access: Vec<AccessPath>,
     /// `VAR_CONFIG` of its configuration.

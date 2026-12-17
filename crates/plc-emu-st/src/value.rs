@@ -5,6 +5,7 @@ use std::{cmp::Ordering, fmt};
 use crate::{
     ast::{BinOp, UnOp},
     builtins::StdFb,
+    code::Precision,
 };
 
 /// A value a program holds.
@@ -1180,6 +1181,24 @@ fn compare(left: &Value, right: &Value) -> Result<Option<Ordering>, ()> {
     }
 }
 
+/// A number as a real one; what is no number stays as it is.
+pub(crate) fn real(precision: Precision, value: Value) -> Value {
+    let Some(x) = value.as_f64().filter(|_| !matches!(value, Value::Bool(_))) else {
+        return value;
+    };
+    Value::Real(match precision {
+        Precision::Single => f64::from(x as f32),
+        Precision::Double => x,
+        Precision::Decimal => (x as f32).to_string().parse().unwrap_or(x),
+    })
+}
+
+/// Whether `value` is one from `low` to `high`; `None` when it cannot be compared with them.
+pub(crate) fn within(value: &Value, low: &Value, high: &Value) -> Option<bool> {
+    let (low, high) = (compare(value, low).ok()?, compare(value, high).ok()?);
+    Some(low.is_some_and(Ordering::is_ge) && high.is_some_and(Ordering::is_le))
+}
+
 /// `a op b` of integers, exact in more than 64 bits before it comes back to them.
 fn wide(op: BinOp, a: i128, b: i128) -> Result<Value, String> {
     Ok(whole(match op {
@@ -1320,9 +1339,12 @@ pub fn binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
             _ => return Err(bad(&left, &right)),
         },
         BinOp::Eq | BinOp::Ne
-            if [&left, &right]
-                .iter()
-                .any(|side| matches!(side, Value::Array(_) | Value::Record(_) | Value::Ref(_))) =>
+            if matches!(
+                (&left, &right),
+                (Value::Array(_), Value::Array(_))
+                    | (Value::Record(_), Value::Record(_))
+                    | (Value::Ref(_), Value::Ref(_))
+            ) =>
         {
             Bool((left == right) == (op == BinOp::Eq))
         }

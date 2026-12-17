@@ -12,7 +12,7 @@ use crate::{
     builtins::{self, Builtin, Operation, StdFb},
     code::{
         Assert, Base, Bound, BuiltinCall, Call, Callee, Check, Code, Ir, Leaf, Link, Move, Part,
-        Pass, Place, Pou, Program, Root, Shared, Step, Stmt, Struct, Var,
+        Pass, Place, Pou, Precision, Program, Root, Shared, Step, Stmt, Struct, Var,
     },
     exec::{Exec, Fault},
     machine::{Instructions, NoHost, ProgramInfo, Resolver},
@@ -160,6 +160,19 @@ pub(crate) struct Compiler<'u, 'r> {
     /// Programs, function blocks, functions, classes and interfaces by their full names.
     pub pou_index: HashMap<String, usize>,
     pub global_index: HashMap<String, u32>,
+    /// The resources of the configuration, by their names.
+    resources: Vec<String>,
+    /// The global variables of the resources by name: the resource and the number of each.
+    resource_index: HashMap<String, Vec<(usize, u32)>>,
+    /// The names that more than one resource has a global variable of. Each resource has as many
+    /// cells, with a reference to its own.
+    repeated: Vec<String>,
+    /// The resource that the configuration says something of.
+    within: Option<usize>,
+    /// What the code of each POU names of the global variables of resources, and the functions
+    /// that it calls.
+    uses: Vec<(usize, String, Error)>,
+    calls: HashSet<(usize, usize)>,
     /// The types that give names to values: [`Type::Enum`] and [`Declared::names`] have their
     /// numbers.
     namings: Vec<Naming>,
@@ -183,15 +196,17 @@ pub(crate) struct Compiler<'u, 'r> {
     /// The structures and function blocks whose first values are being worked out, outermost
     /// first.
     building: Vec<Type>,
+    /// How many loops are around the statement being compiled.
+    loops: usize,
     pub file: String,
     /// Initial values that refer to variables: what they refer to is worked out once
     /// everything is declared.
     link_exprs: Vec<LinkExpr<'u>>,
     /// The structures and the POUs whose cells are being counted.
     sizing: (Vec<Stage>, Vec<Stage>),
-    /// The program instances by name, with their first cells and programs, while the paths of
-    /// a configuration are compiled.
-    outside: HashMap<String, (usize, usize)>,
+    /// The program instances by resource and name, with their first cells and programs, while the
+    /// paths of a configuration are compiled.
+    outside: HashMap<(Option<usize>, String), (usize, usize)>,
 }
 
 /// The initial value of a reference: of variable `slot` of a POU, or of a global one.
@@ -201,6 +216,7 @@ struct LinkExpr<'u> {
     expr: &'u Expr,
     file: String,
     scope: Scope,
+    within: Option<usize>,
 }
 
 /// The value of an expression that needs nothing but itself.
@@ -210,6 +226,7 @@ pub(crate) fn fold(ir: &Ir) -> Option<Value> {
         Ir::Unary(op, operand, width, _) => value::unary(*op, fold(operand)?, *width).ok(),
         Ir::Binary(op, left, right, _) => value::binary(*op, fold(left)?, fold(right)?).ok(),
         Ir::Convert(to, operand, _) => value::convert(to, fold(operand)?).ok(),
+        Ir::Real(precision, operand) => Some(value::real(*precision, fold(operand)?)),
         Ir::Transfer(types, operand, _) => value::transfer(&types.0, &types.1, fold(operand)?).ok(),
         Ir::Builtin(call) if call.function.is_pure() && call.en.is_none() && call.eno.is_none() => {
             let args: Option<Vec<Value>> = call.args.iter().map(fold).collect();
@@ -243,7 +260,7 @@ pub(crate) fn binary_type(op: BinOp, left: Option<Type>, right: Option<Type>) ->
     use BinOp::{Eq, Ge, Gt, Le, Lt, Ne, Pow};
     match op {
         Eq | Ne | Lt | Le | Gt | Ge => return Some(Type::Bool),
-        Pow => return Some(Type::LReal),
+        Pow => return Some(real_type(left.as_ref())),
         _ => {}
     }
     match (left, right) {
@@ -275,6 +292,62 @@ pub(crate) fn binary_type(op: BinOp, left: Option<Type>, right: Option<Type>) ->
         | (None, Some(ty @ (Type::Int { .. } | Type::Bool))) => Some(result_type(op, ty)),
         (Some(Type::Bool), Some(Type::Bool)) => Some(Type::Bool),
         _ => None,
+    }
+}
+
+/// The type of what a function of real numbers makes of one of type `ty`.
+fn real_type(ty: Option<&Type>) -> Type {
+    match ty {
+        Some(Type::Real) => Type::Real,
+        _ => Type::LReal,
+    }
+}
+
+/// Whether an expression is made of numbers alone, none of which says its type: it takes that of
+/// what stands beside it.
+fn is_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(Value::Int(_) | Value::Big(_) | Value::Real(_), _) => true,
+        Expr::Unary(UnOp::Neg, operand, _) => is_literal(operand),
+        Expr::Binary(_, left, right, _) => is_literal(left) && is_literal(right),
+        _ => false,
+    }
+}
+
+/// What is worked out for a result of type `ty`, as that type has it.
+fn rounded(ir: Ir, ty: Option<&Type>) -> Ir {
+    match ty {
+        Some(Type::Real) => Ir::Real(Precision::Single, Box::new(ir)),
+        _ => ir,
+    }
+}
+
+/// A value to try an operation with before the program runs: one of the type of an expression, or
+/// of the kind of a literal, by which a division is none by zero. `None` when its type is not known
+/// here.
+fn sample(ir: &Ir, ty: Option<&Type>) -> Option<Value> {
+    let value = match (ty, ir) {
+        (Some(Type::Array { elem, .. }), _) => Value::Array(vec![elem.zero()]),
+        (Some(ty), _) => ty.zero(),
+        (None, Ir::Const(value)) => value.clone(),
+        _ => return None,
+    };
+    Some(match value {
+        Value::Int(_) | Value::Big(_) => Value::Int(1),
+        Value::Real(_) => Value::Real(1.0),
+        Value::Time(_) => Value::Time(1),
+        Value::LTime(_) => Value::LTime(1),
+        other => other,
+    })
+}
+
+/// What a message calls the type of an expression.
+fn type_name(ir: &Ir, ty: Option<&Type>) -> String {
+    match (ty, ir) {
+        (Some(ty), _) => ty.name(),
+        (None, Ir::Const(Value::Ref(None))) => "NULL".to_owned(),
+        (None, Ir::Const(value)) => value.kind().to_owned(),
+        _ => "a number".to_owned(),
     }
 }
 
@@ -316,6 +389,12 @@ impl<'u, 'r> Compiler<'u, 'r> {
             pending: HashMap::new(),
             pou_index: HashMap::new(),
             global_index: HashMap::new(),
+            resources: Vec::new(),
+            resource_index: HashMap::new(),
+            repeated: Vec::new(),
+            within: None,
+            uses: Vec::new(),
+            calls: HashSet::new(),
             namings: Vec::new(),
             named: HashMap::new(),
             type_defaults: HashMap::new(),
@@ -327,6 +406,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
             current: None,
             scope: Scope::default(),
             building: Vec::new(),
+            loops: 0,
             file: String::new(),
             link_exprs: Vec::new(),
             sizing: (Vec::new(), Vec::new()),
@@ -373,6 +453,27 @@ impl<'u, 'r> Compiler<'u, 'r> {
         names
             .iter()
             .find_map(|full| self.pou_index.get(full).copied())
+    }
+
+    /// Refuses a name that `USING` brings in from more than one namespace, and that is none of
+    /// those around: the program has to say which it means.
+    fn unambiguous(&self, name: &str, pos: Pos) -> Result<(), Error> {
+        if self.scope.using.len() < 2 {
+            return Ok(());
+        }
+        let known = |full: &String| {
+            self.may_see(full)
+                && (self.pou_index.contains_key(full)
+                    || self.types.contains_key(full)
+                    || self.pending.contains_key(full))
+        };
+        let mut used: Vec<String> = self.scope.used(name).filter(known).collect();
+        used.sort();
+        used.dedup();
+        if used.len() < 2 || self.scope.own(name).iter().any(known) {
+            return Ok(());
+        }
+        Err(self.error(pos, format!("{name} is {}: say which", used.join(" and "))))
     }
 
     /// The type `name` stands for that gives names to values, if it is one.
@@ -684,6 +785,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
         {
             return Ok(ty);
         }
+        self.unambiguous(name, pos)?;
         for full in self.full_names(name) {
             if let Some(ty) = self.types.get(&full) {
                 return Ok(ty.clone());
@@ -692,10 +794,12 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 // A type sees no program's variables, and its errors are its own file's.
                 let file = std::mem::replace(&mut self.file, file.to_owned());
                 let current = self.current.take();
+                let within = self.within.take();
                 let scope = std::mem::replace(&mut self.scope, decl.scope.clone());
                 let result = self.declare_type(decl);
                 self.file = file;
                 self.current = current;
+                self.within = within;
                 self.scope = scope;
                 return result;
             }
@@ -963,11 +1067,36 @@ impl<'u, 'r> Compiler<'u, 'r> {
         block: &VarBlock,
         overrides: &mut HashMap<String, (Value, bool)>,
     ) -> Result<(), Error> {
-        if self.global_index.contains_key(&decl.name) {
+        let others = self.resource_index.get(&decl.name);
+        let is_taken = |(of, _): &(usize, u32)| self.within.is_none_or(|within| within == *of);
+        if self.global_index.contains_key(&decl.name)
+            || others.is_some_and(|others| others.iter().any(is_taken))
+        {
             return Err(self.error(decl.pos, format!("{} is declared twice", decl.label)));
         }
+        let other = others.map(|others| others[0]);
         let (mut var, link) = self.variable(decl, VarClass::Global, block.constant)?;
         var.retain = block.retain;
+        if let Some((of, slot)) = other
+            && let there = &self.code.globals[slot as usize].ty
+            && *there != var.ty
+        {
+            return Err(self.error(
+                decl.pos,
+                format!(
+                    "{} is {}, and {} in {}: a name that several resources have is of one type",
+                    decl.label,
+                    var.ty.name(),
+                    there.name(),
+                    self.resources[of]
+                ),
+            ));
+        }
+        if let Some(within) = self.within.filter(|_| self.repeated.contains(&decl.name)) {
+            let resource = &self.resources[within];
+            var.name = format!("{}.{}", resource.to_uppercase(), var.name);
+            var.label = format!("{resource}.{}", var.label);
+        }
         if var.open.is_some() {
             return Err(self.error(
                 decl.pos,
@@ -975,7 +1104,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                  gives an address",
             ));
         }
-        if let Some((value, used)) = overrides.get_mut(&decl.name) {
+        if let Some((value, used)) = overrides.get_mut(&var.name) {
             *used = true;
             let value = var.ty.coerce(value.clone());
             var.init =
@@ -991,9 +1120,17 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 expr,
                 file: self.file.clone(),
                 scope: Scope::default(),
+                within: self.within,
             });
         }
-        self.global_index.insert(decl.name.clone(), slot);
+        match self.within {
+            Some(within) => { self.resource_index.entry(decl.name.clone()) }
+                .or_default()
+                .push((within, slot)),
+            None => {
+                self.global_index.insert(decl.name.clone(), slot);
+            }
+        }
         self.code.globals.push(var);
         Ok(())
     }
@@ -1014,11 +1151,13 @@ impl<'u, 'r> Compiler<'u, 'r> {
         let (ast, file) = self.asts[index];
         let file = std::mem::replace(&mut self.file, file.to_owned());
         let current = self.current.replace(index);
+        let within = self.within.take();
         let scope = self.scope_of(index);
         let scope = std::mem::replace(&mut self.scope, scope);
         let result = self.declare_vars(index, ast);
         self.file = file;
         self.current = current;
+        self.within = within;
         self.scope = scope;
         result?;
         self.stages[index] = Stage::Done;
@@ -1073,6 +1212,20 @@ impl<'u, 'r> Compiler<'u, 'r> {
             PouKind::FunctionBlock | PouKind::Class | PouKind::Program
         );
         for block in &ast.blocks {
+            let problem = match (ast.kind, block.class) {
+                (PouKind::Function | PouKind::Method, _) if block.retain.is_some() => {
+                    "RETAIN is for what keeps its value: a function or a method begins anew at \
+                     each call"
+                }
+                (
+                    PouKind::Class,
+                    VarClass::Input | VarClass::Output | VarClass::InOut | VarClass::Temp,
+                ) => "a class has VAR and VAR_EXTERNAL only: its methods have the parameters",
+                _ => "",
+            };
+            if let Some(decl) = block.vars.first().filter(|_| !problem.is_empty()) {
+                return Err(self.error(decl.pos, problem));
+            }
             for decl in &block.vars {
                 if block.class == VarClass::External {
                     self.declare_external(index, decl, block.constant)?;
@@ -1159,13 +1312,28 @@ impl<'u, 'r> Compiler<'u, 'r> {
         decl: &VarDecl,
         constant: bool,
     ) -> Result<(), Error> {
+        self.check_external(decl)?;
+        if constant {
+            self.read_only.insert((index, decl.name.clone()));
+        }
+        Ok(())
+    }
+
+    /// What `VAR_EXTERNAL` declares has to be there, and of the type that it says.
+    fn check_external(&mut self, decl: &VarDecl) -> Result<(), Error> {
         let error = |c: &Self, problem: String| {
             Err(c.error(decl.pos, format!("VAR_EXTERNAL {}: {problem}", decl.label)))
         };
         if decl.init.is_some() {
             return error(self, "its initial value is for VAR_GLOBAL to give".into());
         }
-        if let Some(&slot) = self.global_index.get(&decl.name) {
+        let of_resource = |found: &Vec<(usize, u32)>| found[0].1;
+        let slot = { self.global_index.get(&decl.name).copied() }.or_else(|| {
+            let of_resource = { self.resource_index.get(&decl.name) }.map(of_resource);
+            of_resource.filter(|_| self.current.is_some())
+        });
+        if let Some(slot) = slot {
+            self.used(&decl.name, decl.pos);
             let (ty, global) = (
                 self.resolve_type(&decl.ty)?,
                 &self.code.globals[slot as usize],
@@ -1177,21 +1345,24 @@ impl<'u, 'r> Compiler<'u, 'r> {
         } else if self.external(&decl.name).is_none() {
             return error(self, "there is no such global variable".into());
         }
-        if constant {
-            self.read_only.insert((index, decl.name.clone()));
-        }
         Ok(())
     }
 
     fn push_var(&mut self, index: usize, var: Var, pos: Pos) -> Result<(), Error> {
         let pou = &mut self.code.pous[index];
         let slot = pou.vars.len() as u32;
-        if pou.slots.insert(var.name.clone(), slot).is_some() {
-            return Err(Error::new(
-                &self.file,
-                pos,
-                format!("{} is declared twice", var.label),
-            ));
+        if let Some(known) = pou.slots.insert(var.name.clone(), slot) {
+            let known = &mut pou.vars[known as usize];
+            if known.access != Access::Private || known.owner == Some(index) {
+                return Err(Error::new(
+                    &self.file,
+                    pos,
+                    format!("{} is declared twice", var.label),
+                ));
+            }
+            // What is PRIVATE to the block extended is for the methods of that one alone, which
+            // find it where it is in their own block.
+            known.name.push_str(" PRIVATE");
         }
         match var.class {
             VarClass::Input | VarClass::InOut | VarClass::Output => pou.params.push(slot),
@@ -1217,6 +1388,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
             let found = |names: &[ast::Named], c: &mut Self| -> Result<Vec<usize>, Error> {
                 let mut out = Vec::new();
                 for (name, pos) in names {
+                    c.unambiguous(name, *pos)?;
                     match c.find_pou(name) {
                         Some(other) => out.push(other),
                         None => return Err(c.error(*pos, format!("{name} is not declared"))),
@@ -1418,7 +1590,12 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     format!("{} is ABSTRACT: it has no statements", ast.label),
                 ));
             }
-            match table.get(&name) {
+            // One that is PRIVATE to the block extended is not overridden: this is another.
+            let inherited = table.get(&name).filter(|&&method| {
+                let method = &self.code.pous[method];
+                method.access != Access::Private
+            });
+            match inherited {
                 Some(&overridden) => {
                     let base = &self.code.pous[overridden];
                     if base.is_final {
@@ -1468,6 +1645,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
         value: &str,
         pos: Pos,
     ) -> Result<(Ir, Option<Type>), Error> {
+        self.unambiguous(name, pos)?;
         if self.find_naming(name).is_none() {
             // A type not looked into yet.
             let _ = self.named_type(name, pos);
@@ -1493,7 +1671,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
         }
     }
 
-    /// An integer constant of any size, of type `ty`: a label of `CASE`.
+    /// An integer constant of any size, of type `ty`.
     fn const_whole(&mut self, expr: &Expr, ty: &Type) -> Result<i128, Error> {
         let value = match self.value_named_by(ty, expr) {
             Some(value) => value,
@@ -1505,6 +1683,17 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 format!("this must be an integer, not {}", value.kind()),
             )
         })
+    }
+
+    /// A label of a `CASE` that chooses by a value of type `ty`.
+    fn label(&mut self, expr: &Expr, ty: &Type) -> Result<Value, Error> {
+        if matches!(ty, Type::Int { .. } | Type::Enum(_)) {
+            return self.const_whole(expr, ty).map(value::whole);
+        }
+        let pos = expr.pos();
+        let ir = self.value_for(ty, expr, pos)?;
+        let value = fold(&ir).ok_or_else(|| self.error(pos, "this must be a constant"))?;
+        ty.coerce(value).map_err(|message| self.error(pos, message))
     }
 
     /// The value a variable of this type has before anything is stored in it.
@@ -1912,7 +2101,11 @@ impl<'u, 'r> Compiler<'u, 'r> {
             found.constant |= read_only;
             return Some(found);
         }
-        if let Some(&(at, pou)) = self.outside.get(name) {
+        if let Some(mut found) = self.of_resource(name, pos) {
+            found.constant |= read_only;
+            return Some(found);
+        }
+        if let Some((at, pou)) = self.instance(name) {
             return Some(Binding {
                 place: Place::new(Base::Cell(Root::Global, at), Type::Fb(pou), pos),
                 constant: false,
@@ -1925,6 +2118,82 @@ impl<'u, 'r> Compiler<'u, 'r> {
             constant: read_only,
             value: None,
         })
+    }
+
+    /// The global variable of a resource that a name stands for: in what the configuration says
+    /// of a resource, its own; in a program, that of the resource in which it runs.
+    fn of_resource(&mut self, name: &str, pos: Pos) -> Option<Binding> {
+        let found = self.resource_index.get(name)?;
+        let own = |slot: u32| Self::binding(&self.code.globals[slot as usize], Root::Global, pos);
+        if let Some(within) = self.within {
+            return { found.iter() }
+                .find(|(of, _)| *of == within)
+                .map(|(_, slot)| own(*slot));
+        }
+        let mut binding = own(found[0].1);
+        if let Some(place) = { self.repeated.iter() }.position(|known| known == name) {
+            let alike = { found.iter() }.all(|(_, slot)| own(*slot).value == binding.value);
+            binding.value = binding.value.filter(|_| alike);
+            if self.current.is_none() && binding.value.is_none() {
+                return None;
+            }
+            let ty = self.code.globals[found[0].1 as usize].ty.clone();
+            binding.place = Place::new(Base::Cell(Root::Resource, place), ty, pos);
+            binding.place.steps.push(Step::Through);
+            if let Type::Alias(to) = &binding.place.ty {
+                binding.place.ty = (**to).clone();
+                binding.place.steps.push(Step::Through);
+            }
+        }
+        self.used(name, pos);
+        Some(binding)
+    }
+
+    /// Notes that the code being compiled names a global variable of a resource.
+    fn used(&mut self, name: &str, pos: Pos) {
+        if let Some(current) = self.current
+            && self.resources.len() > 1
+            && self.resource_index.contains_key(name)
+        {
+            let problem = self.error(pos, name);
+            self.uses.push((current, name.to_owned(), problem));
+        }
+    }
+
+    /// The program instance that a path of the configuration names: of the resource it begins
+    /// with, or the only one of that name.
+    fn instance(&self, name: &str) -> Option<(usize, usize)> {
+        let of = |resource: Option<usize>| self.outside.get(&(resource, name.to_owned())).copied();
+        if self.within.is_some() || self.outside.is_empty() {
+            return of(self.within);
+        }
+        let mut found = (0..self.resources.len()).filter_map(|resource| of(Some(resource)));
+        of(None).or_else(|| found.next().filter(|_| found.next().is_none()))
+    }
+
+    /// Why a name stands for nothing.
+    fn unknown(&self, name: &str, pos: Pos) -> Error {
+        let is_in = |resource: &usize| {
+            let globals = self.resource_index.get(name).into_iter().flatten();
+            self.outside.contains_key(&(Some(*resource), name.to_owned()))
+                || globals.into_iter().any(|(of, _)| of == resource)
+        };
+        let found: Vec<&str> = { 0..self.resources.len() }
+            .filter(is_in)
+            .map(|resource| self.resources[resource].as_str())
+            .collect();
+        self.error(
+            pos,
+            match (self.within, found.as_slice()) {
+                (Some(within), _) => format!("{} has no {name}", self.resources[within]),
+                (None, []) => format!("{name} is not declared"),
+                (None, found) => format!(
+                    "{name} is in {}: say which, as {}.{name}",
+                    found.join(" and in "),
+                    found[0]
+                ),
+            },
+        )
     }
 
     /// Whether the code being compiled may not change the global variable of this name.
@@ -1975,7 +2244,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     self.hidden(name, *pos)?;
                     Ok((found.place, found.constant))
                 }
-                None => Err(self.error(*pos, format!("{name} is not declared"))),
+                None => Err(self.unknown(name, *pos)),
             },
             Expr::Direct(direct, pos) => {
                 // VAR AT %MW6 : INT; END_VAR: the address is the variable's name.
@@ -2330,6 +2599,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
             | (Type::Tod | Type::LTod, Type::Tod | Type::LTod)
             | (Type::Dt | Type::LDt, Type::Dt | Type::LDt) => true,
             (to, from) if (time(to) && number(from)) || (number(to) && time(from)) => true,
+            (Type::Enum(to), Type::Enum(from)) => to == from,
             (to, from) if number(to) && number(from) => true,
             (Type::Str(_), Type::Str(_) | Type::Char(_)) | (Type::Char(_), Type::Char(_)) => true,
             (
@@ -2405,8 +2675,9 @@ impl<'u, 'r> Compiler<'u, 'r> {
         {
             return Err(self.error(pos, format!("{} does not go into {}", ty.name(), to.name())));
         }
-        // What is outside of a subrange is told here where it is a constant.
-        if to.is_limited()
+        // What is outside of a subrange is told here where it is a constant, and so is a literal
+        // of another kind.
+        if (to.is_limited() || ty.is_none())
             && let Ir::Const(value) = &ir
         {
             { to.coerce(value.clone()) }.map_err(|message| self.error(pos, message))?;
@@ -2641,9 +2912,13 @@ impl<'u, 'r> Compiler<'u, 'r> {
         let Some(name) = dotted(callee) else {
             return Err(self.error(pos, no_value));
         };
+        self.unambiguous(&name, pos)?;
         if let Some(index) = self.find_pou(&name) {
             if self.code.pous[index].kind != PouKind::Function {
                 return Err(self.error(pos, format!("{name} is not a function")));
+            }
+            if let Some(current) = self.current {
+                self.calls.insert((current, index));
             }
             let call = self.call(Callee::Function(index), &name, args, pos)?;
             let ty = self.code.pous[index]
@@ -2707,6 +2982,23 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 return Err(self.error(pos, format!("{name} takes one argument")));
             };
             let (operand, ty) = self.visit_expr(value)?;
+            if let (Some(from), Some(ty)) = (&from, &ty)
+                && !self.assignable(from, ty)
+            {
+                let problem = format!("{name} takes {}, not {}", from.name(), ty.name());
+                return Err(self.error(value.pos(), problem));
+            }
+            // Whether a string is of the type only its text tells.
+            let is_string = matches!(ty, Some(Type::Str(_) | Type::Char(_)));
+            if let Some(sample) = sample(&operand, ty.as_ref()).filter(|_| !is_string) {
+                let ty_name = type_name(&operand, ty.as_ref());
+                if ty.as_ref().is_some_and(|ty| !ty.is_elementary())
+                    || value::convert(&to, sample).is_err()
+                {
+                    let problem = format!("{ty_name} does not convert to {}", to.name());
+                    return Err(self.error(value.pos(), problem));
+                }
+            }
             let from = match (&to, from.or(ty)) {
                 // A literal such as 1.5 is the REAL or the LREAL that has the bits asked for.
                 (Type::Int { bits: 32, .. }, Some(Type::LReal))
@@ -2739,6 +3031,10 @@ impl<'u, 'r> Compiler<'u, 'r> {
         match (from, to) {
             (Some(from), to) if value::copies_bits(from, to) => {
                 Ir::Transfer(Box::new((from.clone(), to.clone())), operand, pos)
+            }
+            (Some(Type::Real), Type::Str(_)) => {
+                let decimal = Ir::Real(Precision::Decimal, operand);
+                Ir::Convert(to.clone(), Box::new(decimal), pos)
             }
             // The lowest bit of a bit string; a number is true when it is not 0.
             (Some(Type::Int { declared, .. }), Type::Bool) if declared.is_word => {
@@ -2963,7 +3259,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 }
                 (None, Some(value)) => ordered.push((at as u32, value)),
                 (Some(parameter), Some(value)) if parameter == "EN" && !arg.output => {
-                    en = Some(self.visit_expr(value)?.0);
+                    en = Some(self.condition(value)?);
                 }
                 (Some(parameter), value) if parameter == "ENO" && arg.output => {
                     eno = match value {
@@ -2985,6 +3281,8 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 }
             }
         }
+        let left_out = self.left_out(function, name, args, pos)?;
+        ordered.extend(left_out.iter().map(|(rank, value)| (*rank, value)));
         ordered.sort_by_key(|(rank, _)| *rank);
         let (fewest, most) = function.arity();
         if ordered.len() < fewest || ordered.len() > most {
@@ -2998,6 +3296,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 format!("{name} takes {takes} arguments, not {}", ordered.len()),
             ));
         }
+        let literals: Vec<bool> = ordered.iter().map(|(_, value)| is_literal(value)).collect();
         let mut irs = Vec::with_capacity(ordered.len());
         let mut types = Vec::with_capacity(ordered.len());
         for (at, (_, value)) in ordered.into_iter().enumerate() {
@@ -3010,6 +3309,17 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     let (ir, ty) = self.visit_expr(value)?;
                     irs.push(ir);
                     types.push(ty);
+                }
+            }
+        }
+        let has = |ty: Type| {
+            { types.iter().zip(&literals) }
+                .any(|(of, is_literal)| !is_literal && *of == Some(ty.clone()))
+        };
+        if has(Type::Real) && !has(Type::LReal) {
+            for at in 0..irs.len() {
+                if literals[at] && types[at] == Some(Type::LReal) {
+                    Self::beside_a_real(&mut irs[at], &mut types[at]);
                 }
             }
         }
@@ -3043,6 +3353,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
             },
             _ => int_width(first.as_ref()),
         };
+        self.tried(function, name, &irs, &types, width, pos)?;
         let ty = match function {
             Gt | Ge | Eq | Le | Lt | Ne | EmuLog | IsValid | IsValidBcd => Some(Type::Bool),
             Len | Find => Some(Type::INT),
@@ -3076,12 +3387,22 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     }),
                     _ => None,
                 }),
-            Sqrt | Ln | Log | Exp | Sin | Cos | Tan | Asin | Acos | Atan | Atan2 | Expt | EmuDt
-            | EmuRandom | EmuIdle => Some(Type::LReal),
+            Sqrt | Ln | Log | Exp | Sin | Cos | Tan | Asin | Acos | Atan | Expt => {
+                Some(real_type(first.as_ref()))
+            }
+            Atan2 => {
+                let second = types.get(1).cloned().flatten();
+                let both = binary_type(BinOp::Add, first.clone(), second);
+                Some(real_type(both.as_ref()))
+            }
+            EmuDt | EmuRandom | EmuIdle => Some(Type::LReal),
             EmuTime => Some(Type::Time),
             Abs | Move | Not | Shl | Shr | Rol | Ror => first.clone(),
-            Limit | Sel | Mux => types.get(1).cloned().flatten(),
-            Min | Max | Add | Mul | Sub | Div | Mod | And | Or | Xor => {
+            Min | Max | Limit | Sel | Mux => {
+                let given = types.iter().skip(usize::from(matches!(function, Sel | Mux)));
+                given.flatten().cloned().reduce(|a, b| self.common(a, b))
+            }
+            Add | Mul | Sub | Div | Mod | And | Or | Xor => {
                 let op = match function {
                     And | Or | Xor => BinOp::And,
                     _ => BinOp::Add,
@@ -3093,6 +3414,14 @@ impl<'u, 'r> Compiler<'u, 'r> {
             }
             Trunc | Round | Floor | Ceil | EmuUnix => None,
         };
+        if function == EmuLog {
+            for (ir, ty) in irs.iter_mut().zip(&types) {
+                if *ty == Some(Type::Real) {
+                    let value = std::mem::replace(ir, Ir::This);
+                    *ir = Ir::Real(Precision::Decimal, Box::new(value));
+                }
+            }
+        }
         let pure = en.is_none() && eno.is_none() && outs.is_empty();
         let otherwise = ty
             .as_ref()
@@ -3107,6 +3436,12 @@ impl<'u, 'r> Compiler<'u, 'r> {
             otherwise,
             pos,
         }));
+        // An integer among the real numbers that it chooses from is one too.
+        let chooses = matches!(function, Min | Max | Limit | Sel | Mux);
+        let ir = match &ty {
+            Some(Type::LReal) if chooses => Ir::Real(Precision::Double, Box::new(ir)),
+            ty => rounded(ir, ty.as_ref()),
+        };
         let (ir, ty) = match typed {
             Some(of) if !function.is_comparison() => {
                 (Ir::Convert(of.clone(), Box::new(ir), pos), Some(of))
@@ -3121,6 +3456,209 @@ impl<'u, 'r> Compiler<'u, 'r> {
             },
             ty,
         ))
+    }
+
+    /// Refuses the arguments of a standard function that its run would fail with, whatever their
+    /// values.
+    fn tried(
+        &self,
+        function: Builtin,
+        name: &str,
+        args: &[Ir],
+        types: &[Option<Type>],
+        width: Option<(u8, bool)>,
+        pos: Pos,
+    ) -> Result<(), Error> {
+        use Builtin::*;
+        // Those of which it compares two, or gives one.
+        let alike = match function {
+            Gt | Ge | Eq | Le | Lt | Ne | Min | Max | Limit => 0,
+            Sel | Mux => 1,
+            _ => args.len(),
+        };
+        for at in alike + 1..args.len() {
+            let [a, b] = [at - 1, at].map(|at| (&args[at], types[at].as_ref()));
+            if !self.alike(a, b) {
+                let [a, b] = [a, b].map(|(ir, ty)| type_name(ir, ty));
+                let problem = format!("{name} takes values of one type, not {a} and {b}");
+                return Err(self.error(pos, problem));
+            }
+        }
+        let samples: Option<Vec<Value>> = { args.iter().zip(types) }
+            .map(|(ir, ty)| sample(ir, ty.as_ref()))
+            .collect();
+        let Some(mut samples) = samples.filter(|samples| {
+            let has_reference = samples.iter().any(|value| matches!(value, Value::Ref(_)));
+            !has_reference && (function.is_pure() || matches!(function, ToBytes(_)))
+        }) else {
+            return Ok(());
+        };
+        // The first input, and a year that the nanoseconds reach.
+        if let Some(Value::Int(first)) = samples.first_mut() {
+            match function {
+                Mux => *first = 0,
+                ConcatLdt => *first = 1970,
+                _ => {}
+            }
+        }
+        match builtins::pure(function, &samples, width) {
+            Ok(_) => Ok(()),
+            Err(message) => Err(self.error(pos, message)),
+        }
+    }
+
+    /// Whether two values compare, and may stand for one another: one of them goes into a variable
+    /// of the other's type.
+    fn alike(&self, a: (&Ir, Option<&Type>), b: (&Ir, Option<&Type>)) -> bool {
+        let known = |(ir, ty): (&Ir, Option<&Type>)| match (ty, ir) {
+            (Some(ty), _) => Some(ty.clone()),
+            (None, Ir::Const(Value::Int(_))) => Some(Type::LINT),
+            _ => None,
+        };
+        let is_null = |(ir, ty): (&Ir, Option<&Type>)| {
+            ty.is_none() && matches!(ir, Ir::Const(Value::Ref(None)))
+        };
+        match (known(a), known(b)) {
+            (Some(a), Some(b)) => self.assignable(&a, &b) || self.assignable(&b, &a),
+            (Some(ty), None) if is_null(b) => ty.is_reference(),
+            (None, Some(ty)) if is_null(a) => ty.is_reference(),
+            _ => true,
+        }
+    }
+
+    /// The type of what is one of type `a` or one of type `b`.
+    fn common(&self, a: Type, b: Type) -> Type {
+        let number = |ty: &Type| matches!(ty, Type::Int { .. } | Type::Real | Type::LReal);
+        match (&a, &b) {
+            (Type::Time, Type::LTime) | (Type::Tod, Type::LTod) | (Type::Dt, Type::LDt) => b,
+            _ if number(&a) && number(&b) => {
+                binary_type(BinOp::And, Some(a), Some(b.clone())).unwrap_or(b)
+            }
+            _ if self.assignable(&a, &b) => a,
+            _ => b,
+        }
+    }
+
+    /// The two sides of `left op right`, with their types. An operator that has no meaning for
+    /// them is refused.
+    fn operands(
+        &mut self,
+        op: BinOp,
+        left: &Expr,
+        right: &Expr,
+        pos: Pos,
+    ) -> Result<[(Ir, Option<Type>); 2], Error> {
+        use BinOp::{Eq, Ge, Gt, Le, Lt, Ne};
+        let literals = [left, right].map(is_literal);
+        let (mut left, mut right) = (self.visit_expr(left)?, self.visit_expr(right)?);
+        let is_ref = |ty: &Option<Type>| ty.as_ref().is_some_and(Type::is_reference);
+        match (&left.1, &right.1) {
+            (Some(Type::Real), Some(Type::LReal)) if literals[1] => {
+                Self::beside_a_real(&mut right.0, &mut right.1);
+            }
+            (Some(Type::LReal), Some(Type::Real)) if literals[0] => {
+                Self::beside_a_real(&mut left.0, &mut left.1);
+            }
+            _ => {}
+        }
+        // 0 stands for NULL beside a reference.
+        let zero = |ir: &Ir| matches!(ir, Ir::Const(Value::Int(0)));
+        if matches!(op, Eq | Ne) && is_ref(&left.1) && zero(&right.0) {
+            right.0 = Ir::Const(Value::Ref(None));
+        }
+        if matches!(op, Eq | Ne) && is_ref(&right.1) && zero(&left.0) {
+            left.0 = Ir::Const(Value::Ref(None));
+        }
+        let [a, b] = [&left, &right].map(|(ir, ty)| (ir, ty.as_ref()));
+        // Pointers into one array have an order, and one moves along it.
+        let has_pointer = is_ref(&left.1) && !matches!(op, Eq | Ne);
+        let fits = match (sample(a.0, a.1), sample(b.0, b.1)) {
+            (Some(x), Some(y)) if !has_pointer => value::binary(op, x, y).is_ok(),
+            _ => true,
+        };
+        let compares = matches!(op, Eq | Ne | Lt | Le | Gt | Ge);
+        if !fits || (compares && !self.alike(a, b)) {
+            let [a, b] = [a, b].map(|(ir, ty)| type_name(ir, ty));
+            return Err(self.error(pos, format!("{a} {} {b} makes no sense", op.symbol())));
+        }
+        Ok([left, right])
+    }
+
+    /// A literal beside a `REAL` is one too, and not the `LREAL` that comes nearest to it.
+    fn beside_a_real(ir: &mut Ir, ty: &mut Option<Type>) {
+        if let Some(value) = fold(ir) {
+            *ir = Ir::Const(value::real(Precision::Single, value));
+            *ty = Some(Type::Real);
+        }
+    }
+
+    /// A condition: a `BOOL`, or a number, which is one when it is not 0.
+    fn condition(&mut self, expr: &Expr) -> Result<Ir, Error> {
+        let (ir, ty) = self.visit_expr(expr)?;
+        match sample(&ir, ty.as_ref()) {
+            Some(value) if value.as_bool().is_none() => {
+                let name = type_name(&ir, ty.as_ref());
+                Err(self.error(expr.pos(), format!("a condition is a BOOL, not {name}")))
+            }
+            _ => Ok(ir),
+        }
+    }
+
+    /// The start, the end or the step of a `FOR`.
+    fn counted(&mut self, expr: &Expr) -> Result<Ir, Error> {
+        let (ir, ty) = self.visit_expr(expr)?;
+        match sample(&ir, ty.as_ref()) {
+            Some(value) if value::exact(&value).is_none() => {
+                let name = type_name(&ir, ty.as_ref());
+                Err(self.error(expr.pos(), format!("FOR counts with integers, not {name}")))
+            }
+            _ => Ok(ir),
+        }
+    }
+
+    /// The inputs that a call of a standard function by names leaves out, each with its rank: they
+    /// have the initial value of their type, which is that of those it gives.
+    fn left_out(
+        &mut self,
+        function: Builtin,
+        name: &str,
+        args: &[Arg],
+        pos: Pos,
+    ) -> Result<Vec<(u32, Expr)>, Error> {
+        let names = function.inputs(function.arity().0);
+        let given: Vec<(&str, &Expr)> = { args.iter() }
+            .filter(|arg| !arg.output)
+            .filter_map(|arg| Some((arg.name.as_deref()?, arg.value.as_ref()?)))
+            .filter(|(name, _)| *name != "EN")
+            .collect();
+        let by_name = args.iter().all(|arg| arg.name.is_some());
+        if !by_name || given.is_empty() || given.len() >= names.len() {
+            return Ok(Vec::new());
+        }
+        if let Some((other, value)) = { given.iter() }.find(|(it, _)| !names.iter().any(|n| n == it))
+        {
+            return Err(self.error(value.pos(), format!("{name} has no parameter {other}")));
+        }
+        let is_operand =
+            |name: &str| name.starts_with("IN") || matches!(name, "MN" | "MX" | "X" | "Y");
+        let mut zero = Value::Int(0);
+        if let Some((_, value)) = given.iter().find(|(name, _)| is_operand(name))
+            && let Some(ty) = self.visit_expr(value)?.1
+        {
+            zero = ty.unlimited().zero();
+        }
+        Ok({ names.iter() }
+            .filter(|name| !given.iter().any(|(known, _)| known == name))
+            .map(|name| {
+                let value = match name.as_str() {
+                    "G" => Value::Bool(false),
+                    name if is_operand(name) => zero.clone(),
+                    _ => Value::Int(0),
+                };
+                let rank = Builtin::rank(name).unwrap_or_default();
+                (rank, Expr::Lit(value, pos))
+            })
+            .collect())
     }
 
     /// Whether no parameter is named twice in the arguments of a call.
@@ -3198,9 +3736,12 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
                 left,
                 right,
-                _,
-            ) => Check::Compare(*op, self.visit_expr(left)?.0, self.visit_expr(right)?.0),
-            _ => Check::Holds(self.visit_expr(condition)?.0),
+                pos,
+            ) => {
+                let [(left, _), (right, _)] = self.operands(*op, left, right, *pos)?;
+                Check::Compare(*op, left, right)
+            }
+            _ => Check::Holds(self.condition(condition)?),
         };
         let text = {
             self.assert_texts
@@ -3251,6 +3792,8 @@ impl<'u, 'r> Compiler<'u, 'r> {
                             format!("{label} of {} is ABSTRACT", self.code.pous[parent].label),
                         ));
                     }
+                    let found = &self.code.pous[method];
+                    self.reach(found.access, found.owner, &label, pos)?;
                     let callee = Callee::Method(None, Bound::To(method));
                     return self.call(callee, &label, args, pos).map(Some);
                 }
@@ -3296,7 +3839,8 @@ impl<'u, 'r> Compiler<'u, 'r> {
         self.reach(access, owner, &label, pos)?;
         let fixed = object.as_ref().is_some_and(|place| !is_indirect(place))
             || self.code.pous[class].is_final
-            || self.code.pous[method].is_final;
+            || self.code.pous[method].is_final
+            || access == Access::Private;
         let bound = if fixed {
             if self.code.pous[method].is_abstract {
                 return Err(self.error(pos, format!("{label} is ABSTRACT")));
@@ -3379,7 +3923,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     // Every block has EN and ENO, declared or not.
                     _ if parameter == "EN" && !arg.output => {
                         if let Some(value) = &arg.value {
-                            call.en = Some(self.visit_expr(value)?.0);
+                            call.en = Some(self.condition(value)?);
                         }
                         continue;
                     }
@@ -3509,6 +4053,21 @@ impl<'u, 'r> Compiler<'u, 'r> {
     }
 
     // ----------------------------------------------------------------------------- statements
+
+    /// The statements of a loop.
+    fn repeated(&mut self, body: &[ast::Stmt]) -> Result<Vec<Stmt>, Error> {
+        self.loops += 1;
+        let body = self.stmts(body);
+        self.loops -= 1;
+        body
+    }
+
+    fn in_loop(&self, word: &str, pos: Pos) -> Result<(), Error> {
+        match self.loops {
+            0 => Err(self.error(pos, format!("{word} is for the statements of a loop"))),
+            _ => Ok(()),
+        }
+    }
 
     pub fn stmts(&mut self, list: &[ast::Stmt]) -> Result<Vec<Stmt>, Error> {
         list.iter().map(|stmt| self.visit_stmt(stmt)).collect()
@@ -3757,7 +4316,7 @@ impl Visitor for Compiler<'_, '_> {
     ) -> Self::StmtOutput {
         let mut compiled = Vec::with_capacity(arms.len());
         for (condition, body) in arms {
-            compiled.push((self.visit_expr(condition)?.0, self.stmts(body)?));
+            compiled.push((self.condition(condition)?, self.stmts(body)?));
         }
         Ok(Stmt::If(compiled, self.stmts(otherwise)?))
     }
@@ -3771,17 +4330,23 @@ impl Visitor for Compiler<'_, '_> {
     ) -> Self::StmtOutput {
         let (selector, ty) = self.visit_expr(selector)?;
         let ty = ty.unwrap_or(Type::LINT);
+        if !ty.is_elementary() || ty.is_reference() {
+            return Err(self.error(
+                pos,
+                format!("CASE chooses by a value, not by {}", ty.name()),
+            ));
+        }
         let mut compiled = Vec::with_capacity(arms.len());
         for (labels, body) in arms {
             let mut ranges = Vec::with_capacity(labels.len());
             for label in labels {
                 ranges.push(match label {
                     CaseLabel::One(value) => {
-                        let value = self.const_whole(value, &ty)?;
-                        (value, value)
+                        let value = self.label(value, &ty)?;
+                        (value.clone(), value)
                     }
                     CaseLabel::Range(low, high) => {
-                        (self.const_whole(low, &ty)?, self.const_whole(high, &ty)?)
+                        (self.label(low, &ty)?, self.label(high, &ty)?)
                     }
                 });
             }
@@ -3804,44 +4369,44 @@ impl Visitor for Compiler<'_, '_> {
             return Err(self.error(pos, "FOR counts with an integer variable"));
         }
         let by = match by {
-            Some(by) => Some(self.visit_expr(by)?.0),
+            Some(by) => Some(self.counted(by)?),
             None => None,
         };
         Ok(Stmt::For {
             var,
-            from: self.visit_expr(from)?.0,
-            to: self.visit_expr(to)?.0,
+            from: self.counted(from)?,
+            to: self.counted(to)?,
             by,
-            body: self.stmts(body)?,
+            body: self.repeated(body)?,
             pos,
         })
     }
 
     fn visit_while(&mut self, condition: &Expr, body: &[ast::Stmt], pos: Pos) -> Self::StmtOutput {
         Ok(Stmt::While(
-            self.visit_expr(condition)?.0,
-            self.stmts(body)?,
+            self.condition(condition)?,
+            self.repeated(body)?,
             pos,
         ))
     }
 
     fn visit_repeat(&mut self, body: &[ast::Stmt], condition: &Expr, pos: Pos) -> Self::StmtOutput {
         Ok(Stmt::Repeat(
-            self.stmts(body)?,
-            self.visit_expr(condition)?.0,
+            self.repeated(body)?,
+            self.condition(condition)?,
             pos,
         ))
     }
 
-    fn visit_exit(&mut self) -> Self::StmtOutput {
-        Ok(Stmt::Exit)
+    fn visit_exit(&mut self, pos: Pos) -> Self::StmtOutput {
+        self.in_loop("EXIT", pos).map(|()| Stmt::Exit)
     }
 
-    fn visit_continue(&mut self) -> Self::StmtOutput {
-        Ok(Stmt::Continue)
+    fn visit_continue(&mut self, pos: Pos) -> Self::StmtOutput {
+        self.in_loop("CONTINUE", pos).map(|()| Stmt::Continue)
     }
 
-    fn visit_return(&mut self) -> Self::StmtOutput {
+    fn visit_return(&mut self, _: Pos) -> Self::StmtOutput {
         Ok(Stmt::Return)
     }
 
@@ -3931,6 +4496,10 @@ impl Visitor for Compiler<'_, '_> {
             UnOp::Not => (BinOp::And, int_width(ty.as_ref())),
             UnOp::Neg => (BinOp::Sub, None),
         };
+        if let Some(value) = sample(&operand, ty.as_ref()) {
+            { value::unary(op, value, width) }
+                .map_err(|message| self.error(expr.pos(), message))?;
+        }
         let ir = Ir::Unary(op, Box::new(operand), width, expr.pos());
         let ty = ty.map(|ty| result_type(like, ty));
         Ok((fold(&ir).map_or(ir, Ir::Const), ty))
@@ -3944,9 +4513,7 @@ impl Visitor for Compiler<'_, '_> {
         right: &Expr,
     ) -> Self::ExprOutput {
         let pos = expr.pos();
-        let (mut left, left_type) = self.visit_expr(left)?;
-        let (mut right, right_type) = self.visit_expr(right)?;
-        let is_ref = |ty: &Option<Type>| ty.as_ref().is_some_and(Type::is_reference);
+        let [(left, left_type), (right, right_type)] = self.operands(op, left, right, pos)?;
         // A pointer so many bytes on, or back; one to an array, from its first element.
         if let (BinOp::Add | BinOp::Sub, Some(Type::Ref(to))) = (op, &left_type)
             && matches!(right_type, Some(Type::Int { .. }) | None)
@@ -3971,21 +4538,12 @@ impl Visitor for Compiler<'_, '_> {
             }));
             return Ok((ir, Some(ty)));
         }
-        // 0 stands for NULL beside a reference.
-        if matches!(op, BinOp::Eq | BinOp::Ne) {
-            let zero = |ir: &Ir| matches!(ir, Ir::Const(Value::Int(0)));
-            if is_ref(&left_type) && zero(&right) {
-                right = Ir::Const(Value::Ref(None));
-            }
-            if is_ref(&right_type) && zero(&left) {
-                left = Ir::Const(Value::Ref(None));
-            }
-        }
-        let ir = Ir::Binary(op, Box::new(left), Box::new(right), pos);
-        Ok((
-            fold(&ir).map_or(ir, Ir::Const),
-            binary_type(op, left_type, right_type),
-        ))
+        let ty = binary_type(op, left_type, right_type);
+        let ir = rounded(
+            Ir::Binary(op, Box::new(left), Box::new(right), pos),
+            ty.as_ref(),
+        );
+        Ok((fold(&ir).map_or(ir, Ir::Const), ty))
     }
 
     fn visit_call(&mut self, expr: &Expr, callee: &Expr, args: &[Arg]) -> Self::ExprOutput {

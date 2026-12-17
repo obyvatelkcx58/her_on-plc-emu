@@ -1474,11 +1474,15 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `CONFIGURATION`: its global variables, its tasks and the programs they run. Resources
-    /// only group them.
+    /// `CONFIGURATION`: its global variables, and its resources with theirs, their tasks and the
+    /// programs they run.
     fn configuration(&mut self, unit: &mut Unit) -> Result<(), Error> {
         self.next();
-        unit.resources.push(self.name()?.0);
+        unit.configurations.push(self.name()?.0);
+        // What it has outside of any resource comes first.
+        let outer = unit.resources.len();
+        unit.resources.push(Resource::default());
+        let mut at = outer;
         loop {
             let word = match self.peek() {
                 Tok::Semi => {
@@ -1493,14 +1497,22 @@ impl<'a> Parser<'a> {
                     )));
                 }
             };
+            let in_resource = at != outer;
             match word.as_str() {
-                "END_CONFIGURATION" => {
+                "END_CONFIGURATION" if !in_resource => {
                     self.next();
                     return Ok(());
                 }
                 "VAR_GLOBAL" => {
                     let block = self.var_block()?;
-                    unit.globals.push(block);
+                    match in_resource {
+                        true => unit.resources[at].globals.push(block),
+                        false => unit.globals.push(block),
+                    }
+                }
+                "VAR_EXTERNAL" if in_resource => {
+                    let block = self.var_block()?;
+                    unit.resources[at].externals.push(block);
                 }
                 "VAR_ACCESS" => {
                     self.next();
@@ -1514,15 +1526,21 @@ impl<'a> Parser<'a> {
                         unit.settings.push(self.setting()?);
                     }
                 }
-                "RESOURCE" => {
+                "RESOURCE" if !in_resource => {
                     self.next();
-                    unit.resources.push(self.name()?.0);
+                    let (_, name, _) = self.name()?;
                     if self.eat_word("ON") {
                         self.name()?;
                     }
+                    at = unit.resources.len();
+                    unit.resources.push(Resource {
+                        name,
+                        ..Resource::default()
+                    });
                 }
-                "END_RESOURCE" => {
+                "END_RESOURCE" if in_resource => {
                     self.next();
+                    at = outer;
                 }
                 "TASK" => {
                     self.next();
@@ -1558,7 +1576,7 @@ impl<'a> Parser<'a> {
                         self.expect(Tok::RParen)?;
                     }
                     self.expect(Tok::Semi)?;
-                    unit.tasks.push(Task {
+                    unit.resources[at].tasks.push(Task {
                         name,
                         interval_ms,
                         priority,
@@ -1587,7 +1605,7 @@ impl<'a> Parser<'a> {
                         Vec::new()
                     };
                     self.expect(Tok::Semi)?;
-                    unit.instances.push(Instance {
+                    unit.resources[at].instances.push(Instance {
                         name: label,
                         task,
                         program,
@@ -1597,7 +1615,10 @@ impl<'a> Parser<'a> {
                         pos,
                     });
                 }
-                other => return Err(self.error(format!("unexpected {other} in a CONFIGURATION"))),
+                other => {
+                    let place = ["CONFIGURATION", "RESOURCE"][usize::from(in_resource)];
+                    return Err(self.error(format!("unexpected {other} in a {place}")));
+                }
             }
         }
     }
@@ -2376,8 +2397,9 @@ mod tests {
         assert_eq!(items.len(), 4);
         assert!(matches!(&vars[2].init, Some(Init::Struct(fields)) if fields.len() == 2));
         assert_eq!(main.blocks[1].class, VarClass::External);
+        assert_eq!(unit.resources[1].name, "Res0");
         assert_eq!(
-            unit.tasks,
+            unit.resources[1].tasks,
             [
                 Task {
                     name: "FAST".into(),
@@ -2393,8 +2415,8 @@ mod tests {
                 }
             ]
         );
-        assert_eq!(unit.instances[0].name, "inst0");
-        assert_eq!(unit.instances[0].program, "MAIN");
+        assert_eq!(unit.resources[1].instances[0].name, "inst0");
+        assert_eq!(unit.resources[1].instances[0].program, "MAIN");
     }
 
     #[test]
@@ -2569,7 +2591,8 @@ mod tests {
             "t.st",
         )
         .unwrap();
-        assert_eq!(unit.resources, ["PLANT", "RES0"]);
+        assert_eq!(unit.configurations, ["PLANT"]);
+        assert_eq!(unit.resources[1].name, "Res0");
         let paths: Vec<(String, bool)> = { unit.access.iter() }
             .map(|access| (shape(&access.path), access.writable))
             .collect();
@@ -2581,7 +2604,7 @@ mod tests {
                 ("M.LIST[3]".into(), false)
             ]
         );
-        assert_eq!(unit.instances[0].args.len(), 2);
+        assert_eq!(unit.resources[1].instances[0].args.len(), 2);
         assert_eq!(unit.settings[0].at.clone().unwrap().to_string(), "%IX0.3");
         assert!(unit.settings[1].init.is_some() && unit.settings[1].at.is_none());
         let at = &unit.pous[0].blocks[1].vars[0].at;

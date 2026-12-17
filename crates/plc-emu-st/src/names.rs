@@ -25,7 +25,9 @@ impl<'a> Names<'a> {
     /// The variable `name` means, and whether it is a constant.
     pub fn var(&self, name: &str) -> Option<(&'a VarDecl, bool)> {
         let outer = self.class.map_or(&[][..], |class| &class.blocks);
+        let resources = self.unit.resources.iter().flat_map(|found| &found.globals);
         { self.own.iter().chain(outer).chain(&self.unit.globals) }
+            .chain(resources)
             .flat_map(|block| block.vars.iter().map(|var| (var, block.constant)))
             .find(|(var, _)| var.name == name)
     }

@@ -15,7 +15,7 @@ use crate::{
     builtins::{Builtin, StdFb},
     il,
     names::{self, Names},
-    value::{Type, Value},
+    value::{self, Type, Value},
     visitor::Visitor,
 };
 
@@ -676,7 +676,7 @@ impl Visitor for IlWriter<'_> {
         let to = self.kept(to, ty, &format!("_for{number}_to"))?;
         let ty = self.type_of(by).or_else(|| self.type_of(var));
         let by = self.kept(by, ty, &format!("_for{number}_by"))?;
-        let past = match sign(&by) {
+        let past = match integer(&by).map(|by| by.cmp(&0)) {
             Some(Ordering::Greater) => binary(BinOp::Gt, var, &to),
             Some(Ordering::Less) => binary(BinOp::Lt, var, &to),
             Some(Ordering::Equal) => return Err("FOR ... BY 0 never ends".into()),
@@ -690,11 +690,26 @@ impl Visitor for IlWriter<'_> {
                 binary(BinOp::Or, &up, &down)
             }
         };
+        // An end that the counter cannot go past: the loop is over once no value is left.
+        let limits = { self.type_of(var) }
+            .and_then(|ty| Type::elementary(&ty.to_uppercase()))
+            .and_then(|ty| ty.limits());
+        let last = match (integer(&to), integer(&by), limits) {
+            (Some(to), Some(by), Some((low, high))) if !(low..=high).contains(&(to + by)) => {
+                let op = if by > 0 { BinOp::Gt } else { BinOp::Lt };
+                let last = Expr::Lit(value::whole(to - by), var.pos());
+                Some(binary(op, var, &last))
+            }
+            _ => None,
+        };
         self.visit_assign(var, &from, pos)?;
         self.label(&top);
         self.jump_if(&past, true, &end)?;
         self.looping(&next, &end, body)?;
         self.label(&next);
+        if let Some(last) = last {
+            self.jump_if(&last, true, &end)?;
+        }
         self.visit_assign(var, &binary(BinOp::Add, var, &by), pos)?;
         self.jump("JMP", &top);
         self.label(&end);
@@ -721,19 +736,19 @@ impl Visitor for IlWriter<'_> {
         Ok(())
     }
 
-    fn visit_exit(&mut self) -> Done {
+    fn visit_exit(&mut self, _: Pos) -> Done {
         let to = self.way_out(true)?;
         self.jump("JMP", &to);
         Ok(())
     }
 
-    fn visit_continue(&mut self) -> Done {
+    fn visit_continue(&mut self, _: Pos) -> Done {
         let to = self.way_out(false)?;
         self.jump("JMP", &to);
         Ok(())
     }
 
-    fn visit_return(&mut self) -> Done {
+    fn visit_return(&mut self, _: Pos) -> Done {
         self.op("RET", "");
         Ok(())
     }
@@ -917,39 +932,24 @@ fn is_extensible(op: BinOp) -> bool {
     )
 }
 
-/// Whether a step that is a number counts up or down.
-fn sign(by: &Expr) -> Option<Ordering> {
-    match by {
-        Expr::Lit(Value::Int(n), _) | Expr::Typed(_, Value::Int(n), _) => Some(n.cmp(&0)),
-        Expr::Lit(Value::Big(_), _) | Expr::Typed(_, Value::Big(_), _) => Some(Ordering::Greater),
+/// The value of an integer literal.
+fn integer(expr: &Expr) -> Option<i128> {
+    match expr {
+        Expr::Lit(value, _) | Expr::Typed(_, value, _) => value::exact(value),
         _ => None,
     }
 }
 
 /// The names of the parameters of a standard function called with `count` values, none of them
-/// an output; none when they are not known here.
+/// an output; none when they are not known here, or when IL has an operator of its name.
 fn standard(name: &str, count: usize) -> Vec<(String, bool)> {
-    // LIMIT_INT has the parameters of LIMIT.
-    let name = match (Builtin::typed(name), name.split_once('_')) {
-        (Some(_), Some((function, _))) => function,
-        _ => name,
-    };
-    let named = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
-    let numbered = |from: usize, to: usize| (from..=to).map(|n| format!("IN{n}")).collect();
-    let names: Vec<String> = match name {
-        "LIMIT" => named(&["MN", "IN", "MX"]),
-        "SEL" => named(&["G", "IN0", "IN1"]),
-        "MUX" if count > 1 => {
-            let values: Vec<String> = numbered(0, count - 2);
-            std::iter::once("K".to_owned()).chain(values).collect()
-        }
-        "MIN" | "MAX" | "EXPT" | "CONCAT" | "FIND" => numbered(1, count),
-        "SHL" | "SHR" | "ROL" | "ROR" => named(&["IN", "N"]),
-        "LEFT" | "RIGHT" => named(&["IN", "L"]),
-        "MID" | "DELETE" => named(&["IN", "L", "P"]),
-        "INSERT" => named(&["IN1", "IN2", "P"]),
-        "REPLACE" => named(&["IN1", "IN2", "L", "P"]),
-        "ATAN2" => named(&["Y", "X"]),
+    use Builtin::*;
+    let function = Builtin::lookup(name).or_else(|| Some(Builtin::typed(name)?.0));
+    let names = match function {
+        Some(
+            function @ (Limit | Sel | Mux | Min | Max | Expt | Concat | Find | Shl | Shr | Rol
+            | Ror | Left | Right | Mid | Delete | Insert | Replace | Atan2),
+        ) => function.inputs(count),
         _ => Vec::new(),
     };
     match names.len() == count {

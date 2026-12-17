@@ -154,6 +154,8 @@ pub(crate) struct Exec<'a> {
     budget: u64,
     depth: u32,
     here: Here,
+    /// What the resource has of its own that the program runs in: [`crate::code::Program::own`].
+    pub own: usize,
     /// The program that runs, if one does.
     program: Option<usize>,
 }
@@ -189,6 +191,7 @@ impl<'a> Exec<'a> {
                 class: None,
                 frame: 0,
             },
+            own: 0,
             program: None,
         }
     }
@@ -203,6 +206,7 @@ impl<'a> Exec<'a> {
             .map_or(0.0, |last| (now_ms - last).max(0) as f64 / 1000.0);
         state.last_ms = Some(now_ms);
         let saved = (self.now_ms, self.dt, self.budget, self.here, self.program);
+        let own = std::mem::replace(&mut self.own, program.own);
         self.now_ms = now_ms;
         self.dt = dt;
         self.budget = self.limit;
@@ -218,6 +222,7 @@ impl<'a> Exec<'a> {
         self.cells.truncate(cells);
         self.states[index].acquired = 0;
         (self.now_ms, self.dt, self.budget, self.here, self.program) = saved;
+        self.own = own;
         result
     }
 
@@ -357,6 +362,7 @@ impl<'a> Exec<'a> {
     fn fixed_cell(&self, place: &Place) -> Option<usize> {
         let mut cell = match place.base {
             Base::Cell(Root::Global, offset) => offset,
+            Base::Cell(Root::Resource, offset) => self.own + offset,
             Base::Cell(Root::This, offset) => self.here.this + offset,
             Base::Cell(Root::Frame, offset) => self.here.frame + offset,
             _ => return None,
@@ -375,6 +381,7 @@ impl<'a> Exec<'a> {
         let pos = place.pos;
         let mut at = match &place.base {
             Base::Cell(Root::Global, offset) => at_cell(*offset),
+            Base::Cell(Root::Resource, offset) => at_cell(self.own + offset),
             Base::Cell(Root::This, offset) => at_cell(self.here.this + offset),
             Base::Cell(Root::Frame, offset) => at_cell(self.here.frame + offset),
             Base::Object => Located {
@@ -725,6 +732,7 @@ impl<'a> Exec<'a> {
                 }
                 value::binary(*op, left, right).map_err(|message| Fault::new(*pos, message))
             }
+            Ir::Real(precision, operand) => Ok(value::real(*precision, self.eval(operand)?)),
             Ir::Convert(to, operand, pos) => {
                 let operand = self.eval(operand)?;
                 match (to, &operand) {
@@ -1391,16 +1399,19 @@ impl<'a> Exec<'a> {
                 return self.block(otherwise);
             }
             Stmt::Case(selector, arms, otherwise, pos) => {
-                let Some(selector) = value::exact(&self.eval(selector)?) else {
-                    return Err(Fault::new(*pos, "CASE chooses by an integer"));
-                };
+                let selector = self.eval(selector)?;
                 for (labels, body) in arms {
                     self.count.word += 1;
-                    if labels
-                        .iter()
-                        .any(|(low, high)| (*low..=*high).contains(&selector))
-                    {
-                        return self.block(body);
+                    for (low, high) in labels {
+                        match value::within(&selector, low, high) {
+                            Some(true) => return self.block(body),
+                            Some(false) => {}
+                            None => {
+                                let kind = selector.kind();
+                                let problem = format!("CASE has no labels for {kind}");
+                                return Err(Fault::new(*pos, problem));
+                            }
+                        }
                     }
                 }
                 return self.block(otherwise);

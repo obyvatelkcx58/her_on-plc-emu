@@ -122,7 +122,8 @@ impl Host for NoHost {
 /// A program a machine runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProgramInfo {
-    /// The instance's name: the configuration's, or the program's own.
+    /// The instance's name: the configuration's, or the program's own. Where two resources have
+    /// one of the same name, that of the resource is in front, `Cpu1.main`.
     pub name: String,
     /// The `PROGRAM` it is an instance of.
     pub program: String,

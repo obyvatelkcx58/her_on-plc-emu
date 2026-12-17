@@ -102,15 +102,15 @@ impl Visitor for ToC {
         Ok(format!("do {body} while (!{condition});"))
     }
 
-    fn visit_exit(&mut self) -> C {
+    fn visit_exit(&mut self, _: Pos) -> C {
         Ok("break;".into())
     }
 
-    fn visit_continue(&mut self) -> C {
+    fn visit_continue(&mut self, _: Pos) -> C {
         Ok("continue;".into())
     }
 
-    fn visit_return(&mut self) -> C {
+    fn visit_return(&mut self, _: Pos) -> C {
         Ok("return;".into())
     }
 

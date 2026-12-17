@@ -180,8 +180,13 @@ pub(crate) struct Program {
     /// `SINGLE` of its task.
     pub single: Option<Place>,
     /// The programs whose tasks may interrupt it: of a higher priority, run by an interval or
-    /// by an edge.
+    /// by an edge, in the same resource.
     pub interrupts: Vec<usize>,
+    /// The resource it runs in, if it runs in one.
+    pub resource: Option<usize>,
+    /// The first of the cells in which that resource has a reference to each of its global
+    /// variables that others have too.
+    pub own: usize,
 }
 
 /// A name that `VAR_ACCESS` gives a variable.
@@ -197,6 +202,8 @@ pub(crate) struct Shared {
 pub(crate) enum Root {
     /// The start of the memory.
     Global,
+    /// What the resource has of its own that the program runs in: [`Program::own`].
+    Resource,
     /// The program or the function block whose statements run, its methods' among them.
     This,
     /// The variables of the function or the method that runs.
@@ -370,6 +377,8 @@ pub(crate) enum Ir {
     Unary(UnOp, Box<Ir>, Option<(u8, bool)>, Pos),
     Binary(BinOp, Box<Ir>, Box<Ir>, Pos),
     Convert(Type, Box<Ir>, Pos),
+    /// A number as a real one.
+    Real(Precision, Box<Ir>),
     /// A value of the first type as one of the second that has its bits.
     Transfer(Box<(Type, Type)>, Box<Ir>, Pos),
     Builtin(Box<BuiltinCall>),
@@ -393,6 +402,17 @@ pub(crate) enum Ir {
         dimension: usize,
         last: bool,
     },
+}
+
+/// How near a real number comes to what is worked out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Precision {
+    /// As near as a `REAL` does.
+    Single,
+    /// As near as an `LREAL` does.
+    Double,
+    /// The shortest number in decimals that is the same `REAL`: what a text has of it.
+    Decimal,
 }
 
 #[derive(Debug, Clone)]
@@ -501,7 +521,7 @@ impl Call {
 }
 
 /// The values of a branch of CASE, as ranges, and its statements.
-pub(crate) type CaseBranch = (Vec<(i128, i128)>, Vec<Stmt>);
+pub(crate) type CaseBranch = (Vec<(Value, Value)>, Vec<Stmt>);
 
 /// An `ASSERT`.
 #[derive(Debug, Clone)]

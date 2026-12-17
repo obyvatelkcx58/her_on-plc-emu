@@ -255,6 +255,14 @@ impl Lexer<'_> {
         text
     }
 
+    /// What follows of a literal, up to the `..` of a range.
+    fn ahead(&self, keep: impl Fn(char) -> bool) -> String {
+        let ends = |at: usize| self.peek(at) == Some('.') && self.peek(at + 1) == Some('.');
+        (0..)
+            .map_while(|at| self.peek(at).filter(|c| keep(*c) && !ends(at)))
+            .collect()
+    }
+
     fn number(&mut self, pos: Pos) -> Result<Tok, Error> {
         let digits = self
             .take_while(|c| c.is_ascii_digit() || c == '_')
@@ -313,20 +321,21 @@ impl Lexer<'_> {
 
     /// A duration after `T#`: `1h2m3s4ms`, `1.5s`, `-250ms`, with `_` between the parts.
     fn duration(&mut self, pos: Pos, long: bool) -> Result<Tok, Error> {
-        let text = self
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-            .replace('_', "")
-            .to_lowercase();
+        let negative = self.peek(0) == Some('-');
+        if negative {
+            self.bump();
+        }
+        let text = self.ahead(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'));
+        text.chars().for_each(|_| {
+            self.bump();
+        });
+        let text = text.replace('_', "").to_lowercase();
         let bad = || {
-            self.error(
-                pos,
-                format!("T#{text} is not a duration such as T#1h2m3s4ms"),
-            )
+            let sign = if negative { "-" } else { "" };
+            let problem = format!("T#{sign}{text} is not a duration such as T#1h2m3s4ms");
+            self.error(pos, problem)
         };
-        let (negative, mut rest) = match text.strip_prefix('-') {
-            Some(rest) => (true, rest),
-            None => (false, text.as_str()),
-        };
+        let mut rest = text.as_str();
         if rest.is_empty() {
             return Err(bad());
         }
@@ -488,10 +497,8 @@ impl Lexer<'_> {
                 }
                 // What may be a date or a time of day, up to its last digit: a `-` after it is
                 // a subtraction.
-                let body: String = self.chars[self.at..]
-                    .iter()
-                    .take_while(|c| c.is_ascii_digit() || matches!(c, '-' | ':' | '.' | '_'))
-                    .collect();
+                let body =
+                    self.ahead(|c| c.is_ascii_digit() || matches!(c, '-' | ':' | '.' | '_'));
                 let body = body.trim_end_matches(|c: char| !c.is_ascii_digit());
                 return match date_literal(&word, body) {
                     Some(Ok(value)) => {

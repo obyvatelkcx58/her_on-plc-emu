@@ -48,9 +48,9 @@ pub trait Visitor {
             } => self.visit_for(var, from, to, by.as_ref(), body, *pos),
             Stmt::While(condition, body, pos) => self.visit_while(condition, body, *pos),
             Stmt::Repeat(body, condition, pos) => self.visit_repeat(body, condition, *pos),
-            Stmt::Exit(_) => self.visit_exit(),
-            Stmt::Continue(_) => self.visit_continue(),
-            Stmt::Return(_) => self.visit_return(),
+            Stmt::Exit(pos) => self.visit_exit(*pos),
+            Stmt::Continue(pos) => self.visit_continue(*pos),
+            Stmt::Return(pos) => self.visit_return(*pos),
         }
     }
 
@@ -96,13 +96,13 @@ pub trait Visitor {
     fn visit_repeat(&mut self, body: &[Stmt], condition: &Expr, pos: Pos) -> Self::StmtOutput;
 
     /// `EXIT;`
-    fn visit_exit(&mut self) -> Self::StmtOutput;
+    fn visit_exit(&mut self, pos: Pos) -> Self::StmtOutput;
 
     /// `CONTINUE;`
-    fn visit_continue(&mut self) -> Self::StmtOutput;
+    fn visit_continue(&mut self, pos: Pos) -> Self::StmtOutput;
 
     /// `RETURN;`
-    fn visit_return(&mut self) -> Self::StmtOutput;
+    fn visit_return(&mut self, pos: Pos) -> Self::StmtOutput;
 
     // ------------------------------------------------------------------------ expressions
 
