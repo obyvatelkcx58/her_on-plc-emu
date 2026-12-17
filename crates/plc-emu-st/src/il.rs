@@ -414,14 +414,16 @@ impl Reader<'_> {
         text.trim().to_owned()
     }
 
-    /// Whether an instruction comes next, and not an operand: a variable may be named `S`.
+    /// Whether an instruction comes next, and not an operand: a variable may be named `S`. A
+    /// function called with named parameters, `LIMIT(`, is one.
     fn instruction_ahead(&mut self) -> bool {
         let (at, line) = (self.at, self.line);
         self.skip(true);
         let word = self.word().to_uppercase();
         self.skip(false);
         let alone = matches!(self.peek(), None | Some('\n' | ')' | ','));
-        let found = is_operator(&word) && !alone && !self.starts(":=");
+        let call = !word.is_empty() && self.peek() == Some('(');
+        let found = call || (is_operator(&word) && !alone && !self.starts(":="));
         (self.at, self.line) = (at, line);
         found
     }

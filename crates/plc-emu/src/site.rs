@@ -44,12 +44,13 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    ffi::OsStr,
     net::{SocketAddr, ToSocketAddrs},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use plc_emu_core::{Access, Vendor, RegisterMap, Scalar, Seconds};
+use plc_emu_core::{Access, RegisterMap, Scalar, Seconds, Vendor};
 use plc_emu_modbus_rtu::Serial;
 use plc_emu_st::Value;
 use serde::Deserialize;
@@ -111,6 +112,10 @@ struct RawDevice {
     serial: Option<Serial>,
     unit_id: Option<u8>,
     vendor: Option<String>,
+    /// The name of `vendor` before 0.11.1, read when `vendor` is left out. It is deprecated: a
+    /// site should give `vendor` instead.
+    #[deprecated(note = "use `vendor` instead")]
+    personality: Option<String>,
     #[serde(default)]
     maps: Vec<String>,
     #[serde(default)]
@@ -270,11 +275,14 @@ impl Site {
         let mut devices = Vec::new();
         for raw in raw.devices {
             let place = format!("device {}", raw.name);
-            let personality_name = raw.vendor.as_deref().unwrap_or("generic");
+            let named = vendor_name(&raw, &place, &mut notes);
+            let found = vendor_file(named, base);
+            if Path::new(&found) != Path::new(named) {
+                notes.push(format!("{place}: vendor {named} is read from {found}"));
+            }
+            let vendor = Vendor::named(&found, base).map_err(|e| anyhow!("{place}: {e}"))?;
             let vendor =
-                Vendor::named(personality_name, base).map_err(|e| anyhow!("{place}: {e}"))?;
-            let vendor = tuned(vendor, &raw.overrides)
-                .with_context(|| format!("{place}: overrides"))?;
+                tuned(vendor, &raw.overrides).with_context(|| format!("{place}: overrides"))?;
             let mut maps = Vec::new();
             for map in &raw.maps {
                 let mut map = RegisterMap::load(&file(map)).map_err(|e| anyhow!("{place}: {e}"))?;
@@ -516,6 +524,57 @@ pub(crate) fn address(text: &str) -> Result<SocketAddr> {
         .ok_or_else(|| anyhow!("{text} names no address"))
 }
 
+/// The vendor a device names: its `vendor`, else its deprecated `personality`, else `generic`.
+#[allow(deprecated)]
+fn vendor_name<'a>(raw: &'a RawDevice, place: &str, notes: &mut Vec<String>) -> &'a str {
+    match (&raw.vendor, &raw.personality) {
+        (None, Some(_)) => notes.push(format!(
+            "{place}: personality, the name of vendor before 0.11.1, is deprecated and read as \
+             vendor: give vendor instead"
+        )),
+        (Some(_), Some(_)) => notes.push(format!(
+            "{place}: personality, the name of vendor before 0.11.1, is deprecated and left out \
+             for vendor"
+        )),
+        _ => {}
+    }
+    raw.vendor
+        .as_deref()
+        .or(raw.personality.as_deref())
+        .unwrap_or("generic")
+}
+
+/// The vendor file a device names, as [`Vendor::named`] takes it. A path through a folder
+/// `vendors` or `personalities`, the folder's name before 0.11.1, is looked for under `vendors`
+/// first, then under `personalities`, so that sites of either time find their files. A built-in
+/// vendor, another path and a file found under neither are left as they are.
+fn vendor_file(name: &str, base: &Path) -> String {
+    const FOLDERS: [&str; 2] = ["vendors", "personalities"];
+    let through = |part: &Component| FOLDERS.iter().any(|folder| part.as_os_str() == *folder);
+    let path = Path::new(name);
+    if Vendor::builtin(name).is_some() || !path.components().any(|part| through(&part)) {
+        return name.to_owned();
+    }
+    FOLDERS
+        .map(|folder| {
+            path.components()
+                .map(|part| {
+                    if through(&part) {
+                        Component::Normal(OsStr::new(folder))
+                    } else {
+                        part
+                    }
+                })
+                .collect::<PathBuf>()
+        })
+        .into_iter()
+        .find(|path| base.join(path).is_file())
+        .map_or_else(
+            || name.to_owned(),
+            |path| path.to_string_lossy().into_owned(),
+        )
+}
+
 /// The vendor with the site's overrides: its TOML, with theirs laid over it.
 fn tuned(vendor: Vendor, overrides: &toml::Table) -> Result<Vendor> {
     if overrides.is_empty() {
@@ -682,6 +741,87 @@ mod tests {
                 .contains(&("NAME".into(), Value::Str("x".into())))
         );
         assert_eq!(pump.initial, [("level".to_owned(), Scalar::Number(55.5))]);
+    }
+
+    #[test]
+    fn sites_of_before_vendors() {
+        let dir = std::env::temp_dir().join(format!("plc-emu-site-old-{}", std::process::id()));
+        for folder in ["vendors", "personalities"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        let files = [
+            ("vendors/moved.toml", "moved"),
+            ("personalities/kept.toml", "kept"),
+            ("vendors/both.toml", "new"),
+            ("personalities/both.toml", "old"),
+        ];
+        for (file, name) in files {
+            std::fs::write(dir.join(file), format!("name = \"{name}\"")).unwrap();
+        }
+        let site = Site::parse(
+            r#"
+            [[devices]]
+            name = "a"
+            personality = "modicon"
+            [[devices]]
+            name = "b"
+            personality = "personalities/moved.toml"
+            [[devices]]
+            name = "c"
+            vendor = "vendors/kept.toml"
+            [[devices]]
+            name = "d"
+            vendor = "personalities/both.toml"
+            [[devices]]
+            name = "e"
+            vendor = "ge-fanuc"
+            personality = "modicon"
+            [[devices]]
+            name = "f"
+            vendor = "vendors/both.toml"
+            "#,
+            &dir.join("site.toml"),
+            &dir,
+        )
+        .unwrap();
+        let vendors: Vec<&str> = site
+            .devices
+            .iter()
+            .map(|d| d.vendor.name.as_str())
+            .collect();
+        assert_eq!(
+            vendors,
+            [
+                "schneider-modicon",
+                "moved",
+                "kept",
+                "new",
+                "ge-fanuc",
+                "new"
+            ],
+            "vendors first, then personalities"
+        );
+        let noted = |device: &str| {
+            site.notes
+                .iter()
+                .any(|n| n.starts_with(&format!("device {device}:")))
+        };
+        assert!(
+            ["a", "b", "c", "d", "e"].into_iter().all(noted) && !noted("f"),
+            "{:#?}",
+            site.notes
+        );
+        assert!(
+            Site::parse(
+                "[[devices]]\nname = \"g\"\nvendor = \"personalities/none.toml\"",
+                &dir.join("site.toml"),
+                &dir,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("personalities/none.toml"),
+            "a file found nowhere is the one the site names"
+        );
     }
 
     #[test]

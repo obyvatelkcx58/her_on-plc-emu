@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-17
+
+### Fixed
+
+- Sites written before 0.11.1 load again, with a note: a device's `personality`, now deprecated, is read as its `vendor` when it has none, and a vendor file under a folder `vendors` or `personalities` is looked for under `vendors` first, then under `personalities`. `plc-emu personalities` lists the vendors too.
+
 ## [0.11.1] - 2026-12-17
 
 ### Changed

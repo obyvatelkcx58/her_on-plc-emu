@@ -125,6 +125,7 @@ enum Command {
         draft: Option<PathBuf>,
     },
     /// List the built-in vendors, or print one.
+    #[command(alias = "personalities")]
     Vendors {
         /// The one to print.
         name: Option<String>,

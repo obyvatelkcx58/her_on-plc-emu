@@ -6,8 +6,8 @@ use crate::{
     Error, Pos,
     ast::{
         Access, AccessPath, Arg, ArrayInit, At, BinOp, CaseLabel, Edge, Expr, Init, Instance,
-        Named, Pou, PouKind, Scope, Setting, Side, Stmt, Task, TypeDecl, TypeKind, TypeRef, UnOp,
-        Unit, VarBlock, VarClass, VarDecl,
+        Language, Named, Pou, PouKind, Scope, Setting, Side, Source, Stmt, Task, TypeDecl,
+        TypeKind, TypeRef, UnOp, Unit, VarBlock, VarClass, VarDecl,
     },
     chart::{self, Chart},
     il,
@@ -421,8 +421,9 @@ impl<'a> Parser<'a> {
             label.insert_str(0, "PROGRAM_");
         }
         let mut blocks = self.var_blocks(unit)?;
-        let body = if self.chart_ahead() {
-            self.chart(&mut blocks)?
+        let from = self.pos();
+        let (body, language) = if self.chart_ahead() {
+            (self.chart(&mut blocks)?, Language::Chart)
         } else {
             self.body(unit, None, &[], &mut blocks)?
         };
@@ -435,6 +436,12 @@ impl<'a> Parser<'a> {
         pou.label = label;
         pou.blocks = blocks;
         pou.body = body;
+        pou.source = Source {
+            head: from,
+            from,
+            to: self.pos(),
+            language,
+        };
         Ok(pou)
     }
 
@@ -446,6 +453,7 @@ impl<'a> Parser<'a> {
             ret: None,
             blocks: Vec::new(),
             body: Vec::new(),
+            source: Source::default(),
             pos,
             scope: self.scope.clone(),
             extends: Vec::new(),
@@ -533,8 +541,11 @@ impl<'a> Parser<'a> {
                 },
             );
         }
+        pou.source.head = self.pos();
         // Siemens SCL puts BEGIN between the variables and the statements.
         self.eat_word("BEGIN");
+        pou.source.from = self.pos();
+        pou.source.to = self.pos();
         let mut body = None;
         loop {
             let word = match self.peek() {
@@ -555,11 +566,18 @@ impl<'a> Parser<'a> {
                              cannot be a chart",
                         ));
                     }
+                    pou.source.from = self.pos();
                     body = Some(self.chart(&mut pou.blocks)?);
+                    pou.source.to = self.pos();
+                    pou.source.language = Language::Chart;
                     continue;
                 }
                 let result = pou.ret.as_ref().map(|ty| (name.as_str(), ty));
-                body = Some(self.body(unit, result, outer, &mut pou.blocks)?);
+                pou.source.from = self.pos();
+                let (statements, language) = self.body(unit, result, outer, &mut pou.blocks)?;
+                body = Some(statements);
+                pou.source.to = self.pos();
+                pou.source.language = language;
             } else {
                 break;
             }
@@ -793,16 +811,16 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// The statements of a program, function block, function or method, which may be in IL;
-    /// `result` is the name of a function and the type of its result, `outer` the variables of the
-    /// block a method is of.
+    /// The statements of a program, function block, function or method, which may be in IL,
+    /// and which of the two they are; `result` is the name of a function and the type of its
+    /// result, `outer` the variables of the block a method is of.
     fn body(
         &mut self,
         unit: &Unit,
         result: Option<(&str, &TypeRef)>,
         outer: &[VarBlock],
         blocks: &mut Vec<VarBlock>,
-    ) -> Result<Vec<Stmt>, Error> {
+    ) -> Result<(Vec<Stmt>, Language), Error> {
         // `LD x` begins no statement of ST, and `label: LD x` no declaration out of its place.
         let mut ahead = 0;
         while matches!(
@@ -812,7 +830,9 @@ impl<'a> Parser<'a> {
             ahead += 2;
         }
         let is_il = match (self.peek_at(ahead), self.peek_at(ahead + 1)) {
-            (Tok::Word(_), Tok::LParen) => ahead > 0,
+            (Tok::Word(word), Tok::LParen) => {
+                ahead > 0 || (!RESERVED.contains(&word.as_str()) && self.formal_call_ahead())
+            }
             (Tok::Word(word), next) => {
                 let refers = matches!(next, Tok::Word(word) if word == "REF")
                     && *self.peek_at(ahead + 2) == Tok::Eq;
@@ -831,7 +851,7 @@ impl<'a> Parser<'a> {
             _ => false,
         };
         if !is_il {
-            return self.stmts();
+            return Ok((self.stmts()?, Language::St));
         }
         let from = self.at;
         let start = self.pos();
@@ -927,9 +947,27 @@ impl<'a> Parser<'a> {
         blocks.push(inner.var_block()?);
         let body = inner.stmts()?;
         match inner.peek() {
-            Tok::Eof => Ok(body),
+            Tok::Eof => Ok((body, Language::Il)),
             other => Err(inner.error(format!("unexpected {}", other.describe()))),
         }
+    }
+
+    /// Whether the body begins with a call of a function by IL, `LIMIT(MN := 0, ...)`, and not
+    /// of ST: an instruction follows its `)`, where a statement of ST has a `;`.
+    fn formal_call_ahead(&self) -> bool {
+        let mut depth = 0;
+        for (at, (tok, _)) in self.toks[self.at..].iter().enumerate() {
+            match tok {
+                Tok::LParen => depth += 1,
+                Tok::RParen if depth == 1 => {
+                    return matches!(self.peek_at(at + 1), Tok::Word(_) | Tok::Eof);
+                }
+                Tok::RParen => depth -= 1,
+                Tok::Eof => return false,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// `error` with its line where `place` puts it.

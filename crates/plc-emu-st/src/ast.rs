@@ -167,6 +167,32 @@ impl Side {
 /// A name of a function block, a class or an interface, and where it stands.
 pub type Named = (String, Pos);
 
+/// What the statements of a body are written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Language {
+    /// Structured Text.
+    #[default]
+    St,
+    /// Instruction List.
+    Il,
+    /// A sequential function chart written as text: steps, transitions and actions.
+    Chart,
+}
+
+/// Where the statements of a program, a function block, a function or a method are in its
+/// source file. Each place is that of a token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Source {
+    /// The first one after its variables: where another `VAR` block of its own would go.
+    pub head: Pos,
+    /// The first one of its statements.
+    pub from: Pos,
+    /// The first one after them, such as `END_PROGRAM` or `METHOD`; `from` when it has none.
+    pub to: Pos,
+    /// What they are written in.
+    pub language: Language,
+}
+
 /// The names a declaration sees besides those of its own.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Scope {
@@ -191,6 +217,8 @@ pub struct Pou {
     pub blocks: Vec<VarBlock>,
     /// Its statements.
     pub body: Vec<Stmt>,
+    /// Where they are in the source.
+    pub source: Source,
     /// Where it is declared.
     pub pos: Pos,
     /// The names it sees.

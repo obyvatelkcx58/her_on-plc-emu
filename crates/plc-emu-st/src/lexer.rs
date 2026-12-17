@@ -555,6 +555,13 @@ impl Lexer<'_> {
 
 /// The tokens of `source`, the last being [`Tok::Eof`]; `file` names it in errors.
 pub fn tokens(source: &str, file: &str) -> Result<Vec<(Tok, Pos)>, Error> {
+    let spans = spans(source, file)?;
+    Ok(spans.into_iter().map(|(tok, pos, _)| (tok, pos)).collect())
+}
+
+/// The tokens of `source` as [`tokens`] gives them, each with the place of the character after
+/// it.
+pub fn spans(source: &str, file: &str) -> Result<Vec<(Tok, Pos, Pos)>, Error> {
     let mut lexer = Lexer {
         chars: source.chars().collect(),
         at: 0,
@@ -566,7 +573,7 @@ pub fn tokens(source: &str, file: &str) -> Result<Vec<(Tok, Pos)>, Error> {
     loop {
         let (tok, pos) = lexer.next()?;
         let end = tok == Tok::Eof;
-        out.push((tok, pos));
+        out.push((tok, pos, lexer.pos()));
         if end {
             return Ok(out);
         }
