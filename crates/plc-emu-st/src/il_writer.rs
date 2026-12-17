@@ -714,7 +714,14 @@ impl Visitor for IlWriter<'_> {
         let literal = |n: i128| Expr::Lit(value::whole(n), var.pos());
         let last = match (integer(&to), integer(&by)) {
             (Some(to), Some(by)) if fits(to + by) || !fits(to) => None,
-            (_, Some(by)) => Some(beyond(&literal(high - by), &literal(low - by))),
+            (_, Some(by)) if by > 0 => {
+                let from = literal((high - by + 1).max(low));
+                Some(binary(BinOp::Ge, var, &from))
+            }
+            (_, Some(by)) => {
+                let from = literal((low - by - 1).min(high));
+                Some(binary(BinOp::Le, var, &from))
+            }
             (_, None) => {
                 let [up, down] = [high, low].map(|end| binary(BinOp::Sub, &literal(end), &by));
                 Some(beyond(&up, &down))

@@ -319,7 +319,8 @@ VAR
     hour : INT (0..23);
     x : Small;
     stride : SINT := 5;
-    n1, n2, n3, n4, n5 : INT;
+    far : ULINT (18446744073709551610..18446744073709551615);
+    n1, n2, n3, n4, n5, n6 : INT;
 END_VAR
     FOR s := 120 TO top DO
         n1 := n1 + 1;
@@ -336,6 +337,9 @@ END_VAR
     FOR x := 117 TO top BY stride DO
         n5 := n5 + 1;
     END_FOR;
+    FOR far := 18446744073709551615 TO 18446744073709551610 BY -6 DO
+        n6 := n6 + 1;
+    END_FOR;
 END_PROGRAM
 //= P.s = 127
 //= P.n1 = 8
@@ -347,6 +351,8 @@ END_PROGRAM
 //= P.n4 = 4
 //= P.x = 127
 //= P.n5 = 3
+//= P.far = 18446744073709551615
+//= P.n6 = 1
 
 //# WHILE and REPEAT, EXIT and CONTINUE
 PROGRAM P

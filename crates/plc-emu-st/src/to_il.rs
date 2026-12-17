@@ -309,7 +309,7 @@ mod tests {
                 "FOR i := 1 TO j DO n := i; END_FOR;",
                 "VAR\n    _for1_to : INT;\nEND_VAR\nLD     j\nST     _for1_to\nLD     1\n\
                  ST     i\nfor1:\nLD     i\nGT     _for1_to\nJMPC   for1_end\nLD     i\n\
-                 ST     n\nLD     i\nGT     32766\nJMPC   for1_end\nLD     i\nADD    1\n\
+                 ST     n\nLD     i\nGE     32767\nJMPC   for1_end\nLD     i\nADD    1\n\
                  ST     i\nJMP    for1\nfor1_end:",
             ),
         ] {

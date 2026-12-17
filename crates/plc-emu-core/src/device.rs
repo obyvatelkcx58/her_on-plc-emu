@@ -978,6 +978,11 @@ impl Image<'_> {
         Ok(())
     }
 
+    /// How many times a raw cell has changed: as long as it is the same, so are all values.
+    pub fn changes(&self) -> u64 {
+        self.state.memory.changes()
+    }
+
     /// The raw cell at `register` of `area`.
     pub fn word(&self, area: Area, register: u16) -> u16 {
         self.state.memory.get(area, register)

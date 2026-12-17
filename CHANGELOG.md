@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.13.1] - 2026-12-17
 
+### Changed
+
+- The parts of a site tell each other what a scan changed as soon as it ends, and any other change within 10 ms. Before, they did so every 20 ms, so that a device could act on the values of one in another part a scan or more too late. The link compares only the devices in which something has changed, so it takes no more of the processor than before, but on a site where something scans all the time. See "A site in parts" in the README.
+
 ### Fixed
 
 - `plc-emu convert`: the Instruction List of a `FOR` ends as the `FOR` does when its end is a variable that holds the greatest value of its type, and when its counter has a subrange, `hour : INT (0..23)`, or a named type. Before, the Instruction List went on for ever, or stopped the device with a value outside the subrange.

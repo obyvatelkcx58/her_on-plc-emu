@@ -698,7 +698,9 @@ site, which runs [in parts](#a-site-in-parts).
 
 A site can run in several processes, on one host or on more, each with some of its devices. The
 site file, the maps and the programs stay as they are: the command line says which process runs
-what. Without these options one process runs the whole site.
+what. Without these options one process runs the whole site, which is the fastest way as long as
+its scans fit into its shortest cycle: the devices of one process share its memory, and those of
+two hear of each other over a link.
 
 On one host, one process starts the others itself:
 
@@ -737,13 +739,14 @@ plc-emu run site.toml --only pump --join 10.0.0.1:7084 --http 0.0.0.0:8081    # 
 The name of a replicated device stands for all its copies, `pump-2` for one of them.
 
 Every part reads the same site file. It holds the values of the devices of the others too, and the
-world's global variables, so a program reads `PUMP_1.speed` as if the pump ran beside it. A change
-is in the next part within 20 ms and the time the network takes; between two parts that joined it
-goes through the main one, and takes twice that. However the parts are started:
+world's global variables, so a program reads `PUMP_1.speed` as if the pump ran beside it. What a
+scan changed is in the next part within 5 ms, most of it at once, and what a master or the REST API
+changed within 10 ms, and the time the network takes; between two parts that joined it goes through
+the main one, and takes twice that. However the parts are started:
 
 - Each scans on a clock of its own. A change from another part may come after the scan of one
   device and before that of the next: they act on it a scan apart, as devices on a network do,
-  and not in the same cycle as in one process. One that is taken back within 20 ms may pass
+  and not in the same cycle as in one process. One that is taken back within 10 ms may pass
   unseen.
 - A value that two parts change at the same moment is, of a device, what the part that runs the
   device made it, and of the world, what the main part did.
