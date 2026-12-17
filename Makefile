@@ -32,7 +32,7 @@ TOKIO_SERIAL = -p plc-emu-serial -p plc-emu-modbus-rtu --features tokio-serial
 	clean
 
 help: ## Show available targets
-	@grep -hE '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "} {printf "  %-20s %s\n", $$1, $$2}'
+	@bash ./her_on-scripts-dev-rust-env-setup/scripts/make-help.sh $(MAKEFILE_LIST)
 
 build: ## Build every crate, with the tests
 	$(CARGO) build --workspace --all-targets

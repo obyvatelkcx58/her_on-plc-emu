@@ -1,0 +1,5 @@
+[submodule "her_on-scripts-dev-rust-env-setup"]
+	path = her_on-scripts-dev-rust-env-setup
+	url = https://github.com/obyvatelkcx58/her_on-scripts-dev-rust-env-setup.git
+    branch = master
+    update = checkout
