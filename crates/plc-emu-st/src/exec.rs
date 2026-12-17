@@ -5,8 +5,8 @@ use crate::{
     ast::BinOp,
     builtins::{self, Builtin, StdFb},
     code::{
-        Assert, Base, Bound, BuiltinCall, Call, Callee, Check, Code, Ir, Link, Move, Pass, Place,
-        Root, Step, Stmt,
+        Assert, Base, Bound, BuiltinCall, Call, Callee, Check, Code, Ir, Link, Move, Part, Pass,
+        Place, Program, Root, Step, Stmt,
     },
     machine::{Host, Instructions, Trigger},
     value::{self, Address, Reference, Type, Value},
@@ -83,6 +83,14 @@ struct Results {
     returned: Option<Value>,
 }
 
+/// The call of a function or a method that runs.
+struct Frame {
+    /// The first cell of its variables.
+    at: usize,
+    number: u64,
+    pou: usize,
+}
+
 /// The code that runs: its object, and the variables of its call.
 #[derive(Debug, Clone, Copy)]
 struct Here {
@@ -107,14 +115,6 @@ fn is_composite(ty: &Type) -> bool {
         ty,
         Type::Array { .. } | Type::Struct(_) | Type::Fb(_) | Type::StdFb(_)
     )
-}
-
-fn mask(width: u8) -> u64 {
-    if width >= 64 {
-        u64::MAX
-    } else {
-        (1 << width) - 1
-    }
 }
 
 fn at_cell(cell: usize) -> Located {
@@ -145,9 +145,8 @@ pub(crate) struct Exec<'a> {
     pub calls: &'a mut u64,
     /// The loop turns and calls a program may take in one run.
     pub limit: u64,
-    /// The calls of functions and methods that run: the first cell of each one's variables, and
-    /// its number.
-    frames: Vec<(usize, u64)>,
+    /// The calls of functions and methods that run, the outermost first.
+    frames: Vec<Frame>,
     /// The time of this run: it stands still while the program runs.
     now_ms: i64,
     /// The seconds since the program's run before.
@@ -155,6 +154,8 @@ pub(crate) struct Exec<'a> {
     budget: u64,
     depth: u32,
     here: Here,
+    /// Where the resource's cells for [`Base::Own`] begin.
+    pub own: usize,
     /// The program that runs, if one does.
     program: Option<usize>,
 }
@@ -190,6 +191,7 @@ impl<'a> Exec<'a> {
                 class: None,
                 frame: 0,
             },
+            own: 0,
             program: None,
         }
     }
@@ -204,6 +206,7 @@ impl<'a> Exec<'a> {
             .map_or(0.0, |last| (now_ms - last).max(0) as f64 / 1000.0);
         state.last_ms = Some(now_ms);
         let saved = (self.now_ms, self.dt, self.budget, self.here, self.program);
+        let own = std::mem::replace(&mut self.own, program.own);
         self.now_ms = now_ms;
         self.dt = dt;
         self.budget = self.limit;
@@ -219,6 +222,7 @@ impl<'a> Exec<'a> {
         self.cells.truncate(cells);
         self.states[index].acquired = 0;
         (self.now_ms, self.dt, self.budget, self.here, self.program) = saved;
+        self.own = own;
         result
     }
 
@@ -227,10 +231,7 @@ impl<'a> Exec<'a> {
         let place = self.code.programs[index].single.as_ref()?;
         let at = self.locate(place).ok()?;
         let value = self.read(&at, &place.ty, place.pos).ok()?;
-        Some(match (place.part, value.bits()) {
-            (Some(part), Some(word)) => (word >> part.from) & 1 == 1,
-            _ => value.as_bool().unwrap_or(false),
-        })
+        self.part_of(value, place).ok()?.as_bool()
     }
 
     /// Runs the programs of a higher priority whose tasks are due, between two statements of
@@ -287,8 +288,25 @@ impl<'a> Exec<'a> {
         if cell < self.code.memory {
             return 0;
         }
-        let at = self.frames.partition_point(|(start, _)| *start <= cell);
-        at.checked_sub(1).map_or(0, |at| self.frames[at].1)
+        self.frame_of(cell).map_or(0, |frame| frame.number)
+    }
+
+    /// The call whose variables a cell is among.
+    fn frame_of(&self, cell: usize) -> Option<&Frame> {
+        let after = self.frames.partition_point(|frame| frame.at <= cell);
+        after.checked_sub(1).map(|at| &self.frames[at])
+    }
+
+    /// Gives what was stored in `count` cells from `cell` on to what shares their bytes.
+    fn share(&mut self, cell: usize, count: usize) {
+        let code = self.code;
+        let (overlaps, base) = match self.frame_of(cell).filter(|_| cell >= code.memory) {
+            Some(frame) => (&code.pous[frame.pou].overlaps, frame.at),
+            None => (&code.overlaps, 0),
+        };
+        if !overlaps.is_empty() {
+            code.share(overlaps, base, self.cells, cell, count);
+        }
     }
 
     /// Whether the variable a reference refers to is still there.
@@ -373,6 +391,10 @@ impl<'a> Exec<'a> {
                 class: None,
                 range: None,
             },
+            Base::Own(number) => {
+                let value = self.cells.get(self.own + number).cloned();
+                self.follow(&value.unwrap_or_default(), pos)?
+            }
             Base::Deref(ir) => {
                 let value = self.eval(ir)?;
                 self.follow(&value, pos)?
@@ -525,7 +547,12 @@ impl<'a> Exec<'a> {
             Spot::Cell(_) => self.read_cell(at, pos),
             Spot::Host(id, path) => {
                 let value = self.host.load(*id, path);
-                ty.coerce(value).map_err(|message| Fault::new(pos, message))
+                // Who writes there from outside knows nothing of the limits of a subrange.
+                let held = match ty.is_limited() {
+                    true => ty.unlimited().coerce(value),
+                    false => ty.coerce(value),
+                };
+                held.map_err(|message| Fault::new(pos, message))
             }
         }
     }
@@ -534,7 +561,8 @@ impl<'a> Exec<'a> {
         match &at.spot {
             Spot::Host(id, path) => self.host.store(*id, path, value),
             Spot::Cell(cell) => {
-                if cell + self.code.size(ty) > self.cells.len() {
+                let size = self.code.size(ty);
+                if cell + size > self.cells.len() {
                     return Err(Fault::new(pos, "this variable is not there"));
                 }
                 if is_composite(ty) {
@@ -542,6 +570,7 @@ impl<'a> Exec<'a> {
                 } else {
                     self.cells[*cell] = value;
                 }
+                self.share(*cell, size);
             }
         }
         Ok(())
@@ -560,21 +589,24 @@ impl<'a> Exec<'a> {
             }
         };
         self.count.moved(&value);
-        let Some(part) = place.part else {
+        self.part_of(value, place)
+    }
+
+    /// The part of the value at a place that the place is of, or the value.
+    fn part_of(&mut self, value: Value, place: &Place) -> Result<Value, Fault> {
+        let Some(part) = &place.part else {
             return Ok(value);
         };
-        let Some(word) = value.bits() else {
-            return Err(Fault::new(
-                place.pos,
-                format!("{} has no bits", value.kind()),
-            ));
-        };
-        let bits = (word >> part.from) & mask(part.width);
-        Ok(if part.width == 1 {
-            Value::Bool(bits == 1)
-        } else {
-            Value::Int(bits as i64)
-        })
+        let number = self.number_of(part, place.pos)?;
+        { part.of(&value, number) }.map_err(|message| Fault::new(place.pos, message))
+    }
+
+    /// The number of the character that a part of a string is.
+    fn number_of(&mut self, part: &Part, pos: Pos) -> Result<i64, Fault> {
+        match part {
+            Part::Char(number) => self.index(number, pos),
+            Part::Bits { .. } => Ok(0),
+        }
     }
 
     fn store(&mut self, place: &Place, value: Value) -> Result<(), Fault> {
@@ -591,35 +623,21 @@ impl<'a> Exec<'a> {
                 return Err(Fault::new(place.pos, "this variable is not there"));
             };
             *slot = value;
+            self.share(cell, 1);
             return Ok(());
         }
         let at = self.locate(place)?;
-        let value = match place.part {
+        let wrong = |message| Fault::new(place.pos, message);
+        let value = match &place.part {
             None => value,
             Some(part) => {
-                let bits = if part.width == 1 {
-                    let Some(on) = value.as_bool() else {
-                        return Err(Fault::new(
-                            place.pos,
-                            format!("{} does not go into a bit", value.kind()),
-                        ));
-                    };
-                    u64::from(on)
-                } else {
-                    match place.value_type().coerce(value) {
-                        Ok(value) => value.bits().unwrap_or(0),
-                        Err(message) => return Err(Fault::new(place.pos, message)),
-                    }
-                };
-                let word = self.read(&at, &place.ty, place.pos)?.bits().unwrap_or(0);
-                let mask = mask(part.width) << part.from;
-                value::unsigned(word & !mask | (bits << part.from) & mask)
+                let value = place.value_type().coerce(value).map_err(wrong)?;
+                let number = self.number_of(part, place.pos)?;
+                let whole = self.read(&at, &place.ty, place.pos)?;
+                { part.put(&place.ty, whole, number, value) }.map_err(wrong)?
             }
         };
-        let value = place
-            .ty
-            .coerce(value)
-            .map_err(|message| Fault::new(place.pos, message))?;
+        let value = place.ty.coerce(value).map_err(wrong)?;
         self.count.moved(&value);
         self.write(&at, &place.ty, value, place.pos)
     }
@@ -716,6 +734,7 @@ impl<'a> Exec<'a> {
                 }
                 value::binary(*op, left, right).map_err(|message| Fault::new(*pos, message))
             }
+            Ir::Real(precision, operand) => Ok(value::real(*precision, self.eval(operand)?)),
             Ir::Convert(to, operand, pos) => {
                 let operand = self.eval(operand)?;
                 match (to, &operand) {
@@ -724,8 +743,17 @@ impl<'a> Exec<'a> {
                 }
                 value::convert(to, operand).map_err(|message| Fault::new(*pos, message))
             }
+            Ir::Transfer(types, operand, pos) => {
+                let operand = self.eval(operand)?;
+                self.count.word += 1;
+                value::transfer(&types.0, &types.1, operand)
+                    .map_err(|message| Fault::new(*pos, message))
+            }
             Ir::Builtin(call) => self.builtin(call),
-            Ir::Call(call) => Ok(self.call(call)?.unwrap_or_default()),
+            Ir::Call(call) => Ok(match self.call(call)? {
+                Some(value) => value,
+                None => self.result_unset(call),
+            }),
             Ir::Refer(place) => {
                 self.count.word += 1;
                 self.refer(place)
@@ -838,7 +866,7 @@ impl<'a> Exec<'a> {
 
     fn builtin(&mut self, call: &BuiltinCall) -> Result<Value, Fault> {
         if !self.enabled(&call.en, &call.eno, call.pos)? {
-            return Ok(Value::Int(0));
+            return Ok(call.otherwise.clone());
         }
         let mut args = Vec::with_capacity(call.args.len());
         for arg in &call.args {
@@ -880,6 +908,21 @@ impl<'a> Exec<'a> {
         } else {
             self.count.word += times;
         }
+    }
+
+    /// The result of a function or a method that `EN` kept from running: what it would begin
+    /// with.
+    fn result_unset(&self, call: &Call) -> Value {
+        let (Callee::Function(index) | Callee::Method(_, Bound::To(index) | Bound::Name(_, index))) =
+            &call.callee
+        else {
+            return Value::default();
+        };
+        let pou = &self.code.pous[*index];
+        pou.ret.map_or_else(Value::default, |slot| {
+            let var = &pou.vars[slot as usize];
+            self.code.gather(&var.ty, &pou.frame, var.offset)
+        })
     }
 
     /// Calls a function, a method or a function block: arguments in, the body, outputs out.
@@ -1189,7 +1232,11 @@ impl<'a> Exec<'a> {
         let base = self.cells.len();
         self.cells.extend_from_slice(&pou.frame);
         *self.calls += 1;
-        self.frames.push((base, *self.calls));
+        self.frames.push(Frame {
+            at: base,
+            number: *self.calls,
+            pou: index,
+        });
         let saved = self.here;
         self.here = Here {
             this,
@@ -1238,6 +1285,17 @@ impl<'a> Exec<'a> {
     ) -> Result<Results, Fault> {
         let code = self.code;
         self.arguments(declared, this, call, inputs, in_outs, false)?;
+        // Where a task of its own runs a block, a program that calls it passes its values, and
+        // the task runs its statements.
+        let runs_it =
+            |program: &Program| program.is_block && (program.at, program.pou) == (this, class);
+        if code.programs.iter().any(runs_it)
+            && !self
+                .program
+                .is_some_and(|program| runs_it(&code.programs[program]))
+        {
+            return Ok(self.results(declared, this, call, false));
+        }
         // The edges its inputs of R_EDGE and F_EDGE see, once a call.
         if !matches!(call.callee, Callee::Super(_)) {
             for &(input, seen, kind) in &code.pous[class].edges {
@@ -1343,16 +1401,19 @@ impl<'a> Exec<'a> {
                 return self.block(otherwise);
             }
             Stmt::Case(selector, arms, otherwise, pos) => {
-                let Some(selector) = value::exact(&self.eval(selector)?) else {
-                    return Err(Fault::new(*pos, "CASE chooses by an integer"));
-                };
+                let selector = self.eval(selector)?;
                 for (labels, body) in arms {
                     self.count.word += 1;
-                    if labels
-                        .iter()
-                        .any(|(low, high)| (*low..=*high).contains(&selector))
-                    {
-                        return self.block(body);
+                    for (low, high) in labels {
+                        match value::within(&selector, low, high) {
+                            Some(true) => return self.block(body),
+                            Some(false) => {}
+                            None => {
+                                let kind = selector.kind();
+                                let problem = format!("CASE has no labels for {kind}");
+                                return Err(Fault::new(*pos, problem));
+                            }
+                        }
                     }
                 }
                 return self.block(otherwise);
@@ -1378,6 +1439,7 @@ impl<'a> Exec<'a> {
                     return Err(Fault::new(*pos, "FOR ... BY 0 never ends"));
                 }
                 self.store(var, from)?;
+                let limits = var.value_type().limits().unwrap_or((i128::MIN, i128::MAX));
                 loop {
                     let at = integer(self.load(var)?)?;
                     // The comparison with the end, the jump, the step.
@@ -1392,8 +1454,12 @@ impl<'a> Exec<'a> {
                         Flow::Return => return Ok(Flow::Return),
                         Flow::Next | Flow::Continue => {}
                     }
-                    let at = integer(self.load(var)?)?;
-                    self.store(var, value::whole(at + by))?;
+                    let next = integer(self.load(var)?)? + by;
+                    // Past the last value of its type there is none to store: the loop is over.
+                    if (by > 0 && next > to.max(limits.1)) || (by < 0 && next < to.min(limits.0)) {
+                        break;
+                    }
+                    self.store(var, value::whole(next))?;
                 }
             }
             Stmt::While(condition, body, pos) => {

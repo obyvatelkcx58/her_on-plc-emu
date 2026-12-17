@@ -12,9 +12,10 @@
 //! assert_eq!(body.text(), "Running := (Start OR Running) AND NOT Stop;");
 //! ```
 //!
-//! What it takes: the operators of the standard with their modifiers `N`, `C` and `(`; function
-//! blocks called with `CAL` or by an input (`CU Counter`); functions called with operands or
-//! with named parameters; labels, jumps forwards and backwards, and returns.
+//! What it takes: the operators of the standard with their modifiers `N`, `C` and `(`, `ST?`
+//! among them; function blocks called with `CAL` or by an input (`CU Counter`); functions and
+//! methods (`Pump.Start 5`) called with operands or with named parameters; labels, jumps forwards
+//! and backwards, and returns. Every instruction has a line of its own.
 //!
 //! A result that is used again after it was stored is kept in a hidden variable of its type,
 //! `_il_int`: what it was computed from, or the place it was stored in, may have changed. One
@@ -31,6 +32,7 @@ use crate::{
     builtins::StdFb,
     compiler::binary_type,
     jumps::{self, Line},
+    lexer::comment_end,
     value::Type,
 };
 
@@ -60,7 +62,7 @@ const OTHERS: [&str; 16] = [
 ];
 
 /// The inputs of the standard function blocks that are operators: `CU Counter`.
-const INPUTS: [&str; 8] = ["CD", "CLK", "CU", "IN", "PT", "PV", "R1", "S1"];
+pub(crate) const INPUTS: [&str; 8] = ["CD", "CLK", "CU", "IN", "PT", "PV", "R1", "S1"];
 
 /// The statements an IL body comes to.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -99,8 +101,9 @@ pub(crate) fn is_operator(word: &str) -> bool {
 /// Converts the IL in `source`.
 ///
 /// `file` names it in errors, and `scope` goes into the names of the hidden variables, to keep
-/// those of several bodies of one program apart. `types` gives the type of a variable, or of the
-/// result of a function, by its name in upper case, where it is known.
+/// those of several bodies of one program apart. `types` gives the type of a variable, `LEVEL` or
+/// `PUMP.SPEED[1]`, or of the result of a function or a method, by its name in upper case, where it
+/// is known.
 pub fn to_st(
     source: &str,
     file: &str,
@@ -108,7 +111,7 @@ pub fn to_st(
     exit: Exit<'_>,
     types: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Body, Error> {
-    let error = |(line, message): Fault| Error::new(file, Pos { line, col: 1 }, message);
+    let error = |(pos, message): Fault| Error::new(file, pos, message);
     let mut reader = Reader {
         chars: without_comments(source),
         at: 0,
@@ -147,7 +150,7 @@ pub fn to_st(
             Op::Jump(_, label) => {
                 let Some(to) = reader.labels.get(&label.to_uppercase()) else {
                     return Err(error((
-                        instruction.line,
+                        start_of(instruction.line),
                         format!("there is no label {label}"),
                     )));
                 };
@@ -184,15 +187,19 @@ pub fn to_st(
         known = kinds;
     }
     let line = known.keys().next().map_or(1, |at| flow.code[*at].line);
-    Err(error((line, unknown("comes to this label"))))
+    Err(error((start_of(line), unknown("comes to this label"))))
 }
 
 /// The type of the current result at each label it is still needed at.
 type Kinds = BTreeMap<usize, Kind>;
 
-/// What is wrong, and in which line.
-type Fault = (u32, String);
+/// What is wrong, and where.
+type Fault = (Pos, String);
 type Result<T, E = Fault> = std::result::Result<T, E>;
+
+fn start_of(line: u32) -> Pos {
+    Pos { line, col: 1 }
+}
 
 /// On what an instruction depends: nothing, the current result, or its opposite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,6 +229,8 @@ enum Op {
         negated: bool,
         target: String,
     },
+    /// `ST?`: a reference to an object stored as one to what the object is, or `NULL`.
+    Attempt(String),
     /// `S` is true, `R` false.
     Latch(bool, String),
     Not,
@@ -290,34 +299,26 @@ fn without_comments(source: &str) -> Vec<char> {
                 at += 1;
                 continue;
             }
-            ('(', Some('*')) => "*)",
-            ('/', Some('*')) => "*/",
-            ('/', Some('/')) => "\n",
-            ('{', _) => "}",
+            ('(', Some('*')) => comment_end(&chars, at, ['(', '*'], ['*', ')']),
+            ('/', Some('*')) => comment_end(&chars, at, ['/', '*'], ['*', '/']),
+            ('/', Some('/')) => { chars[at..].iter() }
+                .position(|c| *c == '\n')
+                .map(|len| at + len),
+            ('{', _) => { chars[at..].iter() }
+                .position(|c| *c == '}')
+                .map(|len| at + len + 1),
             _ => {
                 at += 1;
                 continue;
             }
         };
-        let end: Vec<char> = end.chars().collect();
-        let mut depth = 0;
-        while at < chars.len() {
-            let closes = depth > 0 && chars[at..].starts_with(&end);
-            // Only (* *) nests.
-            let opens = depth == 0 || (end == ['*', ')'] && chars[at..].starts_with(&['(', '*']));
-            let len = if closes || opens { end.len() } else { 1 };
-            let to = (at + len).min(chars.len());
-            for c in &mut chars[at..to] {
-                if *c != '\n' {
-                    *c = ' ';
-                }
-            }
-            at = to;
-            depth += i32::from(opens) - i32::from(closes);
-            if depth == 0 {
-                break;
+        let end = end.unwrap_or(chars.len());
+        for c in &mut chars[at..end] {
+            if *c != '\n' {
+                *c = ' ';
             }
         }
+        at = end;
     }
     chars
 }
@@ -367,7 +368,7 @@ impl Reader<'_> {
     }
 
     fn fault<T>(&self, message: impl Into<String>) -> Result<T> {
-        Err((self.line, message.into()))
+        Err((start_of(self.line), message.into()))
     }
 
     fn word(&mut self) -> String {
@@ -380,6 +381,32 @@ impl Reader<'_> {
             self.bump();
         }
         word
+    }
+
+    /// The name an instruction begins with: an operator, a label, a function, or the method of an
+    /// object: `PUMPS[1].Start`.
+    fn head(&mut self) -> String {
+        let mut head = self.word();
+        while !head.is_empty() {
+            let next = self.chars.get(self.at + 1);
+            match self.peek() {
+                Some('.') if next.is_some_and(|c| c.is_alphabetic() || *c == '_') => {
+                    self.bump();
+                    head = format!("{head}.{}", self.word());
+                }
+                Some('[') => {
+                    self.bump();
+                    head = format!("{head}[{}]", self.until(&[']']));
+                    self.eat(']');
+                }
+                Some('^') => {
+                    self.bump();
+                    head.push('^');
+                }
+                _ => break,
+            }
+        }
+        head
     }
 
     /// The text up to one of `ends` outside of brackets and strings, its blanks made single.
@@ -435,7 +462,9 @@ impl Reader<'_> {
         loop {
             self.skip(true);
             match (self.peek(), group) {
-                (None, Some(line)) => return Err((line, "this ( is never closed".into())),
+                (None, Some(line)) => {
+                    return Err((start_of(line), "this ( is never closed".into()));
+                }
                 (None, None) => return Ok(code),
                 (Some(')'), Some(_)) => {
                     self.bump();
@@ -444,25 +473,37 @@ impl Reader<'_> {
                 _ => {}
             }
             let line = self.line;
-            let word = self.word();
+            let word = self.head();
             if word.is_empty() {
                 let found = self.until(&['\n']);
-                return Err((line, format!("expected an instruction, found {found}")));
+                return Err((
+                    start_of(line),
+                    format!("expected an instruction, found {found}"),
+                ));
             }
             self.skip(false);
             if self.starts(":=") {
-                return Err((line, format!("{word} := is not an instruction of IL")));
+                return Err((
+                    start_of(line),
+                    format!("{word} := is not an instruction of IL"),
+                ));
             }
             if self.eat(':') {
+                if word.contains(['.', '[', '^']) {
+                    return Err((start_of(line), format!("{word} is no name for a label")));
+                }
                 if group.is_some() {
-                    return Err((line, format!("the label {word} is inside parentheses")));
+                    return Err((
+                        start_of(line),
+                        format!("the label {word} is inside parentheses"),
+                    ));
                 }
                 if self
                     .labels
                     .insert(word.to_uppercase(), code.len())
                     .is_some()
                 {
-                    return Err((line, format!("two labels are named {word}")));
+                    return Err((start_of(line), format!("two labels are named {word}")));
                 }
                 continue;
             }
@@ -472,7 +513,10 @@ impl Reader<'_> {
                 Op::Load { .. } | Op::Not | Op::Binary { .. } | Op::Function(..) | Op::Formal(..)
             );
             if group.is_some() && !simple {
-                return Err((line, format!("{word} cannot be inside parentheses")));
+                return Err((
+                    start_of(line),
+                    format!("{word} cannot be inside parentheses"),
+                ));
             }
             code.push(Instruction { line, op });
         }
@@ -502,6 +546,7 @@ impl Reader<'_> {
                     },
                 }
             }
+            "ST" if self.eat('?') => Op::Attempt(self.name(word)?),
             "ST" | "STN" => Op::Store {
                 negated: name == "STN",
                 target: self.name(word)?,
@@ -516,10 +561,12 @@ impl Reader<'_> {
             }
             "NOT" => Op::Not,
             "CAL" | "CALC" | "CALCN" => {
+                let start = self.at;
                 let block = self.until(&['(', ')', '\n']);
                 if block.is_empty() {
                     return self.fault(format!("{word} takes a function block"));
                 }
+                self.alone(start)?;
                 let parameters = if self.eat('(') {
                     self.parameters()?
                 } else {
@@ -534,12 +581,14 @@ impl Reader<'_> {
             _ => {
                 let mut arguments = Vec::new();
                 loop {
+                    let start = self.at;
                     let argument = self.until(&[',', ')', '\n']);
                     let more = self.eat(',');
                     if argument.is_empty() && (more || !arguments.is_empty()) {
                         return self.fault(format!("an operand of {word} is missing"));
                     }
                     if !argument.is_empty() {
+                        self.alone(start)?;
                         arguments.push(argument);
                     }
                     if !more {
@@ -560,10 +609,55 @@ impl Reader<'_> {
     }
 
     fn name(&mut self, word: &str) -> Result<String> {
+        let start = self.at;
         match self.until(&[')', '\n']) {
             name if name.is_empty() => self.fault(format!("{word} takes an operand")),
-            name => Ok(name),
+            name => self.alone(start).map(|()| name),
         }
+    }
+
+    /// Whether the text read since `start` is one operand: `LD a AND b` is two instructions,
+    /// and the second one belongs in a line of its own.
+    fn alone(&self, start: usize) -> Result<()> {
+        let in_word = |c: char| c.is_alphanumeric() || c == '_';
+        let (mut depth, mut quote, mut before) = (0, None, None);
+        let mut at = start;
+        while at < self.at {
+            let c = self.chars[at];
+            match quote {
+                Some(_) if c == '$' => at += 1,
+                Some(q) if c == q => quote = None,
+                Some(_) => {}
+                None if depth == 0
+                    && at > start
+                    && self.chars[at - 1].is_whitespace()
+                    && (in_word(c) || "%'\"".contains(c))
+                    && before.is_some_and(|c| in_word(c) || "])^'\"".contains(c)) =>
+                {
+                    let line = self.chars[..at].iter().rposition(|c| *c == '\n');
+                    let col = (at - line.map_or(0, |end| end + 1)) as u32 + 1;
+                    let word: String = { self.chars[at..self.at].iter() }
+                        .take_while(|c| !c.is_whitespace())
+                        .collect();
+                    let pos = Pos {
+                        line: self.line,
+                        col,
+                    };
+                    return Err((pos, format!("{word} belongs in a line of its own")));
+                }
+                None => match c {
+                    '\'' | '"' => quote = Some(c),
+                    '(' | '[' => depth += 1,
+                    ')' | ']' => depth -= 1,
+                    _ => {}
+                },
+            }
+            if !c.is_whitespace() {
+                before = Some(c);
+            }
+            at += 1;
+        }
+        Ok(())
     }
 
     fn operand(&mut self, word: &str) -> Result<Operand> {
@@ -625,7 +719,7 @@ impl Reader<'_> {
             parameters.push((head, value));
             self.skip(true);
             if !self.eat(',') && self.peek() != Some(')') {
-                return Err((open, "this ( is never closed".into()));
+                return Err((start_of(open), "this ( is never closed".into()));
             }
         }
     }
@@ -704,6 +798,17 @@ impl Kind {
 
     fn is_bool(&self) -> bool {
         *self == Kind::known("BOOL")
+    }
+
+    fn is_integer(&self) -> bool {
+        let ty = self.declared().and_then(Type::elementary);
+        matches!(ty, Some(Type::Int { .. }))
+    }
+
+    /// Whether a variable of this type holds what one of the other does: a `WORD`, a `UINT`.
+    fn holds(&self, other: &Kind) -> bool {
+        let ty = |kind: &Kind| Type::elementary(kind.declared()?);
+        self == other || ty(self).is_some_and(|own| Some(own) == ty(other))
     }
 
     /// The type a hidden variable for such a value is declared with.
@@ -869,7 +974,7 @@ impl Join {
         }
         let mut kinds: Vec<&Kind> = Vec::new();
         for kind in &self.kinds {
-            if *kind != Kind::Integer && !kinds.contains(&kind) {
+            if *kind != Kind::Integer && !kinds.iter().any(|known| known.holds(kind)) {
                 kinds.push(kind);
             }
         }
@@ -907,7 +1012,7 @@ struct Writer<'a> {
 
 impl Writer<'_> {
     fn fault<T>(&self, message: impl Into<String>) -> Result<T> {
-        Err((self.line, message.into()))
+        Err((start_of(self.line), message.into()))
     }
 
     fn push(&mut self, statement: String) {
@@ -936,7 +1041,10 @@ impl Writer<'_> {
         let is_label = |at: usize| targets.values().any(|to| *to == at);
         for to in targets.values().filter(|to| live[**to]) {
             if *to == 0 {
-                return Err((code[0].line, "nothing is loaded before this label".into()));
+                return Err((
+                    start_of(code[0].line),
+                    "nothing is loaded before this label".into(),
+                ));
             }
             self.joins.entry(*to).or_insert(Join {
                 name: format!("_il_{}part{}", self.scope, number(*to)),
@@ -1011,7 +1119,9 @@ impl Writer<'_> {
         hidden.extend(self.kept);
         let mut kinds = Kinds::new();
         for (at, join) in self.joins {
-            let kind = join.kind().map_err(|message| (join.line, message))?;
+            let kind = join
+                .kind()
+                .map_err(|message| (start_of(join.line), message))?;
             hidden.push((join.name, kind.declared().unwrap_or("").to_owned()));
             kinds.insert(at, kind);
         }
@@ -1082,6 +1192,10 @@ impl Writer<'_> {
             return Ok(None);
         }
         let mut value = self.current("a condition")?.boolean();
+        if value.kind.is_integer() {
+            value.text = format!("{} <> 0", value.beside(BinOp::Ne, true));
+            value.shape = Shape::Binary(BinOp::Ne);
+        }
         value.kind = Kind::known("BOOL");
         self.result = Some(value);
         if live {
@@ -1177,6 +1291,15 @@ impl Writer<'_> {
                     self.result = again;
                 }
             }
+            Op::Attempt(target) => {
+                let value = self.current("ST?")?;
+                if live && (value.shape != Shape::Operand || value.leans_on(target)) {
+                    self.keep()?;
+                }
+                let value = self.current("ST?")?;
+                self.used();
+                self.push(format!("{target} ?= {};", value.text));
+            }
             Op::Latch(to, target) => {
                 let value = self.current("S or R")?;
                 let keep = live && (value.shape != Shape::Operand || value.leans_on(target));
@@ -1269,13 +1392,18 @@ impl Writer<'_> {
         if text == "TRUE" || text == "FALSE" {
             return Kind::known("BOOL");
         }
-        if text.starts_with(['\'', '"']) {
+        if text.starts_with('\'') {
             return Kind::known("STRING");
+        }
+        if text.starts_with('"') {
+            return Kind::known("WSTRING");
         }
         if let Some(ty) = prefix(&text) {
             return match ty {
-                "T" | "LT" => Kind::known("TIME"),
-                "D" | "LD" => Kind::known("DATE"),
+                "T" => Kind::known("TIME"),
+                "LT" => Kind::known("LTIME"),
+                "D" => Kind::known("DATE"),
+                "LD" => Kind::known("LDATE"),
                 base if base.chars().all(|c| c.is_ascii_digit()) => Kind::Integer,
                 ty => Kind::known(ty),
             };
@@ -1286,6 +1414,9 @@ impl Writer<'_> {
             } else {
                 Kind::Integer
             };
+        }
+        if let Some(ty) = (self.types)(&text) {
+            return Kind::known(&ty);
         }
         if let Some(address) = text.strip_prefix('%') {
             return match address.chars().nth(1) {
@@ -1301,7 +1432,7 @@ impl Writer<'_> {
             return element.map_or(Kind::Unknown, |ty| Kind::known(&ty));
         }
         match text.split_once('.') {
-            None => declared(&text).map_or(Kind::Unknown, |ty| Kind::known(&ty)),
+            None => Kind::Unknown,
             Some((_, bit)) if bit.chars().all(|c| c.is_ascii_digit()) => Kind::known("BOOL"),
             Some((block, output)) => declared(block)
                 .and_then(|ty| StdFb::lookup(&ty))

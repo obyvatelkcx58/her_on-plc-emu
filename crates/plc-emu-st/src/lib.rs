@@ -32,16 +32,22 @@
 //! `RTC`, `SEMA`, `MUTEX`, the typed counters and timers); classes, interfaces, methods,
 //! properties and blocks that extend others, called on what an object is; namespaces;
 //! references and pointers (`REF_TO`, `POINTER TO`); charts written as text (`INITIAL_STEP`,
-//! `STEP`, `TRANSITION`, `ACTION`); and `CONFIGURATION` blocks, for the tasks, their intervals,
-//! their priorities and the variables whose edge runs them (`SINGLE`), with `VAR_CONFIG` and
-//! `VAR_ACCESS`: the programs of the task with the lowest `PRIORITY` come first, and one of a
-//! higher priority interrupts one of a lower between two statements when [`Host::due`] says its
-//! time has come, unless that one holds a `MUTEX`. What it does not: `STRUCT OVERLAP`,
-//! `VAR_ACCESS` in a program, a task for an instance of a function block. `RETAIN` and
+//! `STEP`, `TRANSITION`, `ACTION`); and `CONFIGURATION` blocks, for the resources with global
+//! variables of their own, for the tasks of programs and of single function blocks, their
+//! intervals, their priorities and the variables whose edge runs them (`SINGLE`), with
+//! `VAR_CONFIG` and `VAR_ACCESS`: the programs of the task with the lowest `PRIORITY` come first,
+//! and one of a higher priority interrupts one of a lower in its resource, between two statements,
+//! when [`Host::due`] says its time has come, unless that one holds a `MUTEX`. `RETAIN` and
 //! `PERSISTENT` variables keep their values through [`Machine::warm_reset`].
+//!
+//! Types are checked when the machine is built. `tests/standard` has a small program for each part
+//! of the languages, with its results and with what is refused; `tests/standard/beyond.st` is what
+//! runs here and not by the standard.
 //!
 //! The body of a program, a function block or a function may be in Instruction List instead,
 //! which [`il`] turns into statements: one that begins with an operator of IL, or with a label.
+//! [`to_il`] goes the other way: it writes the bodies of a file of Structured Text in IL. A
+//! conversion to another language is a [`visitor`] of one's own.
 //!
 //! A program reaches what is outside it through two traits. [`Resolver`] says, when the
 //! machine is built, what an undeclared name or a direct address (`%MW100`) is; [`Host`] reads
@@ -55,11 +61,15 @@ mod code;
 mod compiler;
 mod exec;
 pub mod il;
+mod il_writer;
 pub mod jumps;
 pub mod lexer;
 pub mod machine;
+mod names;
 pub mod parser;
+pub mod to_il;
 pub mod value;
+pub mod visitor;
 
 pub use ast::Unit;
 pub use machine::{Host, Instructions, Machine, NoHost, ProgramInfo, Resolver, Trigger};
@@ -109,18 +119,16 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// A direct address in a program, such as `%MW100`, `%MX3.2` or `%QX0.1`. Where it lives is the
-/// host's business.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A direct address in a program, such as `%MW100`, `%MX3.2`, `%QX0.1` or `%IW2.5.7.1`. Where it
+/// lives is the host's business.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Direct {
     /// `I`, `Q` or `M`.
     pub location: char,
     /// `X`, `B`, `W`, `D` or `L`; `None` when the address gives no size, which means a bit.
     pub size: Option<char>,
-    /// The number after the prefix.
-    pub index: u32,
-    /// The number after the dot, if any.
-    pub bit: Option<u8>,
+    /// The numbers after the prefix, with dots between them: one at least.
+    pub numbers: Vec<u32>,
 }
 
 impl std::fmt::Display for Direct {
@@ -129,10 +137,7 @@ impl std::fmt::Display for Direct {
         if let Some(size) = self.size {
             write!(f, "{size}")?;
         }
-        write!(f, "{}", self.index)?;
-        if let Some(bit) = self.bit {
-            write!(f, ".{bit}")?;
-        }
-        Ok(())
+        let numbers: Vec<String> = self.numbers.iter().map(u32::to_string).collect();
+        f.write_str(&numbers.join("."))
     }
 }

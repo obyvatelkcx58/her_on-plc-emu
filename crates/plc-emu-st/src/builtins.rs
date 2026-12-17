@@ -152,9 +152,9 @@ const fn counter(up: bool, count: usize) -> [Field; 6] {
     [
         field(if up { "CU" } else { "CD" }, Type::Bool, Input),
         field(if up { "R" } else { "LD" }, Type::Bool, Input),
-        field("PV", Type::Int { bits, signed }, Input),
+        field("PV", Type::int(bits, signed), Input),
         field("Q", Type::Bool, Output),
-        field("CV", Type::Int { bits, signed }, Output),
+        field("CV", Type::int(bits, signed), Output),
         field("M", Type::Bool, Local),
     ]
 }
@@ -165,10 +165,10 @@ const fn both_ways(count: usize) -> [Field; 10] {
         field("CD", Type::Bool, Input),
         field("R", Type::Bool, Input),
         field("LD", Type::Bool, Input),
-        field("PV", Type::Int { bits, signed }, Input),
+        field("PV", Type::int(bits, signed), Input),
         field("QU", Type::Bool, Output),
         field("QD", Type::Bool, Output),
-        field("CV", Type::Int { bits, signed }, Output),
+        field("CV", Type::int(bits, signed), Output),
         field("MU", Type::Bool, Local),
         field("MD", Type::Bool, Local),
     ]
@@ -572,6 +572,17 @@ pub fn operate(op: Operation, vars: &mut [Value], me: i64) -> Result<(bool, i32)
     }
 }
 
+/// What a date and time is put together from and taken apart into.
+const PARTS: [&str; 7] = [
+    "YEAR",
+    "MONTH",
+    "DAY",
+    "HOUR",
+    "MINUTE",
+    "SECOND",
+    "MILLISECOND",
+];
+
 /// A function the language or the emulator provides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(missing_docs)]
@@ -912,18 +923,35 @@ impl Builtin {
         )
     }
 
+    /// The names of its inputs, for a call that gives it `count`.
+    pub fn inputs(self, count: usize) -> Vec<String> {
+        use Builtin::*;
+        let names: &[&str] = match self {
+            Limit => &["MN", "IN", "MX"],
+            Sel => &["G", "IN0", "IN1"],
+            Shl | Shr | Rol | Ror => &["IN", "N"],
+            Left | Right => &["IN", "L"],
+            Mid | Delete => &["IN", "L", "P"],
+            Insert => &["IN1", "IN2", "P"],
+            Replace => &["IN1", "IN2", "L", "P"],
+            Atan2 => &["Y", "X"],
+            ConcatDateTod | ConcatDateLtod => &["DATE", "TOD"],
+            ConcatDate => &PARTS[..3],
+            ConcatTod | ConcatLtod => &PARTS[3..],
+            ConcatDt | ConcatLdt => &PARTS,
+            _ if self.arity().1 == 1 => &["IN"],
+            Mux => {
+                let values = (0..count.saturating_sub(1)).map(|n| format!("IN{n}"));
+                return std::iter::once("K".to_owned()).chain(values).collect();
+            }
+            _ => return (1..=count).map(|n| format!("IN{n}")).collect(),
+        };
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
     /// The outputs a call may take besides `ENO`, in the order of the parts its value is made
     /// of.
     pub fn outputs(self) -> &'static [&'static str] {
-        const PARTS: [&str; 7] = [
-            "YEAR",
-            "MONTH",
-            "DAY",
-            "HOUR",
-            "MINUTE",
-            "SECOND",
-            "MILLISECOND",
-        ];
         match self {
             Builtin::SplitDate => &PARTS[..3],
             Builtin::SplitTod => &PARTS[3..],
@@ -1397,7 +1425,8 @@ mod tests {
         assert_eq!(call("MUX", &[int(1), int(10), int(20)]), Ok(int(20)));
         assert!(call("MUX", &[int(2), int(10), int(20)]).is_err());
         assert_eq!(call("TRUNC", &[real(-2.7)]), Ok(int(-2)));
-        assert_eq!(call("ROUND", &[real(2.5)]), Ok(int(3)));
+        assert_eq!(call("ROUND", &[real(2.5)]), Ok(int(2)));
+        assert_eq!(call("ROUND", &[real(-3.5)]), Ok(int(-4)));
         assert_eq!(call("ADD", &[int(1), int(2), int(3)]), Ok(int(6)));
         assert_eq!(call("GT", &[int(3), int(2), int(1)]), Ok(Value::Bool(true)));
         assert_eq!(

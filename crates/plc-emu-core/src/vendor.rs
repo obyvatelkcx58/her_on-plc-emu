@@ -33,6 +33,10 @@
 //!
 //! [iec."%MW"]                    # where a program's %MW100 lives
 //! area = "holding-register"
+//!
+//! [iec."%IW"]
+//! area = "input-register"
+//! levels = [64, 1]               # an address has two numbers: %IW2.5 is register 2 * 64 + 5
 //! ```
 
 use std::{collections::BTreeMap, path::Path};
@@ -358,23 +362,29 @@ pub struct IecRule {
     /// `%M5` is coil 5.
     #[serde(default = "one")]
     pub bits_per_index: u32,
+    /// For addresses of several numbers: how many indexes one of each number is. With `[64, 1]`,
+    /// `%IW2.5` is index 133. One number more is a bit: `%MW7.3` where there is one level.
+    #[serde(default = "one_level")]
+    pub levels: Vec<u32>,
 }
 
 fn one() -> u32 {
     1
 }
 
-/// A direct address in a program, such as `%MW100`, `%MX3.2` or `%QX0.1`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+fn one_level() -> Vec<u32> {
+    vec![1]
+}
+
+/// A direct address in a program, such as `%MW100`, `%MX3.2`, `%QX0.1` or `%IW2.5.7.1`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DirectAddress {
     /// `I`, `Q` or `M`.
     pub location: char,
     /// `X`, `B`, `W`, `D` or `L`; `None` when the address gives no size, which means a bit.
     pub size: Option<char>,
-    /// The number after the prefix.
-    pub index: u32,
-    /// The number after the dot, if any.
-    pub bit: Option<u8>,
+    /// The numbers after the prefix, with dots between them.
+    pub numbers: Vec<u32>,
 }
 
 impl std::fmt::Display for DirectAddress {
@@ -383,11 +393,8 @@ impl std::fmt::Display for DirectAddress {
         if let Some(size) = self.size {
             write!(f, "{size}")?;
         }
-        write!(f, "{}", self.index)?;
-        if let Some(bit) = self.bit {
-            write!(f, ".{bit}")?;
-        }
-        Ok(())
+        let numbers: Vec<String> = self.numbers.iter().map(u32::to_string).collect();
+        f.write_str(&numbers.join("."))
     }
 }
 
@@ -450,6 +457,7 @@ impl Default for Vendor {
             base: 0,
             step,
             bits_per_index,
+            levels: one_level(),
         };
         let iec = [
             ("%MW", rule(Area::HoldingRegister, 1, 1)),
@@ -592,6 +600,9 @@ impl Vendor {
                     "[iec] {prefix}: step and bits_per_index are at least 1"
                 ));
             }
+            if rule.levels.is_empty() {
+                return Err(format!("[iec] {prefix}: an address has one level at least"));
+            }
         }
         Ok(())
     }
@@ -622,18 +633,37 @@ impl Vendor {
                 )
             })?;
         let out_of_range = || format!("{address} is past the end of the area");
+        let levels = rule.levels.len();
+        let (numbers, bit) = match address.numbers.len() {
+            count if count == levels => (&address.numbers[..], None),
+            count if count == levels + 1 => {
+                (&address.numbers[..levels], Some(address.numbers[levels]))
+            }
+            _ => {
+                return Err(format!(
+                    "{address}: an {exact} address of the {} vendor has {levels} number(s), and \
+                     one more for a bit",
+                    self.name
+                ));
+            }
+        };
+        let index: u64 = { numbers.iter().zip(&rule.levels) }
+            .map(|(number, worth)| u64::from(*number) * u64::from(*worth))
+            .fold(0, u64::saturating_add);
         if rule.area.is_bits() {
             if !matches!(address.size, None | Some('X')) {
                 return Err(format!("{address}: {exact} is a bit area"));
             }
-            let bit = u32::from(address.bit.unwrap_or(0));
+            let bit = bit.unwrap_or(0);
             if bit >= rule.bits_per_index {
                 return Err(format!(
                     "{address}: a {exact} index holds {} bits",
                     rule.bits_per_index
                 ));
             }
-            let cell = rule.base + address.index * rule.bits_per_index + bit;
+            let cell = index
+                .saturating_mul(rule.bits_per_index.into())
+                .saturating_add((rule.base + bit).into());
             return Ok(Located {
                 area: rule.area,
                 register: u16::try_from(cell).map_err(|_| out_of_range())?,
@@ -647,7 +677,7 @@ impl Vendor {
             Some('L') => 4,
             _ => return Err(format!("{address}: byte addresses are not supported")),
         };
-        let bit = match (address.size, address.bit) {
+        let bit = match (address.size, bit) {
             (None | Some('X'), bit) => Some(bit.unwrap_or(0)),
             (Some('W'), bit) => bit,
             (_, Some(_)) => return Err(format!("{address}: only a word has bits")),
@@ -656,15 +686,17 @@ impl Vendor {
         if bit.is_some_and(|b| b > 15) {
             return Err(format!("{address}: a word has bits 0 to 15"));
         }
-        let register = rule.base + address.index * rule.step;
-        if register + u32::from(words) > 0x1_0000 {
+        let register = index
+            .saturating_mul(rule.step.into())
+            .saturating_add(rule.base.into());
+        if register.saturating_add(words.into()) > 0x1_0000 {
             return Err(out_of_range());
         }
         Ok(Located {
             area: rule.area,
             register: register as u16,
             words,
-            bit,
+            bit: bit.map(|bit| bit as u8),
         })
     }
 }
@@ -673,12 +705,11 @@ impl Vendor {
 mod tests {
     use super::*;
 
-    fn address(location: char, size: Option<char>, index: u32, bit: Option<u8>) -> DirectAddress {
+    fn address(location: char, size: Option<char>, index: u32, bit: Option<u32>) -> DirectAddress {
         DirectAddress {
             location,
             size,
-            index,
-            bit,
+            numbers: std::iter::once(index).chain(bit).collect(),
         }
     }
 
@@ -740,6 +771,26 @@ mod tests {
         assert!(p.locate(&address('Q', Some('X'), 2, Some(8))).is_err());
         assert!(p.locate(&address('M', Some('B'), 2, None)).is_err());
         assert!(p.locate(&address('M', Some('D'), 40000, None)).is_err());
+    }
+
+    #[test]
+    fn addresses_of_several_numbers() {
+        let text = |levels| format!("[iec.\"%IW\"]\narea = \"input\"\nlevels = {levels}");
+        let racks = Vendor::parse(&text("[64, 1]")).unwrap();
+        let at = |numbers: &[u32]| {
+            racks.locate(&DirectAddress {
+                location: 'I',
+                size: Some('W'),
+                numbers: numbers.to_vec(),
+            })
+        };
+        let located = at(&[2, 5]).unwrap();
+        assert_eq!((located.register, located.bit), (133, None));
+        let located = at(&[2, 5, 7]).unwrap();
+        assert_eq!((located.register, located.bit), (133, Some(7)));
+        assert!(at(&[2]).is_err() && at(&[2, 5, 7, 1]).is_err());
+        assert!(at(&[1024, 0]).is_err() && at(&[u32::MAX, u32::MAX]).is_err());
+        assert!(Vendor::parse(&text("[]")).is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The command line of `plc-emu`: run a site of emulated controllers, check one, probe a real
-//! controller, convert PLCopen XML, run scenario tests. [`main`] is the binary's; [`main_as`] runs
-//! the same under the name and version of another binary.
+//! controller, convert PLCopen XML or Structured Text, run scenario tests. [`main`] is the
+//! binary's; [`main_as`] runs the same under the name and version of another binary.
 
 use std::{
     net::{SocketAddr, ToSocketAddrs},
@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
+use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand, ValueEnum};
 use plc_emu_core::{Vendor, duration::parse_duration};
 use plc_emu_st::{Machine, NoHost};
 
@@ -136,10 +136,15 @@ enum Command {
         /// The one to print.
         name: Option<String>,
     },
-    /// Print the Structured Text a PLCopen XML file (ladder, FBD, SFC, IL, ST) converts to.
+    /// Print what a program file converts to: a PLCopen XML file (ladder, FBD, SFC, IL, ST) to
+    /// Structured Text, a file of Structured Text to Instruction List.
     Convert {
-        /// The PLCopen XML file.
+        /// The PLCopen XML file, or the file of Structured Text.
         file: PathBuf,
+        /// What to convert to: `st`, what PLCopen XML converts to unless this says otherwise, or
+        /// `il`, what Structured Text does; `il` takes PLCopen XML to IL through Structured Text.
+        #[arg(long, value_enum)]
+        to: Option<Language>,
         /// Write it here instead.
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -158,6 +163,15 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         report: Option<PathBuf>,
     },
+}
+
+/// What `plc-emu convert` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Language {
+    /// Structured Text.
+    ST,
+    /// Instruction List.
+    IL,
 }
 
 /// Runs the command line of `plc-emu`.
@@ -348,18 +362,33 @@ async fn run(command: Command) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Convert { file, output } => {
-            let xml = std::fs::read_to_string(&file)
+        Command::Convert { file, to, output } => {
+            let mut text = std::fs::read_to_string(&file)
                 .with_context(|| format!("reading {}", file.display()))?;
-            let converted = plc_emu_plcopen::to_st(&xml, &file.display().to_string())
-                .map_err(|e| anyhow!(e))?;
-            for warning in &converted.warnings {
+            let mut name = file.display().to_string();
+            let mut warnings = Vec::new();
+            // No Structured Text begins with a `<`.
+            let is_xml = { text.trim_start_matches('\u{feff}').trim_start() }.starts_with('<');
+            let to = to.unwrap_or(if is_xml { Language::ST } else { Language::IL });
+            if is_xml {
+                let st = plc_emu_plcopen::to_st(&text, &name).map_err(|e| anyhow!(e))?;
+                (text, warnings) = (st.st, st.warnings);
+                name.push_str(" (converted)");
+            } else if to == Language::ST {
+                bail!("{name} is Structured Text already");
+            }
+            if to == Language::IL {
+                let il = plc_emu_st::to_il::convert(&text, &name).map_err(|e| anyhow!(e))?;
+                text = il.il;
+                warnings.extend(il.warnings);
+            }
+            for warning in &warnings {
                 eprintln!("warning: {warning}");
             }
             match output {
-                Some(path) => std::fs::write(&path, &converted.st)
+                Some(path) => std::fs::write(&path, &text)
                     .with_context(|| format!("writing {}", path.display()))?,
-                None => print!("{}", converted.st),
+                None => print!("{text}"),
             }
             Ok(ExitCode::SUCCESS)
         }

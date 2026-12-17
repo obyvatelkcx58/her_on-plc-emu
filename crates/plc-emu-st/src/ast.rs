@@ -12,6 +12,8 @@ pub enum TypeRef {
     Named(String, Pos),
     /// `STRING[80]`: a string type by name, and the characters there is room for.
     Sized(String, Box<Expr>, Pos),
+    /// `INT(0..100)`: an integer type by name, and the lowest and the highest value.
+    Subrange(String, Box<Expr>, Box<Expr>, Pos),
     /// `ARRAY[low..high, ...] OF type`.
     Array(Vec<(Expr, Expr)>, Box<TypeRef>),
     /// `ARRAY[*, ...] OF type`: of so many dimensions, whatever their bounds.
@@ -45,7 +47,7 @@ pub enum ArrayInit {
 /// A declared variable.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VarDecl {
-    /// Its name.
+    /// Its name; of one that has none, `VAR AT %MW6 : INT; END_VAR`, its address.
     pub name: String,
     /// Its name as the source spells it.
     pub label: String,
@@ -71,12 +73,14 @@ pub enum Edge {
 }
 
 /// Where a variable is located.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum At {
     /// `AT %MW100`.
     Direct(Direct),
     /// `AT %M*`: in this area, at the address that `VAR_CONFIG` gives.
     Open(char),
+    /// `AT %B2`, `AT %X3.0`: so many bits from the start of the structure it is a member of.
+    Within(u32),
 }
 
 /// Who may reach a variable or a method from outside its function block or class.
@@ -91,6 +95,18 @@ pub enum Access {
     Private,
     /// `INTERNAL`: what is in the same namespace.
     Internal,
+}
+
+impl Access {
+    /// The word of the language for it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Access::Public => "PUBLIC",
+            Access::Protected => "PROTECTED",
+            Access::Private => "PRIVATE",
+            Access::Internal => "INTERNAL",
+        }
+    }
 }
 
 /// What kind of variable a block declares.
@@ -119,8 +135,9 @@ pub struct VarBlock {
     pub class: VarClass,
     /// `CONSTANT`.
     pub constant: bool,
-    /// `RETAIN` or `PERSISTENT`: its variables keep their values through a warm restart.
-    pub retain: bool,
+    /// `RETAIN` or `PERSISTENT`: its variables keep their values through a warm restart; with
+    /// `NON_RETAIN` they do not. Where it says neither, they do as the instance they are in.
+    pub retain: Option<bool>,
     /// `PRIVATE` and the like.
     pub access: Access,
     /// Its variables.
@@ -202,6 +219,32 @@ pub struct Scope {
     pub using: Vec<Named>,
 }
 
+impl Scope {
+    /// The full names `name` may stand for, the nearest first.
+    pub(crate) fn names(&self, name: &str) -> Vec<String> {
+        let mut out = self.own(name);
+        out.extend(self.used(name));
+        out
+    }
+
+    /// Those in the namespaces around, and outside of any.
+    pub(crate) fn own(&self, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut namespace = self.namespace.as_str();
+        while !namespace.is_empty() {
+            out.push(format!("{namespace}.{name}"));
+            namespace = namespace.rsplit_once('.').map_or("", |(outer, _)| outer);
+        }
+        out.push(name.to_owned());
+        out
+    }
+
+    /// Those that `USING` brings in.
+    pub(crate) fn used(&self, name: &str) -> impl Iterator<Item = String> {
+        { self.using.iter() }.map(move |(using, _)| format!("{using}.{name}"))
+    }
+}
+
 /// A program, a function block, a function, a class, an interface or a method.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pou {
@@ -229,6 +272,8 @@ pub struct Pou {
     pub implements: Vec<Named>,
     /// Its methods.
     pub methods: Vec<Pou>,
+    /// `VAR_ACCESS` of a program.
+    pub shared: Vec<AccessPath>,
     /// Who may call a method.
     pub access: Access,
     /// `FINAL`: nothing extends it, or overrides it.
@@ -269,6 +314,8 @@ pub struct TypeDecl {
 pub enum TypeKind {
     /// `STRUCT ... END_STRUCT`: its fields.
     Struct(Vec<VarDecl>),
+    /// `STRUCT OVERLAP ... END_STRUCT`: its fields share the bytes they have in common.
+    Overlap(Vec<VarDecl>),
     /// `(A, B := 5, C) UINT := B`.
     Enum {
         /// Its values, each with the number it is given, if any.
@@ -298,7 +345,8 @@ pub struct Task {
     pub single: Option<Expr>,
 }
 
-/// `PROGRAM instance WITH task : type(input := x, output => y);` of a configuration.
+/// `PROGRAM instance WITH task : type(input := x, output => y, block WITH other);` of a
+/// configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Instance {
     /// The instance's name.
@@ -309,11 +357,32 @@ pub struct Instance {
     pub program: String,
     /// What its inputs take before each run, and its outputs go to after it.
     pub args: Vec<Arg>,
+    /// The function blocks in it that a task of their own runs, with that task.
+    pub blocks: Vec<(Expr, String)>,
+    /// `RETAIN` or `NON_RETAIN`, if it says.
+    pub retain: Option<bool>,
     /// Where it is declared.
     pub pos: Pos,
 }
 
-/// `name : path : type READ_WRITE;` of `VAR_ACCESS`: a name for a variable wherever it is.
+/// `RESOURCE name ON type ... END_RESOURCE` of a configuration: a processor, and what runs on it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Resource {
+    /// Its name, as the source spells it. What a configuration has outside of its resources is
+    /// one without a name.
+    pub name: String,
+    /// Its `VAR_GLOBAL` blocks, for its own programs alone.
+    pub globals: Vec<VarBlock>,
+    /// Its `VAR_EXTERNAL` blocks: what it uses of the configuration's global variables.
+    pub externals: Vec<VarBlock>,
+    /// Its tasks.
+    pub tasks: Vec<Task>,
+    /// Its program instances.
+    pub instances: Vec<Instance>,
+}
+
+/// `name : path : type READ_WRITE;` of `VAR_ACCESS`, in a configuration or a program: a name for
+/// a variable wherever it is.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccessPath {
     /// The name, as the source spells it.
@@ -351,22 +420,20 @@ pub struct Unit {
     pub file: String,
     /// The types it declares.
     pub types: Vec<TypeDecl>,
-    /// Its `VAR_GLOBAL` blocks.
+    /// Its `VAR_GLOBAL` blocks, those of its configurations among them.
     pub globals: Vec<VarBlock>,
     /// Its programs, function blocks, functions, classes and interfaces.
     pub pous: Vec<Pou>,
-    /// The names of its configurations and their resources: a path may begin with them.
-    pub resources: Vec<String>,
-    /// The tasks of its configuration.
-    pub tasks: Vec<Task>,
-    /// The program instances of its configuration.
-    pub instances: Vec<Instance>,
+    /// The names of its configurations: a path may begin with one.
+    pub configurations: Vec<String>,
+    /// The resources of its configurations.
+    pub resources: Vec<Resource>,
     /// `VAR_ACCESS` of its configuration.
     pub access: Vec<AccessPath>,
     /// `VAR_CONFIG` of its configuration.
     pub settings: Vec<Setting>,
-    /// The namespaces it declares `INTERNAL`, by their full names: what is in one is for the
-    /// namespace around it alone.
+    /// What it declares `INTERNAL`, by full names: namespaces, types, functions, function blocks,
+    /// classes and interfaces. They are for the namespace around them alone.
     pub internal: Vec<String>,
     /// The conditions of its `ASSERT`s as the source writes them, by where each `ASSERT` is.
     pub asserts: Vec<(Pos, String)>,
@@ -457,7 +524,7 @@ pub enum Expr {
     /// `base.3`, `base.%X3`, `base.%B1`: a part of an integer, so many bits wide, the first such
     /// part being 0.
     Part(Box<Expr>, u8, u8, Pos),
-    /// `base[i, j]`
+    /// `base[i, j]`: an element of an array, or a character of a string.
     Index(Box<Expr>, Vec<Expr>, Pos),
     /// `base^`: what a reference refers to.
     Deref(Box<Expr>, Pos),
@@ -489,78 +556,90 @@ impl Expr {
     }
 }
 
-/// The expression as the source would write it, with brackets round what is inside: what a
-/// failed `ASSERT` reports.
-impl fmt::Display for Expr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let inner = |f: &mut fmt::Formatter<'_>, expr: &Expr| match expr {
-            Expr::Binary(..) => write!(f, "({expr})"),
-            _ => write!(f, "{expr}"),
+impl Expr {
+    /// The expression in Structured Text, with brackets round what is inside: the parser reads
+    /// it back to the same expression. `name` spells each name, given its place, or that of the
+    /// dot or the `NOT` before it.
+    pub(crate) fn text(&self, name: &dyn Fn(&str, Pos) -> String) -> String {
+        let inner = |expr: &Expr| match expr {
+            Expr::Binary(..) | Expr::Unary(..) => format!("({})", expr.text(name)),
+            _ => expr.text(name),
         };
-        let list = |f: &mut fmt::Formatter<'_>, items: &[String]| f.write_str(&items.join(", "));
+        let list = |exprs: &[Expr]| {
+            let texts: Vec<String> = exprs.iter().map(|expr| expr.text(name)).collect();
+            texts.join(", ")
+        };
         match self {
-            Expr::Lit(Value::Str(text), _) => write!(f, "'{text}'"),
-            Expr::Lit(value, _) => write!(f, "{value}"),
-            Expr::Typed(ty, Value::Str(text), _) => write!(f, "{ty}#'{text}'"),
-            Expr::Typed(ty, value, _) => write!(f, "{ty}#{value}"),
-            Expr::Name(name, _) => f.write_str(name),
-            Expr::Direct(direct, _) => write!(f, "{direct}"),
-            Expr::EnumValue(ty, value, _) => write!(f, "{ty}#{value}"),
-            Expr::Member(base, name, _) => {
-                inner(f, base)?;
-                write!(f, ".{name}")
+            Expr::Lit(value, _) => literal(value),
+            Expr::Typed(ty, value, pos) => format!("{}#{}", name(ty, *pos), literal(value)),
+            Expr::Name(word, pos) => name(word, *pos),
+            Expr::Direct(direct, _) => direct.to_string(),
+            Expr::EnumValue(ty, value, pos) => {
+                format!("{}#{}", name(ty, *pos), name(value, *pos))
             }
+            Expr::Member(base, member, pos) => format!("{}.{}", inner(base), name(member, *pos)),
             Expr::Part(base, width, index, _) => {
-                inner(f, base)?;
                 let size = match width {
                     1 => 'X',
                     8 => 'B',
                     16 => 'W',
                     _ => 'D',
                 };
-                write!(f, ".%{size}{index}")
+                format!("{}.%{size}{index}", inner(base))
             }
-            Expr::Index(base, indices, _) => {
-                inner(f, base)?;
-                f.write_str("[")?;
-                list(f, &indices.iter().map(Expr::to_string).collect::<Vec<_>>())?;
-                f.write_str("]")
-            }
-            Expr::Deref(base, _) => {
-                inner(f, base)?;
-                f.write_str("^")
-            }
-            Expr::Unary(op, operand, _) => {
-                f.write_str(match op {
-                    UnOp::Neg => "-",
-                    UnOp::Not => "NOT ",
-                })?;
-                inner(f, operand)
-            }
+            Expr::Index(base, indices, _) => format!("{}[{}]", inner(base), list(indices)),
+            Expr::Deref(base, _) => format!("{}^", inner(base)),
+            Expr::Unary(UnOp::Neg, operand, _) => format!("-{}", inner(operand)),
+            Expr::Unary(UnOp::Not, operand, _) => format!("NOT {}", inner(operand)),
             Expr::Binary(op, left, right, _) => {
-                inner(f, left)?;
-                write!(f, " {} ", op.symbol())?;
-                inner(f, right)
+                format!("{} {} {}", inner(left), op.symbol(), inner(right))
             }
             Expr::Call(callee, args, _) => {
                 let args: Vec<String> = { args.iter() }
                     .map(|arg| {
-                        let value = arg.value.as_ref().map(Expr::to_string).unwrap_or_default();
+                        let value = arg.value.as_ref().map(|value| value.text(name));
+                        let value = value.unwrap_or_default();
                         match &arg.name {
                             None => value,
-                            Some(name) if arg.output => {
+                            Some(parameter) if arg.output => {
                                 let not = if arg.negated { "NOT " } else { "" };
-                                format!("{not}{name} => {value}")
+                                format!("{not}{} => {value}", name(parameter, arg.pos))
                             }
-                            Some(name) => format!("{name} := {value}"),
+                            Some(parameter) => format!("{} := {value}", name(parameter, arg.pos)),
                         }
                     })
                     .collect();
-                write!(f, "{callee}(")?;
-                list(f, &args)?;
-                f.write_str(")")
+                format!("{}({})", callee.text(name), args.join(", "))
             }
         }
+    }
+}
+
+/// A literal in Structured Text: a real number with its point, a text in its quotes.
+fn literal(value: &Value) -> String {
+    match value {
+        Value::Real(x) => format!("{x:?}"),
+        Value::Str(text) => {
+            let mut out = String::from("'");
+            for c in text.chars() {
+                match c {
+                    '$' | '\'' => out.extend(['$', c]),
+                    '\n' => out.push_str("$N"),
+                    c if c.is_control() => out.push_str(&format!("${{{:X}}}", u32::from(c))),
+                    c => out.push(c),
+                }
+            }
+            out + "'"
+        }
+        value => value.to_string(),
+    }
+}
+
+/// The expression as the source would write it, with brackets round what is inside: what a
+/// failed `ASSERT` reports.
+impl fmt::Display for Expr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text(&|name, _| name.to_owned()))
     }
 }
 

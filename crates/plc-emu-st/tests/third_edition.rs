@@ -559,7 +559,7 @@ impl Resolver for Plant {
     }
 
     fn direct(&mut self, address: &Direct, _: Option<&Type>) -> Result<(u32, Type), String> {
-        let at = u32::from(address.bit.unwrap_or(0)) + address.index;
+        let at = address.numbers.iter().sum::<u32>();
         let id = match address.location {
             'I' => at,
             _ => 100 + at,

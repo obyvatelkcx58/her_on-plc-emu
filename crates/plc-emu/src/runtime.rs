@@ -111,6 +111,7 @@ fn to_value(ty: &Type, x: f64) -> Value {
         Type::Int {
             bits: 64,
             signed: false,
+            ..
         } if x >= 9_223_372_036_854_775_808.0 => Value::Big(x.round() as u64),
         Type::Int { .. } => Value::Int(x.round() as i64),
         Type::Real => Value::Real(f64::from(x as f32)),
@@ -257,6 +258,7 @@ fn direct_type(words: u16, bit: bool, declared: Option<&Type>) -> Result<(DataTy
                 Type::Int {
                     bits: 8 | 16,
                     signed: true,
+                    ..
                 },
             ) => DataType::Int16,
             (
@@ -264,6 +266,7 @@ fn direct_type(words: u16, bit: bool, declared: Option<&Type>) -> Result<(DataTy
                 Type::Int {
                     bits: 8 | 16,
                     signed: false,
+                    ..
                 },
             ) => DataType::Uint16,
             (
@@ -271,6 +274,7 @@ fn direct_type(words: u16, bit: bool, declared: Option<&Type>) -> Result<(DataTy
                 Type::Int {
                     bits: 32,
                     signed: true,
+                    ..
                 },
             )
             | (2, Type::Time) => DataType::Int32,
@@ -279,6 +283,7 @@ fn direct_type(words: u16, bit: bool, declared: Option<&Type>) -> Result<(DataTy
                 Type::Int {
                     bits: 32,
                     signed: false,
+                    ..
                 },
             ) => DataType::Uint32,
             (2, Type::Real) => DataType::Float32,
@@ -287,6 +292,7 @@ fn direct_type(words: u16, bit: bool, declared: Option<&Type>) -> Result<(DataTy
                 Type::Int {
                     bits: 64,
                     signed: true,
+                    ..
                 },
             )
             | (4, Type::Time | Type::LTime) => DataType::Int64,
@@ -295,6 +301,7 @@ fn direct_type(words: u16, bit: bool, declared: Option<&Type>) -> Result<(DataTy
                 Type::Int {
                     bits: 64,
                     signed: false,
+                    ..
                 },
             ) => DataType::Uint64,
             (4, Type::LReal) => DataType::Float64,
@@ -444,8 +451,7 @@ impl Resolver for Names<'_> {
         let located = vendor.locate(&DirectAddress {
             location: address.location,
             size: address.size,
-            index: address.index,
-            bit: address.bit,
+            numbers: address.numbers.clone(),
         })?;
         let bit = located.area.is_bits() || located.bit.is_some();
         // An array takes one value of the address's size after another.
@@ -2049,13 +2055,57 @@ mod tests {
     }
 
     #[test]
+    fn resources_and_function_blocks_run_at_tasks_of_their_own() {
+        let program = "FUNCTION_BLOCK Tally
+                VAR_OUTPUT n : INT; END_VAR
+                n := n + 1;
+            END_FUNCTION_BLOCK
+            PROGRAM Main
+                VAR own, quick : Tally; END_VAR
+                own();
+            END_PROGRAM
+            CONFIGURATION plant
+                RESOURCE left ON PLC
+                    TASK Cyclic(INTERVAL := T#500ms, PRIORITY := 2);
+                    TASK Fast(INTERVAL := T#100ms, PRIORITY := 1);
+                    PROGRAM main WITH Cyclic : Main(quick WITH Fast);
+                END_RESOURCE
+                RESOURCE right ON PLC
+                    TASK Cyclic(INTERVAL := T#250ms, PRIORITY := 2);
+                    PROGRAM main WITH Cyclic : Main;
+                END_RESOURCE
+            END_CONFIGURATION";
+        let text = r#"
+            [[devices]]
+            name = "plc"
+            programs = ["tasks.st"]
+            scan = "50ms"
+        "#;
+        let mut runtime =
+            Runtime::simulated(&site("resources", &[("tasks.st", program)], text)).unwrap();
+        runtime.advance(1000.0);
+        let seen = [
+            "left.main.own.n",
+            "left.main.quick.n",
+            "right.main.own.n",
+            "right.main.quick.n",
+        ]
+        .map(|name| runtime.watch(Some(0), name));
+        assert_eq!(seen, [2, 10, 4, 0].map(|n| Some(Value::Int(n))));
+    }
+
+    #[test]
     fn a_device_reaches_the_members_of_the_worlds_structures_and_blocks_by_name() {
-        let world = "TYPE Pair : STRUCT a : INT; b : REAL; END_STRUCT; END_TYPE
+        let world = "TYPE
+                Log : STRUCT last : ARRAY[1..2] OF INT; END_STRUCT;
+                Pair : STRUCT a : INT; b : REAL; log : Log; END_STRUCT;
+            END_TYPE
             VAR_GLOBAL shared : Pair := (a := 5, b := 2.5); beat : TON; END_VAR
             PROGRAM World shared.a := shared.a + 1; beat(IN := TRUE, PT := T#300ms); END_PROGRAM";
         // The device knows nothing of Pair: it names the members.
         let main = "PROGRAM Main VAR seen : INT; done : BOOL; END_VAR
-            seen := shared.a; shared.b := 7.5; done := beat.Q; END_PROGRAM";
+            seen := shared.a; shared.b := 7.5; shared.log.last[2] := 3; done := beat.Q;
+            END_PROGRAM";
         let text = r#"
             [world]
             programs = ["world.st"]
@@ -2074,6 +2124,10 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(runtime.watch(None, "shared.b"), Some(Value::Real(7.5)));
+        assert_eq!(
+            runtime.watch(None, "shared.log.last[2]"),
+            Some(Value::Int(3))
+        );
         assert_eq!(runtime.watch(Some(0), "Main.done"), Some(Value::Bool(true)));
     }
 

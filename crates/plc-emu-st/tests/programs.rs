@@ -127,6 +127,8 @@ fn a_mistake_in_instruction_list_is_at_its_line() {
         ("LD n\nJMP out", "test.st:4:1: there is no label out"),
         ("LD n\n\nST nothing", "test.st:5:4: NOTHING is not declared"),
         ("LD n\nST n n", "test.st:4:6: "),
+        ("LD n\nADD   1   ST n", "test.st:4:11: ST belongs"),
+        ("LD n\nMAX 1, 2 ST n", "test.st:4:10: ST belongs"),
         // What the statements are found wrong in is at the word of the instruction it is in.
         ("LD n\nADDD 1\nST n", "test.st:4:1: ADDD is not a function"),
         (
@@ -194,7 +196,7 @@ fn integers_and_reals_behave_as_their_types() {
     assert_eq!(int(&m, "P.rotated"), 0xF00F);
     assert_eq!((int(&m, "P.quotient"), int(&m, "P.remainder")), (3, -1));
     assert_eq!(real(&m, "P.ratio"), 3.5);
-    assert_eq!(int(&m, "P.rounded"), 3);
+    assert_eq!(int(&m, "P.rounded"), 2);
     assert_eq!(real(&m, "P.third"), f64::from(1.0f32 / 3.0));
     assert_eq!(real(&m, "P.long"), 1.0 / 3.0);
     assert_eq!(int(&m, "P.unsigned"), 65535);
@@ -527,10 +529,10 @@ impl Resolver for Bench {
     }
 
     fn direct(&mut self, address: &Direct, ty: Option<&Type>) -> Result<(u32, Type), String> {
-        if address.location == 'I' && address.index > 100 {
+        if address.location == 'I' && address.numbers[0] > 100 {
             return Err("this device has 100 inputs".into());
         }
-        let ty = match (ty, address.size, address.bit) {
+        let ty = match (ty, address.size, address.numbers.get(1)) {
             (Some(ty), _, _) => ty.clone(),
             (None, Some('X') | None, _) | (None, _, Some(_)) => Type::Bool,
             (None, Some('D'), _) => Type::DINT,
@@ -709,6 +711,81 @@ fn a_configuration_names_what_runs_and_how_often() {
     m.run(2, &mut NoHost::default()).unwrap();
     assert_eq!((int(&m, "a.n"), int(&m, "b.n"), int(&m, "c.n")), (2, 0, 1));
     assert!(m.run(3, &mut NoHost::default()).is_err());
+}
+
+#[test]
+fn two_resources_have_names_and_tasks_of_their_own() {
+    let source = "PROGRAM Count
+          VAR_EXTERNAL step : INT; END_VAR
+          VAR n : INT; END_VAR
+          n := n + step;
+        END_PROGRAM
+        CONFIGURATION Plant
+          RESOURCE Left ON PLC
+            VAR_GLOBAL step : INT := 1; END_VAR
+            TASK Cyclic(INTERVAL := T#10ms, PRIORITY := 3);
+            PROGRAM main WITH Cyclic : Count;
+          END_RESOURCE
+          RESOURCE Right ON PLC
+            VAR_GLOBAL step : INT := 2; alone : INT := 7; END_VAR
+            TASK Cyclic(INTERVAL := T#1s, PRIORITY := 1);
+            PROGRAM main WITH Cyclic : Count;
+            PROGRAM other : Count;
+          END_RESOURCE
+        END_CONFIGURATION";
+    let unit = parse(source, "test.st").unwrap();
+    let overrides = [("right.step".to_owned(), Value::Int(5))];
+    let mut m = Machine::build(&[&unit], &overrides, &mut NoHost::default()).unwrap();
+    let programs = m.programs();
+    let seen: Vec<(&str, Option<i64>, Option<i64>)> = programs
+        .iter()
+        .map(|p| (p.name.as_str(), p.interval_ms, p.priority))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("Left.main", Some(10), Some(3)),
+            ("Right.main", Some(1000), Some(1)),
+            ("other", None, None)
+        ]
+    );
+    let names: Vec<String> = m.globals().into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["Left.step", "Right.step", "alone"]);
+    assert!(m.global("step").is_none());
+    let (index, ty) = m.global("LEFT.STEP").unwrap();
+    m.store_global(index, &ty, &[], Value::Int(100));
+    m.scan(&mut NoHost::default()).unwrap();
+    assert_eq!(int(&m, "Left.main.n"), 100);
+    assert_eq!((int(&m, "Right.main.n"), int(&m, "other.n")), (5, 5));
+}
+
+#[test]
+fn a_task_interrupts_the_programs_of_its_own_resource() {
+    let mut m = build(
+        "VAR_GLOBAL go : BOOL; n : INT; log : ARRAY[1..4] OF INT; END_VAR
+        PROGRAM Slow go := TRUE; n := n + 1; log[n] := 1; END_PROGRAM
+        PROGRAM Urgent
+          VAR_INPUT mark : INT; END_VAR
+          n := n + 1; log[n] := mark;
+        END_PROGRAM
+        CONFIGURATION Plant
+          RESOURCE Left ON PLC
+            TASK Background(INTERVAL := T#100ms, PRIORITY := 5);
+            TASK Alarm(SINGLE := go, PRIORITY := 1);
+            PROGRAM slow WITH Background : Slow;
+            PROGRAM near WITH Alarm : Urgent(mark := 8);
+          END_RESOURCE
+          RESOURCE Right ON PLC
+            TASK Alarm(SINGLE := go, PRIORITY := 0);
+            PROGRAM far WITH Alarm : Urgent(mark := 9);
+          END_RESOURCE
+        END_CONFIGURATION",
+    );
+    let names: Vec<String> = m.programs().into_iter().map(|p| p.name).collect();
+    assert_eq!(names, ["near", "slow", "far"]);
+    m.run(1, &mut NoHost::default()).unwrap();
+    assert_eq!((int(&m, "log[1]"), int(&m, "log[2]")), (8, 1));
+    assert_eq!(int(&m, "n"), 2);
 }
 
 #[test]
@@ -900,7 +977,7 @@ fn what_does_not_add_up_is_refused_before_it_runs() {
     assert_eq!(error("b := r;"), "test.st:4:1: REAL does not go into BOOL");
     assert_eq!(
         error("a := i;"),
-        "test.st:4:1: INT does not go into ARRAY OF INT"
+        "test.st:4:1: INT does not go into ARRAY[1..2] OF INT"
     );
     assert_eq!(
         error("i := Nope(1);"),
@@ -948,7 +1025,7 @@ fn what_does_not_add_up_is_refused_before_it_runs() {
             VAR_GLOBAL GAIN : LREAL := 2.0; END_VAR
             PROGRAM P VAR gain : Scale; END_VAR gain(K := GAIN); END_PROGRAM"
         ),
-        "test.st:3:54: K: a function block does not go into LREAL"
+        "test.st:3:54: K: Scale does not go into LREAL"
     );
 
     assert_eq!(
@@ -963,10 +1040,9 @@ fn what_does_not_add_up_is_refused_before_it_runs() {
         build_error("FUNCTION_BLOCK A VAR inner : A; END_VAR END_FUNCTION_BLOCK"),
         "test.st:1:1: A contains itself"
     );
-    assert_eq!(
-        build_error("PROGRAM P VAR a : ARRAY[1..2] OF INT := [1, 2, 3]; END_VAR END_PROGRAM"),
-        "test.st:1:15: more than the 2 values the array holds"
-    );
+    // The standard has the values left over ignored.
+    let m = run("PROGRAM P VAR a : ARRAY[1..2] OF INT := [1, 2, 3]; END_VAR END_PROGRAM");
+    assert_eq!((int(&m, "P.a[1]"), int(&m, "P.a[2]")), (1, 2));
     assert_eq!(
         build_error("PROGRAM P VAR x : INT := y; y : INT; END_VAR END_PROGRAM"),
         "test.st:1:26: Y is not declared"

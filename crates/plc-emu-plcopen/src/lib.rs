@@ -234,7 +234,7 @@ fn type_text(node: Node<'_, '_>) -> Result<String> {
         "struct" => {
             let mut text = String::from("STRUCT\n");
             for member in children(inner, "variable") {
-                text.push_str(&format!("        {};\n", declaration(member)?));
+                text.push_str(&format!("        {};\n", declaration(member, true)?));
             }
             text.push_str("    END_STRUCT");
             text
@@ -276,8 +276,9 @@ fn value_text(node: Node<'_, '_>) -> Result<String> {
     })
 }
 
-/// `name [AT address] : type [:= value]`, from a `<variable>`.
-fn declaration(variable: Node<'_, '_>) -> Result<String> {
+/// `name [AT address] : type [:= value]`, from a `<variable>`; `starts` is whether it has an
+/// initial value of its own.
+fn declaration(variable: Node<'_, '_>, starts: bool) -> Result<String> {
     let name = named(variable)?;
     let ty = child(variable, "type").ok_or_else(|| format!("{name} has no type"))?;
     let mut text = name;
@@ -285,7 +286,7 @@ fn declaration(variable: Node<'_, '_>) -> Result<String> {
         text.push_str(&format!(" AT {address}"));
     }
     text.push_str(&format!(" : {}", type_text(ty)?));
-    if let Some(init) = child(variable, "initialValue") {
+    if starts && let Some(init) = child(variable, "initialValue") {
         text.push_str(&format!(" := {}", value_text(init)?));
     }
     Ok(text)
@@ -329,18 +330,20 @@ fn var_blocks(out: &mut Output, holder: Node<'_, '_>, pou: &str) -> Result<()> {
             "accessVars" if holder.tag_name().name() == "configuration" => continue,
             "accessVars" => {
                 out.warnings.push(format!(
-                    "{pou}: VAR_ACCESS in a POU is not supported and was left out"
+                    "{pou}: VAR_ACCESS was left out: the file does not say what its names lead to"
                 ));
                 continue;
             }
             _ => continue,
         };
         let mut head = keyword.to_owned();
-        if flag(block, "constant") {
-            head.push_str(" CONSTANT");
+        for word in ["CONSTANT", "RETAIN", "PERSISTENT"] {
+            if flag(block, &word.to_lowercase()) {
+                head.push_str(&format!(" {word}"));
+            }
         }
-        if flag(block, "retain") {
-            head.push_str(" RETAIN");
+        if flag(block, "nonretain") {
+            head.push_str(" NON_RETAIN");
         }
         let mut lines = Vec::new();
         for variable in children(block, "variable") {
@@ -348,14 +351,15 @@ fn var_blocks(out: &mut Output, holder: Node<'_, '_>, pou: &str) -> Result<()> {
                 let name = named(variable)?.to_uppercase();
                 if !out.globals.insert(name.clone()) {
                     out.warnings.push(format!(
-                        "{pou}: the global variable {} is declared again; every resource runs \
-                         in one machine, so they share the first one",
+                        "{pou}: the global variable {} is declared again: the first one counts",
                         named(variable)?
                     ));
                     continue;
                 }
             }
-            lines.push(format!("    {};", declaration(variable)?));
+            // The initial value of an external variable is that of the global one.
+            let line = declaration(variable, keyword != "VAR_EXTERNAL")?;
+            lines.push(format!("    {line};"));
         }
         if lines.is_empty() && keyword == "VAR_GLOBAL" {
             continue;
@@ -507,7 +511,10 @@ fn convert_configuration(out: &mut Output, configuration: Node<'_, '_>) -> Resul
     let name = named(configuration)?;
     out.line(&format!("CONFIGURATION {name}"));
     var_blocks(out, configuration, &name)?;
+    let globals = out.globals.clone();
     for resource in children(configuration, "resource") {
+        // Each resource has global variables of its own.
+        out.globals.clone_from(&globals);
         let resource_name = named(resource)?;
         out.line(&format!("RESOURCE {resource_name} ON PLC"));
         var_blocks(out, resource, &resource_name)?;

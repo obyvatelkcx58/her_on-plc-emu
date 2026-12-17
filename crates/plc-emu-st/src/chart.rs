@@ -49,6 +49,8 @@ pub(crate) struct Transition {
     pub priority: Option<i64>,
     pub from: Vec<(String, Pos)>,
     pub to: Vec<(String, Pos)>,
+    /// What works the condition out, where it is written in IL.
+    pub before: Vec<Stmt>,
     pub condition: Expr,
 }
 
@@ -226,9 +228,10 @@ impl Make {
             self.hide(flag, "BOOL");
             self.out
                 .push(self.assign(self.name(flag), self.lit(Value::Bool(false))));
-            let fires = self.assign(self.name(flag), transition.condition.clone());
+            let mut fires = transition.before.clone();
+            fires.push(self.assign(self.name(flag), transition.condition.clone()));
             let enabled = self.join(BinOp::And, enabled, true);
-            self.out.push(self.when(enabled, vec![fires]));
+            self.out.push(self.when(enabled, fires));
         }
         flags
     }

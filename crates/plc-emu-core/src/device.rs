@@ -4,6 +4,11 @@
 //! [`Device::write`], which answer as the vendor says. A program reads and writes named
 //! values in engineering units through an [`Image`], which holds the device for the length of a
 //! scan, so that a master never sees half of one.
+//!
+//! A device holds no handle to what it is reached by: the protocol holds the device. An `Endpoint`
+//! of `plc-emu-modbus` is a unit id and an `Arc<Device>`, and turns each request into a read or a
+//! write here; the Modbus TCP server and the serial line both serve endpoints, which `launch.rs` of
+//! `plc-emu` makes. So one device may be on both at once, or on neither.
 
 use std::{
     collections::{BTreeMap, HashMap},
