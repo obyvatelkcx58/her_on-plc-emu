@@ -343,16 +343,6 @@ fn sample(ir: &Ir, ty: Option<&Type>) -> Option<Value> {
     })
 }
 
-/// What a message calls the type of an expression.
-fn type_name(ir: &Ir, ty: Option<&Type>) -> String {
-    match (ty, ir) {
-        (Some(ty), _) => ty.name(),
-        (None, Ir::Const(Value::Ref(None))) => "NULL".to_owned(),
-        (None, Ir::Const(value)) => value.kind().to_owned(),
-        _ => "a number".to_owned(),
-    }
-}
-
 /// Whether a place reaches its variable through a reference: what is there may be of a block
 /// that extends the one it is declared with.
 fn is_indirect(place: &Place) -> bool {
@@ -551,6 +541,41 @@ impl<'u, 'r> Compiler<'u, 'r> {
         }
     }
 
+    /// What a message calls a type: by its name, if the program declares it.
+    fn name_of(&self, ty: &Type) -> String {
+        match ty {
+            Type::Struct(index) => self.code.structs[*index].name.clone(),
+            Type::Enum(index) => self.namings[*index].full.clone(),
+            Type::Fb(index) | Type::Interface(index) => self.code.pous[*index].label.clone(),
+            Type::Ref(to) => format!("REF_TO {}", self.name_of(to)),
+            Type::Alias(to) => format!("REFERENCE TO {}", self.name_of(to)),
+            Type::Open { elem, .. } => format!("ARRAY[*] OF {}", self.name_of(elem)),
+            Type::Array { low, len, elem } => {
+                let high = low + *len as i64 - 1;
+                format!("ARRAY[{low}..{high}] OF {}", self.name_of(elem))
+            }
+            _ => ty.name(),
+        }
+    }
+
+    fn mismatch(&self, from: &Type, to: &Type) -> String {
+        format!(
+            "{} does not go into {}",
+            self.name_of(from),
+            self.name_of(to)
+        )
+    }
+
+    /// What a message calls the type of an expression.
+    fn type_name(&self, ir: &Ir, ty: Option<&Type>) -> String {
+        match (ty, ir) {
+            (Some(ty), _) => self.name_of(ty),
+            (None, Ir::Const(Value::Ref(None))) => "NULL".to_owned(),
+            (None, Ir::Const(value)) => value.kind().to_owned(),
+            _ => "a number".to_owned(),
+        }
+    }
+
     fn reach(
         &self,
         access: Access,
@@ -714,7 +739,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                         decl.pos,
                         format!(
                             "names are given to the values of an integer type, not of {}",
-                            kept.name()
+                            self.name_of(&kept)
                         ),
                     ));
                 };
@@ -845,7 +870,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 }
                 other => Err(self.error(
                     *pos,
-                    format!("{} has no length: a string has", other.name()),
+                    format!("{} has no length: a string has", self.name_of(&other)),
                 )),
             },
             TypeRef::Subrange(name, low, high, pos) => {
@@ -861,7 +886,10 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 else {
                     return Err(self.error(
                         *pos,
-                        format!("a subrange is of an integer type, not of {}", base.name()),
+                        format!(
+                            "a subrange is of an integer type, not of {}",
+                            self.name_of(&base)
+                        ),
                     ));
                 };
                 let (first, last) = (
@@ -871,7 +899,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 if last < first || first < least || last > most {
                     return Err(self.error(
                         low.pos(),
-                        format!("{} has no subrange {first}..{last}", base.name()),
+                        format!("{} has no subrange {first}..{last}", self.name_of(&base)),
                     ));
                 }
                 Ok(Type::Int {
@@ -1085,8 +1113,8 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 format!(
                     "{} is {}, and {} in {}: a name that several resources have is of one type",
                     decl.label,
-                    var.ty.name(),
-                    there.name(),
+                    self.name_of(&var.ty),
+                    self.name_of(there),
                     self.resources[of]
                 ),
             ));
@@ -1339,7 +1367,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 &self.code.globals[slot as usize],
             );
             if ty != global.ty {
-                let (ty, of) = (ty.name(), global.ty.name());
+                let (ty, of) = (self.name_of(&ty), self.name_of(&global.ty));
                 return error(self, format!("the global variable is {of}, not {ty}"));
             }
         } else if self.external(&decl.name).is_none() {
@@ -1824,7 +1852,10 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 if dims.is_empty() {
                     return Err(self.error(
                         pos,
-                        format!("[ ] is the initial value of an array, not of {}", ty.name()),
+                        format!(
+                            "[ ] is the initial value of an array, not of {}",
+                            self.name_of(ty)
+                        ),
                     ));
                 }
                 let mut flat = self.init_row(elem, items, &dims, pos)?;
@@ -1848,7 +1879,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                         pos,
                         format!(
                             "(name := value) is the initial value of a structure, not of {}",
-                            ty.name()
+                            self.name_of(ty)
                         ),
                     ));
                 };
@@ -2377,7 +2408,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                         *pos,
                         format!(
                             "{} has no {} {index}",
-                            place.value_type().name(),
+                            self.name_of(&place.value_type()),
                             part_name(*width)
                         ),
                     ));
@@ -2435,7 +2466,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                         _ => {
                             return Err(self.error(
                                 *pos,
-                                format!("{} has no elements", place.value_type().name()),
+                                format!("{} has no elements", self.name_of(&place.value_type())),
                             ));
                         }
                     }
@@ -2472,7 +2503,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     other => {
                         return Err(self.error(
                             *pos,
-                            format!("{} is not a reference: ^ follows one", other.name()),
+                            format!("{} is not a reference: ^ follows one", self.name_of(other)),
                         ));
                     }
                 };
@@ -2723,7 +2754,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 pos,
                 format!(
                     "NULL goes into a reference or an interface, not into {}",
-                    to.name()
+                    self.name_of(to)
                 ),
             ));
         }
@@ -2751,7 +2782,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
         if let Some(ty) = &ty
             && !self.assignable(to, ty)
         {
-            return Err(self.error(pos, format!("{} does not go into {}", ty.name(), to.name())));
+            return Err(self.error(pos, self.mismatch(ty, to)));
         }
         // What is outside of a subrange is told here where it is a constant, and so is a literal
         // of another kind.
@@ -2832,7 +2863,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     format!(
                         "the size of {} without a length is the controller's: the emulator \
                          keeps its text, not its bytes",
-                        ty.name()
+                        self.name_of(ty)
                     ),
                 ));
             }
@@ -2842,7 +2873,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     format!(
                         "the size of {} is the controller's: the emulator keeps its values, not \
                          its bytes",
-                        ty.name()
+                        self.name_of(ty)
                     ),
                 ));
             }
@@ -2913,7 +2944,10 @@ impl<'u, 'r> Compiler<'u, 'r> {
             _ if ty.is_reference() || matches!(ty, Type::Str(_)) || ty.bytes().is_none() => {
                 return Err(self.error(
                     pos,
-                    format!("{} shares its bytes with nothing: OVERLAP", ty.name()),
+                    format!(
+                        "{} shares its bytes with nothing: OVERLAP",
+                        self.name_of(ty)
+                    ),
                 ));
             }
             _ => out.push(Leaf {
@@ -3043,7 +3077,11 @@ impl<'u, 'r> Compiler<'u, 'r> {
             if place.ty != Type::StdFb(kind) {
                 return Err(self.error(
                     value.pos(),
-                    format!("{name} takes a {}, not {}", kind.name(), place.ty.name()),
+                    format!(
+                        "{name} takes a {}, not {}",
+                        kind.name(),
+                        self.name_of(&place.ty)
+                    ),
                 ));
             }
             let call = Call::new(Callee::StdMethod(kind, op, place), pos);
@@ -3073,17 +3111,21 @@ impl<'u, 'r> Compiler<'u, 'r> {
             if let (Some(from), Some(ty)) = (&from, &ty)
                 && !self.assignable(from, ty)
             {
-                let problem = format!("{name} takes {}, not {}", from.name(), ty.name());
+                let problem = format!(
+                    "{name} takes {}, not {}",
+                    self.name_of(from),
+                    self.name_of(ty)
+                );
                 return Err(self.error(value.pos(), problem));
             }
             // Whether a string is of the type only its text tells.
             let is_string = matches!(ty, Some(Type::Str(_) | Type::Char(_)));
             if let Some(sample) = sample(&operand, ty.as_ref()).filter(|_| !is_string) {
-                let ty_name = type_name(&operand, ty.as_ref());
+                let ty_name = self.type_name(&operand, ty.as_ref());
                 if ty.as_ref().is_some_and(|ty| !ty.is_elementary())
                     || value::convert(&to, sample).is_err()
                 {
-                    let problem = format!("{ty_name} does not convert to {}", to.name());
+                    let problem = format!("{ty_name} does not convert to {}", self.name_of(&to));
                     return Err(self.error(value.pos(), problem));
                 }
             }
@@ -3251,7 +3293,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 let Type::Str(text) = ty else {
                     return Err(self.error(
                         of.pos(),
-                        format!("LEN_MAX takes a string, not {}", ty.name()),
+                        format!("LEN_MAX takes a string, not {}", self.name_of(&ty)),
                     ));
                 };
                 let room = text.max.unwrap_or(value::STRING_LIMIT);
@@ -3264,9 +3306,10 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     place.ty = Type::Alias(Box::new(place.ty));
                 }
                 if !place.ty.is_reference() {
-                    return Err(
-                        self.error(of.pos(), format!("{} is not a reference", place.ty.name()))
-                    );
+                    return Err(self.error(
+                        of.pos(),
+                        format!("{} is not a reference", self.name_of(&place.ty)),
+                    ));
                 }
                 (
                     Ir::Valid(Box::new(Ir::Load(Box::new(place)))),
@@ -3305,7 +3348,10 @@ impl<'u, 'r> Compiler<'u, 'r> {
                         return Err(if dimension < 1 {
                             bad(self)
                         } else {
-                            self.error(of.pos(), format!("{} is not an array", place.ty.name()))
+                            self.error(
+                                of.pos(),
+                                format!("{} is not an array", self.name_of(&place.ty)),
+                            )
                         });
                     };
                     let bound = if last { low + *len as i64 - 1 } else { *low };
@@ -3569,7 +3615,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
         for at in alike + 1..args.len() {
             let [a, b] = [at - 1, at].map(|at| (&args[at], types[at].as_ref()));
             if !self.alike(a, b) {
-                let [a, b] = [a, b].map(|(ir, ty)| type_name(ir, ty));
+                let [a, b] = [a, b].map(|(ir, ty)| self.type_name(ir, ty));
                 let problem = format!("{name} takes values of one type, not {a} and {b}");
                 return Err(self.error(pos, problem));
             }
@@ -3668,7 +3714,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
         };
         let compares = matches!(op, Eq | Ne | Lt | Le | Gt | Ge);
         if !fits || (compares && !self.alike(a, b)) {
-            let [a, b] = [a, b].map(|(ir, ty)| type_name(ir, ty));
+            let [a, b] = [a, b].map(|(ir, ty)| self.type_name(ir, ty));
             return Err(self.error(pos, format!("{a} {} {b} makes no sense", op.symbol())));
         }
         Ok([left, right])
@@ -3687,7 +3733,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
         let (ir, ty) = self.visit_expr(expr)?;
         match sample(&ir, ty.as_ref()) {
             Some(value) if value.as_bool().is_none() => {
-                let name = type_name(&ir, ty.as_ref());
+                let name = self.type_name(&ir, ty.as_ref());
                 Err(self.error(expr.pos(), format!("a condition is a BOOL, not {name}")))
             }
             _ => Ok(ir),
@@ -3699,7 +3745,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
         let (ir, ty) = self.visit_expr(expr)?;
         match sample(&ir, ty.as_ref()) {
             Some(value) if value::exact(&value).is_none() => {
-                let name = type_name(&ir, ty.as_ref());
+                let name = self.type_name(&ir, ty.as_ref());
                 Err(self.error(expr.pos(), format!("FOR counts with integers, not {name}")))
             }
             _ => Ok(ir),
@@ -4053,13 +4099,6 @@ impl<'u, 'r> Compiler<'u, 'r> {
             // A value of the wrong type is refused here rather than when the program runs: a
             // local instance that hides a global of the same name, `gain(K := GAIN)`, is
             // the usual case.
-            let mismatch = |from: &Type, to: &Type| {
-                format!(
-                    "{parameter}: {} does not go into {}",
-                    from.name(),
-                    to.name()
-                )
-            };
             match &arg.value {
                 None => {}
                 Some(value) if output => {
@@ -4067,11 +4106,15 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     if arg.negated && ty != Type::Bool {
                         return Err(self.error(
                             arg.pos,
-                            format!("NOT {parameter} => takes a BOOL output, not {}", ty.name()),
+                            format!(
+                                "NOT {parameter} => takes a BOOL output, not {}",
+                                self.name_of(&ty)
+                            ),
                         ));
                     }
                     if !self.assignable(&place.value_type(), &ty) {
-                        return Err(self.error(arg.pos, mismatch(&ty, &place.value_type())));
+                        let why = self.mismatch(&ty, &place.value_type());
+                        return Err(self.error(arg.pos, format!("{parameter}: {why}")));
                     }
                     call.outputs.push((number, place, arg.negated));
                 }
@@ -4087,9 +4130,8 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     let ir = match self.value_for(&ty, value, arg.pos) {
                         Ok(ir) => ir,
                         Err(error) if error.message.contains(" does not go into ") => {
-                            let (_, from) = self.visit_expr(value)?;
-                            let from = from.unwrap_or(Type::Bool);
-                            return Err(self.error(arg.pos, mismatch(&from, &ty)));
+                            let why = format!("{parameter}: {}", error.message);
+                            return Err(self.error(arg.pos, why));
                         }
                         Err(error) => return Err(error),
                     };
@@ -4143,10 +4185,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
             } = &place.ty
             {
                 if theirs != dims || of != elem {
-                    return Err(self.error(
-                        pos,
-                        format!("{} does not go into {}", place.ty.name(), ty.name()),
-                    ));
+                    return Err(self.error(pos, self.mismatch(&place.ty, ty)));
                 }
                 return Ok((place, Pass::Open(None)));
             }
@@ -4159,10 +4198,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 at = elem;
             }
             if bounds.len() != *dims || at != &**elem {
-                return Err(self.error(
-                    pos,
-                    format!("{} does not go into {}", place.ty.name(), ty.name()),
-                ));
+                return Err(self.error(pos, self.mismatch(&place.ty, ty)));
             }
             return Ok((place, Pass::Open(Some(bounds))));
         }
@@ -4215,10 +4251,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                             .ok_or_else(|| self.error(pos, "REF of what?"))?;
                         let (place, _) = self.place(source)?;
                         if !self.refers_alike(to, &place.ty) {
-                            return Err(self.error(
-                                pos,
-                                format!("{} does not go into {}", place.ty.name(), ty.name()),
-                            ));
+                            return Err(self.error(pos, self.mismatch(&place.ty, ty)));
                         }
                         Ir::Refer(Box::new(place))
                     }
@@ -4298,10 +4331,7 @@ impl Visitor for Compiler<'_, '_> {
             return Err(self.error(value.pos(), "a part of a value has no reference"));
         }
         if !self.refers_alike(&to, &source.ty) {
-            return Err(self.error(
-                pos,
-                format!("{} does not go into {}", source.ty.name(), place.ty.name()),
-            ));
+            return Err(self.error(pos, self.mismatch(&source.ty, &place.ty)));
         }
         Ok(Stmt::Assign(place, Ir::Refer(Box::new(source))))
     }
@@ -4321,7 +4351,7 @@ impl Visitor for Compiler<'_, '_> {
                 pos,
                 format!(
                     "?= sets a reference to a function block or an interface, not {}",
-                    place.ty.name()
+                    self.name_of(&place.ty)
                 ),
             ));
         };
@@ -4362,7 +4392,7 @@ impl Visitor for Compiler<'_, '_> {
             if !is_bytes {
                 return Err(self.error(
                     bytes.pos(),
-                    format!("{} is not an array of bytes", place.ty.name()),
+                    format!("{} is not an array of bytes", self.name_of(&place.ty)),
                 ));
             }
             let ir = self.value_for(&place.ty.clone(), &call, pos)?;
@@ -4427,7 +4457,7 @@ impl Visitor for Compiler<'_, '_> {
             Type::Fb(_) => Callee::Block(place),
             Type::StdFb(kind) => Callee::Std(*kind, place),
             other => {
-                return Err(self.error(pos, format!("{} cannot be called", other.name())));
+                return Err(self.error(pos, format!("{} cannot be called", self.name_of(other))));
             }
         };
         Ok(Stmt::Invoke(self.call(
@@ -4462,7 +4492,7 @@ impl Visitor for Compiler<'_, '_> {
         if !ty.is_elementary() || ty.is_reference() {
             return Err(self.error(
                 pos,
-                format!("CASE chooses by a value, not by {}", ty.name()),
+                format!("CASE chooses by a value, not by {}", self.name_of(&ty)),
             ));
         }
         let mut compiled = Vec::with_capacity(arms.len());
@@ -5502,7 +5532,11 @@ impl<'u> Compiler<'u, '_> {
                     {
                         return Err(self.error(
                             setting.pos,
-                            format!("the variable is {}, not {}", ty.name(), named.name()),
+                            format!(
+                                "the variable is {}, not {}",
+                                self.name_of(&ty),
+                                self.name_of(named)
+                            ),
                         ));
                     }
                     let (id, _) = self.resolver.direct(direct, Some(&ty)).map_err(|message| {
@@ -5542,8 +5576,8 @@ impl<'u> Compiler<'u, '_> {
                         setting.pos,
                         format!(
                             "the variable is {}, not {}",
-                            place.value_type().name(),
-                            named.name()
+                            self.name_of(&place.value_type()),
+                            self.name_of(named)
                         ),
                     ));
                 }
@@ -5664,7 +5698,11 @@ impl<'u> Compiler<'u, '_> {
         let problem = if { shared.iter() }.any(|known| known.label.eq_ignore_ascii_case(&label)) {
             "it is declared twice".into()
         } else if of != ty {
-            format!("the variable is {}, not {}", of.name(), ty.name())
+            format!(
+                "the variable is {}, not {}",
+                self.name_of(&of),
+                self.name_of(&ty)
+            )
         } else if !place.is_steady() {
             "a path names one variable: its indexes are constants".into()
         } else if constant && access.writable {
