@@ -13,12 +13,14 @@
 //!   another;
 //! - the world's global variables, by their names;
 //! - another device's values, as `DEVICE.NAME`: `pump_2.speed`, `tank.level`;
-//! - `EMU_INDEX`, which copy of a replicated device it runs in, and `EMU_UNIT_ID`.
+//! - `EMU_INDEX`, which copy of a replicated device it runs in, from 1, and `EMU_UNIT_ID`, its
+//!   unit id: the site's `unit_id`, one more for each copy after the first unless the copies take
+//!   a port each.
 //!
 //! The world reaches the devices' values the same way, as `DEVICE.NAME`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -27,7 +29,8 @@ use std::{
 use anyhow::{Result, anyhow};
 use plc_emu_core::{
     Area, ByteOrder, DataType, Device, EventLog, Image, Rng, Scalar, SiteTime, Tag, TagArray,
-    TagId, codec, personality::DirectAddress,
+    TagId, codec,
+    personality::{DirectAddress, Hardware},
 };
 use plc_emu_st::{
     Direct, Host, Instructions, Machine, ProgramInfo, Resolver, Trigger, Type, Unit, Value,
@@ -53,7 +56,7 @@ enum Binding {
         ty: Type,
     },
     /// A global variable of the world.
-    World { index: usize },
+    World { at: usize, ty: Type },
     /// Raw memory of a device, at a direct address: a value of type `ty`, or an array of them
     /// of dimensions `dims`, one after another.
     Raw {
@@ -98,16 +101,21 @@ fn tag_type(tag: &Tag) -> Type {
         DataType::Uint64 => Type::ULINT,
         DataType::Float32 => Type::Real,
         DataType::Float64 => Type::LReal,
-        DataType::String(_) => Type::Str,
+        DataType::String(_) => Type::STRING,
     }
 }
 
 fn to_value(ty: &Type, x: f64) -> Value {
     match ty {
         Type::Bool => Value::Bool(x != 0.0),
+        Type::Int {
+            bits: 64,
+            signed: false,
+        } if x >= 9_223_372_036_854_775_808.0 => Value::Big(x.round() as u64),
         Type::Int { .. } => Value::Int(x.round() as i64),
         Type::Real => Value::Real(f64::from(x as f32)),
         Type::Time => Value::Time(x.round() as i64),
+        Type::LTime => Value::LTime(x.round() as i64),
         _ => Value::Real(x),
     }
 }
@@ -281,7 +289,7 @@ fn direct_type(words: u16, bit: bool, declared: Option<&Type>) -> Result<(DataTy
                     signed: true,
                 },
             )
-            | (4, Type::Time) => DataType::Int64,
+            | (4, Type::Time | Type::LTime) => DataType::Int64,
             (
                 4,
                 Type::Int {
@@ -403,7 +411,7 @@ impl Resolver for Names<'_> {
         if let Some((_, value)) = self.consts.iter().find(|(known, _)| known == name) {
             let ty = match value {
                 Value::Int(_) => Type::UDINT,
-                Value::Str(_) => Type::Str,
+                Value::Str(_) => Type::STRING,
                 _ => Type::Bool,
             };
             let value = value.clone();
@@ -415,9 +423,9 @@ impl Resolver for Names<'_> {
             return Some((self.bind(binding), ty));
         }
         if let Some(world) = self.world
-            && let Some((index, ty)) = world.global(name)
+            && let Some((at, ty)) = world.global(name)
         {
-            return Some((self.bind(Binding::World { index }), ty));
+            return Some((self.bind(Binding::World { at, ty: ty.clone() }), ty));
         }
         let (device, value) = name.split_once('.')?;
         let device = *self.directory.by_name.get(device)?;
@@ -505,6 +513,31 @@ struct ScanHost<'a> {
     idle: f64,
     events: &'a EventLog,
     source: &'a str,
+    interrupts: Option<Interrupts<'a>>,
+    asserts: &'a mut Asserts,
+}
+
+/// The `ASSERT`s of the site's programs that failed.
+#[derive(Debug, Default)]
+pub struct Asserts {
+    /// How many times one failed.
+    pub count: u64,
+    /// What the last one said, after the name of its device.
+    pub last: Option<String>,
+    /// Where those that failed are: each is logged the first time it fails.
+    seen: HashSet<String>,
+}
+
+/// What the programs of a scan need to interrupt one another: their tasks, and what the
+/// instructions they ran take on the hardware.
+struct Interrupts<'a> {
+    tasks: &'a mut Tasks,
+    /// The hardware's times, if it gives any: without, a scan takes no time.
+    hardware: Option<&'a Hardware>,
+    /// Whether a program goes on when one that interrupted it faults.
+    go_on: bool,
+    /// The faults of the programs that interrupted others, when those went on.
+    faults: Vec<String>,
 }
 
 impl ScanHost<'_> {
@@ -536,10 +569,10 @@ impl Host for ScanHost<'_> {
                     gather(left, at, &mut |at| tag_value(image, first + at, ty))
                 })
             }
-            Binding::World { index } => self
+            Binding::World { at, ty } => self
                 .world
                 .as_ref()
-                .map(|world| world.load_global(*index, path))
+                .map(|world| world.load_global(*at, ty, path))
                 .unwrap_or_default(),
             Binding::Raw {
                 device,
@@ -590,9 +623,9 @@ impl Host for ScanHost<'_> {
                     });
                 });
             }
-            Binding::World { index } => {
+            Binding::World { at, ty } => {
                 if let Some(world) = self.world.as_mut() {
-                    world.store_global(*index, path, value);
+                    world.store_global(*at, ty, path, value);
                 }
             }
             Binding::Raw {
@@ -637,8 +670,41 @@ impl Host for ScanHost<'_> {
         self.events.push(self.source, "program", text);
     }
 
+    fn assertion(&mut self, failed: &plc_emu_st::Error) {
+        let asserts = &mut *self.asserts;
+        asserts.count += 1;
+        asserts.last = Some(format!("{}: {failed}", self.source));
+        let at = format!("{} {}:{}", failed.file, failed.pos.line, failed.pos.col);
+        if asserts.seen.insert(format!("{} {at}", self.source)) {
+            self.events.push(self.source, "assert", failed.to_string());
+        }
+    }
+
     fn idle(&mut self) -> f64 {
         self.idle
+    }
+
+    fn due(&mut self, program: usize, trigger: Trigger, spent: &Instructions) -> Option<i64> {
+        let Some(interrupts) = self.interrupts.as_mut() else {
+            return (trigger == Trigger::Rose).then_some(self.now_ms);
+        };
+        // How far into the scan the program has come, on the hardware.
+        let elapsed = interrupts.hardware.map_or(0.0, |hardware| {
+            let busy = hardware.scan_time(spent.bit, spent.word, spent.float);
+            (busy - hardware.overhead.0) * 1000.0
+        });
+        let at = self.now_ms as f64 + elapsed;
+        { interrupts.tasks.interrupts(program, trigger, at) }.then_some(at as i64)
+    }
+
+    fn faulted(&mut self, _: usize, error: &plc_emu_st::Error) -> bool {
+        let Some(interrupts) = self.interrupts.as_mut() else {
+            return false;
+        };
+        if interrupts.go_on {
+            interrupts.faults.push(error.to_string());
+        }
+        interrupts.go_on
     }
 }
 
@@ -682,6 +748,25 @@ impl Tasks {
         // out.
         let after = moment + interval;
         self.next[index] = Some(if after > now { after } else { now + interval });
+        true
+    }
+
+    /// Whether program `index`, of a higher priority than the one that runs, interrupts it at
+    /// `at`: at the edge of its variable, or when the moment of its interval comes.
+    fn interrupts(&mut self, index: usize, trigger: Trigger, at: f64) -> bool {
+        match trigger {
+            Trigger::Rose => return true,
+            Trigger::On => return false,
+            Trigger::None | Trigger::Off => {}
+        }
+        let (Some(interval), Some(moment)) = (self.intervals[index], self.next[index]) else {
+            return false;
+        };
+        if at < moment {
+            return false;
+        }
+        let after = moment + interval;
+        self.next[index] = Some(if after > at { after } else { at + interval });
         true
     }
 
@@ -845,6 +930,8 @@ pub struct Runtime {
     started: Instant,
     /// What converting PLCopen files left out.
     pub warnings: Vec<String>,
+    /// The `ASSERT`s that failed.
+    pub asserts: Asserts,
 }
 
 impl Runtime {
@@ -995,6 +1082,7 @@ impl Runtime {
             rng,
             started: Instant::now(),
             warnings: sources.warnings,
+            asserts: Asserts::default(),
         };
         runtime.cold_start_all();
         Ok(runtime)
@@ -1069,6 +1157,7 @@ impl Runtime {
             stations,
             directory,
             events,
+            asserts,
             ..
         } = self;
         let station = &mut stations[at];
@@ -1085,6 +1174,8 @@ impl Runtime {
             idle: 0.0,
             events,
             source: &station.config.name,
+            interrupts: None,
+            asserts,
         };
         machine.start(&mut host);
     }
@@ -1120,6 +1211,7 @@ impl Runtime {
             world,
             directory,
             events,
+            asserts,
             ..
         } = self;
         let Some(world) = world.as_mut() else { return };
@@ -1143,12 +1235,19 @@ impl Runtime {
             idle: 0.0,
             events,
             source: "world",
+            interrupts: Some(Interrupts {
+                tasks: &mut world.tasks,
+                hardware: None,
+                go_on: false,
+                faults: Vec::new(),
+            }),
+            asserts,
         };
         let triggers = world.machine.triggers(&mut host);
         for (index, trigger) in triggers.into_iter().enumerate() {
-            if world.tasks.due(index, trigger, now, world.period_ms)
-                && let Err(error) = world.machine.run(index, &mut host)
-            {
+            let due = { host.interrupts.as_mut() }
+                .is_some_and(|run| run.tasks.due(index, trigger, now, world.period_ms));
+            if due && let Err(error) = world.machine.run(index, &mut host) {
                 events.push("world", "fault", format!("{error}; the world stops"));
                 world.fault = Some(error.to_string());
                 world.running = false;
@@ -1166,6 +1265,7 @@ impl Runtime {
             events,
             clock,
             rng,
+            asserts,
             ..
         } = self;
         let station = &mut stations[at];
@@ -1189,6 +1289,7 @@ impl Runtime {
         {
             let begun = Instant::now();
             let clock_of = &device.personality().clock;
+            let hardware = &station.config.personality.hardware;
             let mut host = ScanHost {
                 own: Some((at, device.image())),
                 directory,
@@ -1199,10 +1300,19 @@ impl Runtime {
                 idle: device.stats().idle().unwrap_or(f64::from(u32::MAX)),
                 events,
                 source: &station.config.name,
+                interrupts: Some(Interrupts {
+                    tasks: &mut station.tasks,
+                    hardware: hardware.timed().then_some(hardware),
+                    go_on: station.config.on_fault == OnFault::Continue,
+                    faults: Vec::new(),
+                }),
+                asserts,
             };
             let triggers = machine.triggers(&mut host);
             for (index, trigger) in triggers.into_iter().enumerate() {
-                if !station.tasks.due(index, trigger, now, station.period_ms) {
+                let due = { host.interrupts.as_mut() }
+                    .is_some_and(|run| run.tasks.due(index, trigger, now, station.period_ms));
+                if !due {
                     continue;
                 }
                 if let Err(error) = machine.run(index, &mut host) {
@@ -1225,12 +1335,23 @@ impl Runtime {
                     }
                 }
             }
+            let faults = host.interrupts.take().map(|run| run.faults);
             drop(host);
+            // Those of the programs that interrupted others, which went on.
+            for text in faults.unwrap_or_default() {
+                if station.fault.as_deref() != Some(text.as_str()) {
+                    events.push(
+                        &station.config.name,
+                        "fault",
+                        format!("{text}; the scan goes on"),
+                    );
+                }
+                station.fault = Some(text);
+            }
             let took = begun.elapsed().as_micros() as u64;
             station.last_scan_us = took;
             station.max_scan_us = station.max_scan_us.max(took);
             let count = machine.take_instructions();
-            let hardware = &station.config.personality.hardware;
             if hardware.timed() {
                 busy_ms = hardware.scan_time(count.bit, count.word, count.float) * 1000.0;
             }
@@ -1881,6 +2002,79 @@ mod tests {
         runtime.restart(0, true);
         runtime.advance(1000.0);
         assert_eq!(counts(&runtime), [1, 1, 5]);
+    }
+
+    #[test]
+    fn a_task_of_a_higher_priority_interrupts_a_long_program_when_its_time_comes() {
+        let program = "VAR_GLOBAL turns, ticks, seen : DINT; END_VAR
+            PROGRAM Long VAR i : INT; END_VAR
+                FOR i := 1 TO 100 DO turns := turns + 1; END_FOR;
+            END_PROGRAM
+            PROGRAM Tick
+                ticks := ticks + 1;
+                IF ticks = 2 THEN seen := turns; END_IF;
+                IF ticks = 3 THEN ticks := ticks / 0; END_IF;
+            END_PROGRAM
+            CONFIGURATION plant
+                TASK Slow(INTERVAL := T#2s, PRIORITY := 9);
+                TASK Fast(INTERVAL := T#100ms, PRIORITY := 0);
+                PROGRAM long WITH Slow : Long;
+                PROGRAM tick WITH Fast : Tick;
+            END_CONFIGURATION";
+        let text = r#"
+            [[devices]]
+            name = "plc"
+            programs = ["tasks.st"]
+            on_fault = "continue"
+            overrides = { hardware = { bit = "1ms", word = "1ms" } }
+        "#;
+        let mut runtime =
+            Runtime::simulated(&site("interrupts", &[("tasks.st", program)], text)).unwrap();
+        runtime.advance(1000.0);
+        let int = |name: &str| match runtime.watch(Some(0), name) {
+            Some(Value::Int(n)) => n,
+            other => panic!("{name}: {other:?}"),
+        };
+        // The fast task ran in the middle of the long program, a hundred milliseconds of
+        // instructions into it, and its fault did not stop the long one.
+        assert_eq!(int("turns"), 100);
+        assert!((1..100).contains(&int("seen")), "{}", int("seen"));
+        assert!(int("ticks") >= 3);
+        assert!(
+            runtime.stations[0]
+                .fault
+                .as_deref()
+                .is_some_and(|fault| fault.contains("division by zero"))
+        );
+    }
+
+    #[test]
+    fn a_device_reaches_the_members_of_the_worlds_structures_and_blocks_by_name() {
+        let world = "TYPE Pair : STRUCT a : INT; b : REAL; END_STRUCT; END_TYPE
+            VAR_GLOBAL shared : Pair := (a := 5, b := 2.5); beat : TON; END_VAR
+            PROGRAM World shared.a := shared.a + 1; beat(IN := TRUE, PT := T#300ms); END_PROGRAM";
+        // The device knows nothing of Pair: it names the members.
+        let main = "PROGRAM Main VAR seen : INT; done : BOOL; END_VAR
+            seen := shared.a; shared.b := 7.5; done := beat.Q; END_PROGRAM";
+        let text = r#"
+            [world]
+            programs = ["world.st"]
+            scan = "100ms"
+
+            [[devices]]
+            name = "plc"
+            programs = ["main.st"]
+            scan = "100ms"
+        "#;
+        let files = [("world.st", world), ("main.st", main)];
+        let mut runtime = Runtime::simulated(&site("world-members", &files, text)).unwrap();
+        runtime.advance(1000.0);
+        match runtime.watch(Some(0), "Main.seen") {
+            Some(Value::Int(seen)) => assert!(seen > 5, "{seen}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(runtime.watch(None, "shared.b"), Some(Value::Real(7.5)));
+        assert_eq!(runtime.watch(Some(0), "Main.done"), Some(Value::Bool(true)));
     }
 
     #[test]

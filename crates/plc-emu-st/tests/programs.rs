@@ -471,8 +471,8 @@ fn globals_constants_and_overrides() {
     assert_eq!(m.watch("share[3]"), None);
     let (index, ty) = m.global("SHARE").unwrap();
     assert!(matches!(ty, Type::Array { low: 1, len: 2, .. }));
-    assert_eq!(m.load_global(index, &[1]), Value::Real(250.0));
-    m.store_global(index, &[0], Value::Int(7));
+    assert_eq!(m.load_global(index, &ty, &[1]), Value::Real(250.0));
+    m.store_global(index, &ty, &[0], Value::Int(7));
     assert_eq!(real(&m, "share[1]"), 7.0);
 
     let overrides = [("Ratd".to_owned(), Value::Int(500))];

@@ -112,9 +112,12 @@ replicate = 3                     # plc-1, plc-2, plc-3, at unit ids 1, 2 and 3
 on_fault = "stop"                 # a program error stops the device (stop), or is logged (continue)
 ```
 
-A replicated device is one program for all its copies; `EMU_INDEX` tells a copy which it is. The
-copies share an address and differ by unit id, as devices behind a gateway do, or take a port
-each with `replicate_by = "port"`.
+A replicated device is one program for all its copies; `EMU_INDEX` tells a copy which it is,
+from 1, and `EMU_UNIT_ID` its unit id. The copies share an address and differ by unit id, as
+devices behind a gateway do: from `unit_id = 10`, three copies are at unit ids 10, 11 and 12,
+while `EMU_INDEX` is 1, 2 and 3. Or they take a port each with `replicate_by = "port"`, and all
+have the same unit id. A copy finds its own element of an array by `EMU_INDEX`, which does not
+change with the addresses.
 
 ## Serial lines
 
@@ -229,20 +232,75 @@ master never reads half of one. A program reaches outside itself by name:
   says; an array there takes one value of the address's size after another
   (`log AT %MW200 : ARRAY[0..9] OF INT`), and an array of `BOOL` at a bit one bit after another
   (`flags AT %MX300.0 : ARRAY[0..31] OF BOOL`);
-- the world's global variables;
+- the world's global variables, and the members of its structures and function blocks by name
+  (`tank.level`, `beat.Q`);
 - another device's values, as `DEVICE.NAME`: `pump_2.speed`;
-- `EMU_INDEX`, which copy of a replicated device it runs in, and `EMU_UNIT_ID`.
+- `EMU_INDEX`, which copy of a replicated device it runs in, from 1 (1 for a device that is not
+  replicated), and `EMU_UNIT_ID`, its unit id; [Sites](#sites) shows how the two differ.
 
 **Structured Text.** Programs, function blocks and functions; `VAR`, `VAR_INPUT`, `VAR_OUTPUT`,
-`VAR_IN_OUT`, `VAR_TEMP`, `VAR_EXTERNAL`, `VAR_GLOBAL`, with `CONSTANT`, `AT` and initial values;
-the elementary types, arrays, structures and enumerations, whose values a program may name with
-their type (`Mode#RUN`); every statement; the standard functions, with those on strings (`LEN`,
-`LEFT`, `RIGHT`, `MID`, `FIND`, `CONCAT`, `INSERT`, `DELETE`, `REPLACE`) and on binary coded
-decimal (`BCD_TO_INT`, `INT_TO_BCD`, `WORD_BCD_TO_INT` and the like), and the standard function
-blocks (`TON`, `TOF`, `TP`, `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`, `RS`); and
-`CONFIGURATION` blocks for the tasks. Not supported: pointers and references, methods and
-interfaces, and `ULINT` arithmetic above 2^63 (a 64-bit value is computed with a sign; `16#`
-literals give any pattern of bits).
+`VAR_IN_OUT`, `VAR_TEMP`, `VAR_EXTERNAL`, `VAR_GLOBAL`, with `CONSTANT`, `AT` and initial values,
+and inputs of `R_EDGE` or `F_EDGE`, which a function block sees as the edge of what it is given;
+the elementary types, `ULINT` up to 2^64 - 1, `LTIME` to the nanosecond, `CHAR`, `WCHAR` and
+`UCHAR` among them, arrays, structures, enumerations and types that name values of an integer
+(`Colors : DWORD (Red := 16#FF0000, Green := 16#00FF00)`), whose values a program may name with
+their type (`Mode#RUN`), a type's initial value being that of its variables (`Level : INT := 5`);
+a bit or another part of an integer, `w.3` or `w.%X3`, `w.%B1`, `d.%W0`; every statement, and
+`ASSERT`; the standard functions, typed (`ADD_INT`, `LREAL_TRUNC_DINT`) or not, with those on
+binary coded decimal (`BCD_TO_INT`, `INT_TO_BCD`, `WORD_BCD_TO_INT` and the like), on the order of
+bytes (`TO_BIG_ENDIAN`, `FROM_BIG_ENDIAN`, `BIG_ENDIAN_TO_DINT`, the same of `LITTLE_ENDIAN`, the
+emulator's own order) and on whether a value is one (`IS_VALID` of a `REAL`, `IS_VALID_BCD`); the
+standard function blocks (`TON`, `TOF`, `TP`, `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`,
+`RS`, `RTC`, `SEMA`, `MUTEX`), the counters and the timers typed too (`CTU_DINT`, `CTD_ULINT`,
+`TON_LTIME`), their parameters by their long names as well (`RESET`, `LOAD`, `SET1`, `RESET1`);
+and `CONFIGURATION` blocks for the tasks, with `VAR_CONFIG`, which gives a variable of a program
+its initial value or its address (where it is declared `AT %I*`), and `VAR_ACCESS`, names by which
+the REST API and the tests reach a variable, `READ_ONLY` unless declared `READ_WRITE`. A member of
+a structure may say where it lies in it (`AT %B2`, `AT %X3.0`): the emulator keeps the members by
+their names, so it reads that and leaves it. Not supported: `STRUCT OVERLAP`, `VAR_ACCESS` in a
+program, and a task of its own for an instance of a function block (`fb1 WITH Fast`). `REAL_TO_DWORD`
+and the like convert the number, where the standard copies the bits.
+
+**Strings.** `STRING`, `WSTRING` (UTF-16) and `USTRING` (UTF-8, literals `U#'déjà'` or
+`USTRING#'...'`), each of any length up to 32767 characters, or of the one declared, `STRING[20]`,
+past which what is stored is cut. `LEN` counts characters, `LEN_CODE_UNIT` the bytes or the
+16-bit units they take, and `LEN_MAX` what the string has room for. `STRING_TO_ARRAY_OF_BYTE`,
+`WSTRING_TO_ARRAY_OF_BYTE` and `USTRING_TO_ARRAY_OF_BYTE` give the bytes of a string, Latin-1 (`?`
+for what it has not), UTF-16 low byte first or UTF-8, as many as the array they go into holds
+(`bytes := STRING_TO_ARRAY_OF_BYTE(s)`, or `STRING_TO_ARRAY_OF_BYTE(s, bytes)`), and
+`ARRAY_OF_BYTE_TO_STRING` and its kin the string of bytes, up to the first 0.
+
+**Objects and references.** A function block `EXTENDS` another, `IMPLEMENTS` interfaces and has
+`METHOD`s; a `CLASS` is one with methods only. A method called through an interface, or on a
+block that others extend, is that of what the object is. A block runs its own body, and `SUPER()`
+the body of the one it extends; `THIS^` and `SUPER^` name the object. `ABSTRACT`, `FINAL` and
+`OVERRIDE` are checked, and so are `PUBLIC`, `PROTECTED`, `PRIVATE` and `INTERNAL`, public when
+none is declared. `NAMESPACE` qualifies the names in it, and `USING` brings them in; what is in a
+`NAMESPACE INTERNAL` is for the namespace around it alone. A property is a pair of methods,
+`PROPERTY_GET Level : INT` and `PROPERTY_SET Level : INT` (which finds the value in `Level`): `n :=
+tank.Level` calls the one, `tank.Level := 5` the other.
+
+`REF_TO` and `POINTER TO` refer to a variable: `REF()` or `ADR()` gives the reference, `^` follows
+it, `REF=` sets it, and `?=` sets it to an object if the object is of its type, `NULL` if not.
+`__ISVALIDREF` says whether a reference refers to anything and `SIZEOF` how many bytes a variable
+takes; a pointer moves along its array with `+` and `-`. Following `NULL`, a variable of a call
+that has ended or a pointer past its array stops the program with an error. A `VAR_IN_OUT` is its
+argument itself, not a copy, and one of `ARRAY[*]`, as an input, takes an array of any length,
+with `LOWER_BOUND` and `UPPER_BOUND`.
+
+```
+FUNCTION_BLOCK Pump EXTENDS Drive          (* Drive IMPLEMENTS IStartable *)
+    VAR_INPUT fault : BOOL; END_VAR
+    METHOD OVERRIDE Start : BOOL
+        Start := NOT fault AND SUPER^.Start();
+    END_METHOD
+END_FUNCTION_BLOCK
+
+drive := pumps[1];       (* drive : IStartable *)
+drive.Start();           (* Pump.Start *)
+next REF= pumps[2];      (* next : REF_TO Pump *)
+next^.Start();
+```
 
 **Tasks.** Programs without a configuration run in every scan, in the order of their files. With
 one, a task runs its programs at its `INTERVAL`, in every scan if it has none, or on an event:
@@ -257,8 +315,24 @@ a global variable, a value of the map or a direct address, is looked at once a s
 programs run: each time it goes on, the task's programs run once. A task with an `INTERVAL` too
 also runs them at that interval while it is off. Of the programs due in the same scan those of the
 task with the lowest `PRIORITY` run first (0 is the highest); those of the same priority, and after
-them those whose task states none, run in the order of the configuration. No task interrupts
-another, as it may on a controller: what comes up during a scan waits for the next one.
+them those whose task states none, run in the order of the configuration.
+
+A program of a higher priority interrupts one of a lower that runs, as on a controller, between
+two of its statements: when the `SINGLE` variable of its task goes on, or when the moment of its
+interval comes. The moment within a scan is the hardware's: what the instructions so far take the
+processor of the device's `[hardware]` (see [how long a scan takes](#timing-and-the-probe)).
+Without processor times a scan takes no time, and only an event interrupts. When a program that
+interrupts another fails, the device stops, or with `on_fault = "continue"` the one it
+interrupted goes on.
+
+A `MUTEX` is held by one program at a time: `m.LOCK()` (or `MUTEX_LOCK(m)`) takes it, again for
+the program that holds it already, `m.UNLOCK()` gives it back once for each time, and `m.TRYLOCK()`
+takes it only if it is free; `m.LOCK_COUNT` says how often it is held. A `SEMA` counts, from 0:
+`s.RELEASE()` adds one, `s.ACQUIRE()` takes one, `s.TRY_ACQUIRE()` only if there is one, and
+`s.COUNT` says how many there are; the functions `SEMA_RELEASE(s)` and the like do the same. Each
+says whether it did it. No task interrupts a program that holds a mutex, or that has acquired from
+a semaphore in this run of it; a program cannot wait, as on a controller, so `LOCK` of a mutex that
+another holds, and `ACQUIRE` of a semaphore at 0, stop it with an error that says so.
 
 **Dates and times of day.** `DATE`, `TIME_OF_DAY` (`TOD`) and `DATE_AND_TIME` (`DT`), to the
 millisecond and without a time zone, with their literals: `D#2026-12-16`, `TOD#14:30:00`,
@@ -269,7 +343,10 @@ a time of day round midnight; two of a kind compare, and their difference is a `
 apart, `DAY_OF_WEEK` is 0 on a Sunday. `DT_TO_DATE` and `DT_TO_TOD` give the two halves; as a
 number a date and a date and time are the seconds since 1970 and a time of day the milliseconds
 since midnight, so `TO_DT(EMU_UNIX())` is the device's clock and `DT_TO_UDINT(now)` fits a
-register. Only a conversion turns one into a number, or into another kind.
+register. Only a conversion turns one into a number, or into another kind. `LTIME`,
+`LTIME_OF_DAY` (`LTOD`) and `LDATE_AND_TIME` (`LDT`) are the same to the nanosecond (`LTIME#1ms5ns`,
+`LTOD#14:30:00.000000005`); `LDATE` is a `DATE`, and `LTIME_TO_TIME` comes to the nearest
+millisecond.
 
 ```
 now := TO_DT(EMU_UNIX());
@@ -331,6 +408,20 @@ is active for at least a scan. Among alternatives the transition with the lowest
 then the leftmost. An action's body runs while the action is on, without the one more scan that some
 controllers give it after it goes off. A chart that is not drawn right, or that has a mistake in its
 IL, is left empty, with a warning that says why.
+
+A chart is written in a program file too, as the body of a program or a function block, and runs
+the same way; an action is a variable where no `ACTION` of that name is, and among alternatives
+the transition of the lowest `PRIORITY` wins, then the first:
+
+```
+INITIAL_STEP Idle: END_STEP
+STEP Fill: pump(N); filling(S); alarm(D, T#30s); END_STEP
+STEP Full: filling(R); END_STEP
+TRANSITION FROM Idle TO Fill := level < 40.0; END_TRANSITION
+TRANSITION full (PRIORITY := 1) FROM Fill TO Full := level >= 80.0; END_TRANSITION
+TRANSITION FROM Full TO Idle := level < 40.0; END_TRANSITION
+ACTION pump: speed := 1500.0; END_ACTION
+```
 
 **The emulator's functions.**
 
@@ -661,6 +752,12 @@ write = { speedLimit = 50.0 }
 refused = "no-answer"            # the write gets no answer
 expect = ["speed == no-answer", "var:Main.limit == 80"]
 ```
+
+**ASSERT.** A step in which an `ASSERT` of a program fails fails too, with where the `ASSERT` is
+and what it found: `ASSERT(level <= levelHigh)` is a check that must hold while the scenario runs.
+So a test of a library is a program that calls its blocks and checks them with `ASSERT`, run by a
+device of a small site, and a scenario of steps that only `wait`. Outside a test a failed `ASSERT`
+goes to the event log the first time it fails, and the program goes on.
 
 An expectation is `NAME OP VALUE`, `OP` one of `==`, `!=`, `<`, `<=`, `>`, `>=`, with `± TOLERANCE`
 (or `+- TOLERANCE`) after the value. `NAME` is a value of the device's maps, read through Modbus,

@@ -571,7 +571,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "plc-emu"
-version = "0.9.2"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-core"
-version = "0.9.2"
+version = "0.11.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-modbus"
-version = "0.9.2"
+version = "0.11.0"
 dependencies = [
  "plc-emu-core",
  "tokio",
@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-modbus-rtu"
-version = "0.9.2"
+version = "0.11.0"
 dependencies = [
  "plc-emu-core",
  "plc-emu-modbus",
@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-modbus-tcp"
-version = "0.9.2"
+version = "0.11.0"
 dependencies = [
  "plc-emu-core",
  "plc-emu-modbus",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-plcopen"
-version = "0.9.2"
+version = "0.11.0"
 dependencies = [
  "plc-emu-st",
  "roxmltree",
@@ -648,14 +648,14 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-rt"
-version = "0.9.2"
+version = "0.11.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "plc-emu-serial"
-version = "0.9.2"
+version = "0.11.0"
 dependencies = [
  "libc",
  "serde",
@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-st"
-version = "0.9.2"
+version = "0.11.0"
 
 [[package]]
 name = "proc-macro2"
