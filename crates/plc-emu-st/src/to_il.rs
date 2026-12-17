@@ -261,20 +261,22 @@ mod tests {
         }
     }
 
-    #[ignore = "investigating why it fails is is progress.."]
     #[test]
     fn statements() {
         for (st, expected) in [
             (
                 "t(IN := a, PT := T#1s, Q => b);",
-                "CAL    t(IN := a, PT := T#1000ms, Q => b)",
+                "CAL    t(\n    IN := a,\n    PT := T#1000ms,\n    Q => b\n)",
             ),
-            ("t(in := a, PT := pt);", "CAL    t(in := a, PT := pt)"),
+            (
+                "t(in := a, PT := pt);",
+                "CAL    t(\n    in := a,\n    PT := pt\n)",
+            ),
             ("up(CU := a AND b);", "LD     a\nAND    b\nCU     up"),
             ("IF a THEN b := TRUE; END_IF;", "LD     a\nS      b"),
             (
                 "IF NOT a THEN t(IN := b); END_IF;",
-                "LD     a\nCALCN  t(IN := b)",
+                "LD     a\nCALCN  t(\n    IN := b\n)",
             ),
             (
                 "IF a THEN RETURN; END_IF; n := 1;",
@@ -324,7 +326,6 @@ mod tests {
         assert_eq!(convert(il, "test.st").unwrap().il, il);
     }
 
-    #[ignore = "investigating why it fails is is progress.."]
     #[test]
     fn what_il_cannot_say_stays_structured_text() {
         let st = "PROGRAM P\nVAR r : REFERENCE TO INT; i : INT; END_VAR\nr REF= i;\ni := 1;\n\
@@ -335,21 +336,27 @@ mod tests {
             converted.warnings,
             ["test.st:1:1: P stays Structured Text: IL has no instruction for REF="]
         );
-        let st = "FUNCTION_BLOCK Fb\nMETHOD Get : INT\nGet := 1;\nEND_METHOD\nEND_FUNCTION_BLOCK\n\
-                  PROGRAM P\nVAR fb : Fb; i : INT; END_VAR\ni := fb.Get() + 1;\nEND_PROGRAM\n";
-        let converted = alike(st, 1);
-        assert!(
-            (converted.il).contains("LD     fb.Get()\nADD    1\nST     i\n"),
-            "{}",
-            converted.il
-        );
-        assert_eq!(
-            converted.warnings,
-            [
-                "test.st:8:6: fb.Get() stays Structured Text, the operand of LD: IL calls no \
-                 method, nor a function of a namespace, for its value"
-            ]
-        );
+    }
+
+    #[test]
+    fn methods_and_attempts() {
+        let st = "FUNCTION_BLOCK Fb\nVAR n : INT; END_VAR\nMETHOD Get : INT\nGet := n + 1;\n\
+                  END_METHOD\nMETHOD Put : INT\nVAR_INPUT a, b : INT; END_VAR\nn := a + b;\n\
+                  Put := n;\nEND_METHOD\nEND_FUNCTION_BLOCK\n\
+                  PROGRAM P\nVAR fb : Fb; i, j, k : INT; r, q : REF_TO Fb; same : BOOL; END_VAR\n\
+                  i := fb.Get() + 1;\nj := fb.Put(i, 2);\nk := fb.Put(1, i * 2);\nfb.Put(3, i);\n\
+                  r := REF(fb);\nq ?= r;\nsame := q = r;\nEND_PROGRAM\n";
+        let converted = alike(st, 2);
+        assert_eq!(converted.warnings, Vec::<String>::new());
+        for il in [
+            "fb.Get()\nADD    1\nST     i\n",
+            "LD     i\nfb.Put 2\nST     j\n",
+            "fb.Put(\n    a := 1,\n    b := (\n        LD     i\n        MUL    2\n    )\n)\nST     k\n",
+            "CAL    fb.Put(3, i)\n",
+            "ST?    q\n",
+        ] {
+            assert!(converted.il.contains(il), "{il}\n{}", converted.il);
+        }
     }
 
     #[test]

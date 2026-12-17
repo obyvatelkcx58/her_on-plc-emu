@@ -234,7 +234,7 @@ fn type_text(node: Node<'_, '_>) -> Result<String> {
         "struct" => {
             let mut text = String::from("STRUCT\n");
             for member in children(inner, "variable") {
-                text.push_str(&format!("        {};\n", declaration(member)?));
+                text.push_str(&format!("        {};\n", declaration(member, true)?));
             }
             text.push_str("    END_STRUCT");
             text
@@ -276,8 +276,9 @@ fn value_text(node: Node<'_, '_>) -> Result<String> {
     })
 }
 
-/// `name [AT address] : type [:= value]`, from a `<variable>`.
-fn declaration(variable: Node<'_, '_>) -> Result<String> {
+/// `name [AT address] : type [:= value]`, from a `<variable>`; `starts` is whether it has an
+/// initial value of its own.
+fn declaration(variable: Node<'_, '_>, starts: bool) -> Result<String> {
     let name = named(variable)?;
     let ty = child(variable, "type").ok_or_else(|| format!("{name} has no type"))?;
     let mut text = name;
@@ -285,7 +286,7 @@ fn declaration(variable: Node<'_, '_>) -> Result<String> {
         text.push_str(&format!(" AT {address}"));
     }
     text.push_str(&format!(" : {}", type_text(ty)?));
-    if let Some(init) = child(variable, "initialValue") {
+    if starts && let Some(init) = child(variable, "initialValue") {
         text.push_str(&format!(" := {}", value_text(init)?));
     }
     Ok(text)
@@ -329,7 +330,7 @@ fn var_blocks(out: &mut Output, holder: Node<'_, '_>, pou: &str) -> Result<()> {
             "accessVars" if holder.tag_name().name() == "configuration" => continue,
             "accessVars" => {
                 out.warnings.push(format!(
-                    "{pou}: VAR_ACCESS in a POU is not supported and was left out"
+                    "{pou}: VAR_ACCESS was left out: the file does not say what its names lead to"
                 ));
                 continue;
             }
@@ -355,7 +356,9 @@ fn var_blocks(out: &mut Output, holder: Node<'_, '_>, pou: &str) -> Result<()> {
                     continue;
                 }
             }
-            lines.push(format!("    {};", declaration(variable)?));
+            // The initial value of an external variable is that of the global one.
+            let line = declaration(variable, keyword != "VAR_EXTERNAL")?;
+            lines.push(format!("    {line};"));
         }
         if lines.is_empty() && keyword == "VAR_GLOBAL" {
             continue;

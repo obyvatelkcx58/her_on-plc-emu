@@ -645,7 +645,7 @@ impl Vendor {
         };
         let index: u64 = { numbers.iter().zip(&rule.levels) }
             .map(|(number, worth)| u64::from(*number) * u64::from(*worth))
-            .sum();
+            .fold(0, u64::saturating_add);
         if rule.area.is_bits() {
             if !matches!(address.size, None | Some('X')) {
                 return Err(format!("{address}: {exact} is a bit area"));

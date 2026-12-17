@@ -111,7 +111,7 @@ pub fn to_st(
     exit: Exit<'_>,
     types: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Body, Error> {
-    let error = |(line, message): Fault| Error::new(file, Pos { line, col: 1 }, message);
+    let error = |(pos, message): Fault| Error::new(file, pos, message);
     let mut reader = Reader {
         chars: without_comments(source),
         at: 0,
@@ -150,7 +150,7 @@ pub fn to_st(
             Op::Jump(_, label) => {
                 let Some(to) = reader.labels.get(&label.to_uppercase()) else {
                     return Err(error((
-                        instruction.line,
+                        start_of(instruction.line),
                         format!("there is no label {label}"),
                     )));
                 };
@@ -187,15 +187,19 @@ pub fn to_st(
         known = kinds;
     }
     let line = known.keys().next().map_or(1, |at| flow.code[*at].line);
-    Err(error((line, unknown("comes to this label"))))
+    Err(error((start_of(line), unknown("comes to this label"))))
 }
 
 /// The type of the current result at each label it is still needed at.
 type Kinds = BTreeMap<usize, Kind>;
 
-/// What is wrong, and in which line.
-type Fault = (u32, String);
+/// What is wrong, and where.
+type Fault = (Pos, String);
 type Result<T, E = Fault> = std::result::Result<T, E>;
+
+fn start_of(line: u32) -> Pos {
+    Pos { line, col: 1 }
+}
 
 /// On what an instruction depends: nothing, the current result, or its opposite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,7 +368,7 @@ impl Reader<'_> {
     }
 
     fn fault<T>(&self, message: impl Into<String>) -> Result<T> {
-        Err((self.line, message.into()))
+        Err((start_of(self.line), message.into()))
     }
 
     fn word(&mut self) -> String {
@@ -458,7 +462,9 @@ impl Reader<'_> {
         loop {
             self.skip(true);
             match (self.peek(), group) {
-                (None, Some(line)) => return Err((line, "this ( is never closed".into())),
+                (None, Some(line)) => {
+                    return Err((start_of(line), "this ( is never closed".into()));
+                }
                 (None, None) => return Ok(code),
                 (Some(')'), Some(_)) => {
                     self.bump();
@@ -470,25 +476,34 @@ impl Reader<'_> {
             let word = self.head();
             if word.is_empty() {
                 let found = self.until(&['\n']);
-                return Err((line, format!("expected an instruction, found {found}")));
+                return Err((
+                    start_of(line),
+                    format!("expected an instruction, found {found}"),
+                ));
             }
             self.skip(false);
             if self.starts(":=") {
-                return Err((line, format!("{word} := is not an instruction of IL")));
+                return Err((
+                    start_of(line),
+                    format!("{word} := is not an instruction of IL"),
+                ));
             }
             if self.eat(':') {
                 if word.contains(['.', '[', '^']) {
-                    return Err((line, format!("{word} is no name for a label")));
+                    return Err((start_of(line), format!("{word} is no name for a label")));
                 }
                 if group.is_some() {
-                    return Err((line, format!("the label {word} is inside parentheses")));
+                    return Err((
+                        start_of(line),
+                        format!("the label {word} is inside parentheses"),
+                    ));
                 }
                 if self
                     .labels
                     .insert(word.to_uppercase(), code.len())
                     .is_some()
                 {
-                    return Err((line, format!("two labels are named {word}")));
+                    return Err((start_of(line), format!("two labels are named {word}")));
                 }
                 continue;
             }
@@ -498,7 +513,10 @@ impl Reader<'_> {
                 Op::Load { .. } | Op::Not | Op::Binary { .. } | Op::Function(..) | Op::Formal(..)
             );
             if group.is_some() && !simple {
-                return Err((line, format!("{word} cannot be inside parentheses")));
+                return Err((
+                    start_of(line),
+                    format!("{word} cannot be inside parentheses"),
+                ));
             }
             code.push(Instruction { line, op });
         }
@@ -543,11 +561,12 @@ impl Reader<'_> {
             }
             "NOT" => Op::Not,
             "CAL" | "CALC" | "CALCN" => {
+                let start = self.at;
                 let block = self.until(&['(', ')', '\n']);
                 if block.is_empty() {
                     return self.fault(format!("{word} takes a function block"));
                 }
-                let block = self.alone(block)?;
+                self.alone(start)?;
                 let parameters = if self.eat('(') {
                     self.parameters()?
                 } else {
@@ -562,13 +581,15 @@ impl Reader<'_> {
             _ => {
                 let mut arguments = Vec::new();
                 loop {
+                    let start = self.at;
                     let argument = self.until(&[',', ')', '\n']);
                     let more = self.eat(',');
                     if argument.is_empty() && (more || !arguments.is_empty()) {
                         return self.fault(format!("an operand of {word} is missing"));
                     }
                     if !argument.is_empty() {
-                        arguments.push(self.alone(argument)?);
+                        self.alone(start)?;
+                        arguments.push(argument);
                     }
                     if !more {
                         break;
@@ -588,32 +609,41 @@ impl Reader<'_> {
     }
 
     fn name(&mut self, word: &str) -> Result<String> {
+        let start = self.at;
         match self.until(&[')', '\n']) {
             name if name.is_empty() => self.fault(format!("{word} takes an operand")),
-            name => self.alone(name),
+            name => self.alone(start).map(|()| name),
         }
     }
 
-    /// An operand, after which nothing else may stand in its line: `LD a AND b` is two
-    /// instructions.
-    fn alone(&self, operand: String) -> Result<String> {
+    /// Whether the text read since `start` is one operand: `LD a AND b` is two instructions,
+    /// and the second one belongs in a line of its own.
+    fn alone(&self, start: usize) -> Result<()> {
+        let in_word = |c: char| c.is_alphanumeric() || c == '_';
         let (mut depth, mut quote, mut before) = (0, None, None);
-        let mut chars = operand.chars();
-        while let Some(c) = chars.next() {
-            let in_word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut at = start;
+        while at < self.at {
+            let c = self.chars[at];
             match quote {
-                Some(_) if c == '$' => {
-                    chars.next();
-                }
+                Some(_) if c == '$' => at += 1,
                 Some(q) if c == q => quote = None,
                 Some(_) => {}
-                None if c == ' ' => {
-                    let rest = chars.as_str();
-                    let ends = before.is_some_and(|c| in_word(c) || "])^'\"".contains(c));
-                    let begins = rest.starts_with(|c| in_word(c) || "%'\"".contains(c));
-                    if depth == 0 && ends && begins {
-                        return self.fault(format!("{rest} belongs in a line of its own"));
-                    }
+                None if depth == 0
+                    && at > start
+                    && self.chars[at - 1].is_whitespace()
+                    && (in_word(c) || "%'\"".contains(c))
+                    && before.is_some_and(|c| in_word(c) || "])^'\"".contains(c)) =>
+                {
+                    let line = self.chars[..at].iter().rposition(|c| *c == '\n');
+                    let col = (at - line.map_or(0, |end| end + 1)) as u32 + 1;
+                    let word: String = { self.chars[at..self.at].iter() }
+                        .take_while(|c| !c.is_whitespace())
+                        .collect();
+                    let pos = Pos {
+                        line: self.line,
+                        col,
+                    };
+                    return Err((pos, format!("{word} belongs in a line of its own")));
                 }
                 None => match c {
                     '\'' | '"' => quote = Some(c),
@@ -622,9 +652,12 @@ impl Reader<'_> {
                     _ => {}
                 },
             }
-            before = Some(c);
+            if !c.is_whitespace() {
+                before = Some(c);
+            }
+            at += 1;
         }
-        Ok(operand)
+        Ok(())
     }
 
     fn operand(&mut self, word: &str) -> Result<Operand> {
@@ -686,7 +719,7 @@ impl Reader<'_> {
             parameters.push((head, value));
             self.skip(true);
             if !self.eat(',') && self.peek() != Some(')') {
-                return Err((open, "this ( is never closed".into()));
+                return Err((start_of(open), "this ( is never closed".into()));
             }
         }
     }
@@ -974,7 +1007,7 @@ struct Writer<'a> {
 
 impl Writer<'_> {
     fn fault<T>(&self, message: impl Into<String>) -> Result<T> {
-        Err((self.line, message.into()))
+        Err((start_of(self.line), message.into()))
     }
 
     fn push(&mut self, statement: String) {
@@ -1003,7 +1036,10 @@ impl Writer<'_> {
         let is_label = |at: usize| targets.values().any(|to| *to == at);
         for to in targets.values().filter(|to| live[**to]) {
             if *to == 0 {
-                return Err((code[0].line, "nothing is loaded before this label".into()));
+                return Err((
+                    start_of(code[0].line),
+                    "nothing is loaded before this label".into(),
+                ));
             }
             self.joins.entry(*to).or_insert(Join {
                 name: format!("_il_{}part{}", self.scope, number(*to)),
@@ -1078,7 +1114,9 @@ impl Writer<'_> {
         hidden.extend(self.kept);
         let mut kinds = Kinds::new();
         for (at, join) in self.joins {
-            let kind = join.kind().map_err(|message| (join.line, message))?;
+            let kind = join
+                .kind()
+                .map_err(|message| (start_of(join.line), message))?;
             hidden.push((join.name, kind.declared().unwrap_or("").to_owned()));
             kinds.insert(at, kind);
         }

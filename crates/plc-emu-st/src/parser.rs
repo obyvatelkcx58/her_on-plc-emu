@@ -993,8 +993,14 @@ impl<'a> Parser<'a> {
             names::named(&ty).map(str::to_owned)
         };
         let first = start.line - 1;
-        let converted = il::to_st(&source.join("\n"), self.file, scope, exit, &types)
-            .map_err(|e| self.moved(e, |line| first + line))?;
+        let converted =
+            il::to_st(&source.join("\n"), self.file, scope, exit, &types).map_err(|mut e| {
+                if e.pos.line == 1 {
+                    e.pos.col += start.col - 1;
+                }
+                e.pos.line += first;
+                e
+            })?;
         let mut text = String::from("VAR\n");
         for (name, ty) in &converted.hidden {
             text.push_str(&format!("{name} : {ty};\n"));

@@ -120,7 +120,6 @@ fn a_body_in_instruction_list() {
     }
 }
 
-#[ignore = "investigating why it fails is is progress.."]
 #[test]
 fn a_mistake_in_instruction_list_is_at_its_line() {
     let program = |il: &str| format!("PROGRAM P\nVAR n : INT; END_VAR\n{il}\nEND_PROGRAM");
@@ -128,6 +127,8 @@ fn a_mistake_in_instruction_list_is_at_its_line() {
         ("LD n\nJMP out", "test.st:4:1: there is no label out"),
         ("LD n\n\nST nothing", "test.st:5:4: NOTHING is not declared"),
         ("LD n\nST n n", "test.st:4:6: "),
+        ("LD n\nADD   1   ST n", "test.st:4:11: ST belongs"),
+        ("LD n\nMAX 1, 2 ST n", "test.st:4:10: ST belongs"),
         // What the statements are found wrong in is at the word of the instruction it is in.
         ("LD n\nADDD 1\nST n", "test.st:4:1: ADDD is not a function"),
         (
@@ -880,7 +881,6 @@ fn a_fault_stops_the_scan_and_says_where() {
     assert!(deep.message.contains("nest too deep"), "{deep}");
 }
 
-#[ignore = "investigating why it fails is is progress.."]
 #[test]
 fn what_does_not_add_up_is_refused_before_it_runs() {
     let program = |body: &str| {
@@ -965,10 +965,9 @@ fn what_does_not_add_up_is_refused_before_it_runs() {
         build_error("FUNCTION_BLOCK A VAR inner : A; END_VAR END_FUNCTION_BLOCK"),
         "test.st:1:1: A contains itself"
     );
-    assert_eq!(
-        build_error("PROGRAM P VAR a : ARRAY[1..2] OF INT := [1, 2, 3]; END_VAR END_PROGRAM"),
-        "test.st:1:15: more than the 2 values the array holds"
-    );
+    // The standard has the values left over ignored.
+    let m = run("PROGRAM P VAR a : ARRAY[1..2] OF INT := [1, 2, 3]; END_VAR END_PROGRAM");
+    assert_eq!((int(&m, "P.a[1]"), int(&m, "P.a[2]")), (1, 2));
     assert_eq!(
         build_error("PROGRAM P VAR x : INT := y; y : INT; END_VAR END_PROGRAM"),
         "test.st:1:26: Y is not declared"

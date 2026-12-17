@@ -8,9 +8,6 @@ use crate::{
     parser::dotted,
 };
 
-/// How many types may stand behind one another before they are taken for a circle.
-const DEPTH_LIMIT: usize = 32;
-
 /// What a body sees.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Names<'a> {
@@ -67,7 +64,7 @@ impl<'a> Names<'a> {
                 _ => return None,
             },
         };
-        self.inherited(class, 0, &|class| {
+        self.inherited(class, |class| {
             let mut methods = class.methods.iter();
             methods.find(|method| method.name == *name && method.side.is_none())
         })
@@ -78,7 +75,7 @@ impl<'a> Names<'a> {
         let mut line = vec![class];
         while let Some((base, _)) = line[line.len() - 1].extends.first()
             && let Some(base) = self.pou(base)
-            && line.len() < DEPTH_LIMIT
+            && !line.iter().any(|known| std::ptr::eq(*known, base))
         {
             line.push(base);
         }
@@ -86,24 +83,28 @@ impl<'a> Names<'a> {
         line
     }
 
-    /// What `find` finds in a class, or in what it extends.
-    fn inherited<T>(
-        &self,
-        class: &'a Pou,
-        depth: usize,
-        find: &dyn Fn(&'a Pou) -> Option<T>,
-    ) -> Option<T> {
-        find(class).or_else(|| {
-            { class.extends.iter() }
-                .filter(|_| depth < DEPTH_LIMIT)
-                .filter_map(|(name, _)| self.pou(name))
-                .find_map(|class| self.inherited(class, depth + 1, find))
-        })
+    /// What `find` finds in a class, or else in what it extends.
+    fn inherited<T>(&self, class: &'a Pou, find: impl Fn(&'a Pou) -> Option<T>) -> Option<T> {
+        let mut line = vec![class];
+        let mut at = 0;
+        while let Some(&class) = line.get(at) {
+            if let Some(found) = find(class) {
+                return Some(found);
+            }
+            for base in class.extends.iter().filter_map(|(name, _)| self.pou(name)) {
+                if !line.iter().any(|known| std::ptr::eq(*known, base)) {
+                    line.push(base);
+                }
+            }
+            at += 1;
+        }
+        None
     }
 
     /// What a type is that only gives another one a name.
     fn plain(&self, mut ty: TypeRef) -> TypeRef {
-        for _ in 0..DEPTH_LIMIT {
+        // As many times as there are types: one more goes round in a circle.
+        for _ in 0..=self.unit.types.len() {
             ty = match ty {
                 TypeRef::Alias(of) => *of,
                 TypeRef::Named(name, pos) => match self.declared(&name).map(|found| &found.kind) {
@@ -150,7 +151,7 @@ impl<'a> Names<'a> {
                 }
                 if let Some(class) = self.pou(&of) {
                     let own = |class: &'a Pou| class.blocks.iter().find_map(|b| find(&b.vars));
-                    return { self.inherited(class, 0, &own) }.map(|var| var.ty.clone());
+                    return { self.inherited(class, own) }.map(|var| var.ty.clone());
                 }
                 let field = { StdFb::lookup(&of)?.fields().iter() }.find(|f| f.name == *name)?;
                 elementary(&field.ty.name(), *pos)

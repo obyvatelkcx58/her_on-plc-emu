@@ -180,8 +180,9 @@ pub(crate) struct Compiler<'u, 'r> {
     pub current: Option<usize>,
     /// The names what is being compiled sees.
     pub scope: Scope,
-    /// The function blocks whose variables are being given their first values, outermost first.
-    building: Vec<usize>,
+    /// The structures and function blocks whose first values are being worked out, outermost
+    /// first.
+    building: Vec<Type>,
     pub file: String,
     /// Initial values that refer to variables: what they refer to is worked out once
     /// everything is declared.
@@ -817,27 +818,43 @@ impl<'u, 'r> Compiler<'u, 'r> {
 
     /// Whether a value of type `ty` is, or has in it, a function block.
     fn holds_blocks(&self, ty: &Type) -> bool {
-        match ty {
-            Type::Array { elem, .. } => self.holds_blocks(elem),
-            Type::Struct(index) => { self.code.structs[*index].fields.iter() }
-                .any(|field| self.holds_blocks(&field.ty)),
-            Type::Fb(_) | Type::StdFb(_) => true,
-            _ => false,
-        }
+        self.holds(ty, &|ty, _| matches!(ty, Type::Fb(_) | Type::StdFb(_)))
     }
 
     /// Whether a value of type `ty` has a variable `AT %I*` in it: what is at its address is not
     /// in the value.
     fn holds_open(&self, ty: &Type) -> bool {
-        let open = |vars: &[Var]| {
-            { vars.iter() }.any(|var| var.open.is_some() || self.holds_open(&var.ty))
-        };
-        match ty {
-            Type::Array { elem, .. } => self.holds_open(elem),
-            Type::Struct(index) => open(&self.code.structs[*index].fields),
-            Type::Fb(index) => open(&self.code.pous[*index].vars),
-            _ => false,
+        self.holds(ty, &|_, vars| vars.iter().any(|var| var.open.is_some()))
+    }
+
+    /// Whether `wanted` says yes to a composite type and its variables, or to one inside it. The
+    /// types may stand in a circle still: that is told where they get their values.
+    fn holds(&self, ty: &Type, wanted: &dyn Fn(&Type, &[Var]) -> bool) -> bool {
+        let mut types: Vec<&Type> = vec![ty];
+        let mut at = 0;
+        while let Some(&ty) = types.get(at) {
+            let mut inner: Vec<&Type> = Vec::new();
+            let vars = match ty {
+                Type::Struct(index) => &self.code.structs[*index].fields[..],
+                Type::Fb(index) => &self.code.pous[*index].vars[..],
+                Type::Array { elem, .. } => {
+                    inner.push(elem);
+                    &[]
+                }
+                _ => &[],
+            };
+            if wanted(ty, vars) {
+                return true;
+            }
+            inner.extend(vars.iter().map(|var| &var.ty));
+            for ty in inner {
+                if !ty.is_elementary() && !types.contains(&ty) {
+                    types.push(ty);
+                }
+            }
+            at += 1;
         }
+        false
     }
 
     fn is_null(&mut self, expr: &Expr) -> bool {
@@ -1491,30 +1508,32 @@ impl<'u, 'r> Compiler<'u, 'r> {
     }
 
     /// The value a variable of this type has before anything is stored in it.
-    pub fn default_value(&mut self, ty: &Type, depth: u32, pos: Pos) -> Result<Value, Error> {
-        if depth > 32 {
-            return Err(self.error(pos, "this type contains itself"));
-        }
+    pub fn default_value(&mut self, ty: &Type, pos: Pos) -> Result<Value, Error> {
         Ok(match ty {
             Type::Enum(index) => { self.namings[*index].values.first() }
                 .map_or(Value::Int(0), |(_, value)| value.clone()),
             Type::Array { len, elem, .. } => {
-                Value::Array(vec![self.default_value(elem, depth + 1, pos)?; *len])
+                Value::Array(vec![self.default_value(elem, pos)?; *len])
             }
             Type::Struct(index) => {
-                let fields = self.code.structs[*index].fields.clone();
-                let overlap = self.code.structs[*index].overlap;
+                let found = &self.code.structs[*index];
+                if self.building.contains(ty) {
+                    return Err(self.error(pos, format!("{} contains itself", found.name)));
+                }
+                let (fields, overlap) = (found.fields.clone(), found.overlap);
+                self.building.push(ty.clone());
                 let mut members = Vec::with_capacity(fields.len());
                 for field in &fields {
                     let value = match &field.init {
                         Some(value) => value.clone(),
-                        None => self.default_value(&field.ty, depth + 1, pos)?,
+                        None => self.default_value(&field.ty, pos)?,
                     };
                     members.push(if overlap { zeros(value) } else { value });
                 }
+                self.building.pop();
                 Value::Record(members)
             }
-            Type::Fb(index) => Value::Record(self.frame(*index, depth + 1, pos)?),
+            Type::Fb(index) => Value::Record(self.frame(*index, pos)?),
             Type::StdFb(kind) => {
                 Value::Record(kind.fields().iter().map(|field| field.ty.zero()).collect())
             }
@@ -1523,21 +1542,21 @@ impl<'u, 'r> Compiler<'u, 'r> {
     }
 
     /// The variables of a POU before its first call.
-    pub fn frame(&mut self, index: usize, depth: u32, pos: Pos) -> Result<Vec<Value>, Error> {
+    pub fn frame(&mut self, index: usize, pos: Pos) -> Result<Vec<Value>, Error> {
         self.ensure_pou(index, pos)?;
-        if self.building.contains(&index) {
+        if self.building.contains(&Type::Fb(index)) {
             return Err(self.error(
                 pos,
                 format!("{} contains itself", self.code.pous[index].label),
             ));
         }
-        self.building.push(index);
+        self.building.push(Type::Fb(index));
         let vars = self.code.pous[index].vars.clone();
         let mut frame = Vec::with_capacity(vars.len());
         for var in &vars {
             frame.push(match &var.init {
                 Some(value) => value.clone(),
-                None => self.default_value(&var.ty, depth, pos)?,
+                None => self.default_value(&var.ty, pos)?,
             });
         }
         self.building.pop();
@@ -1617,7 +1636,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                 ))
             }
             Init::Struct(fields) => {
-                let Value::Record(mut members) = self.default_value(ty, 0, pos)? else {
+                let Value::Record(mut members) = self.default_value(ty, pos)? else {
                     return Err(self.error(
                         pos,
                         format!(
@@ -1648,7 +1667,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
     ) -> Result<Vec<Value>, Error> {
         let mut flat = Vec::new();
         self.init_items(elem, items, &mut flat, dims, pos)?;
-        let default = self.default_value(elem, 0, pos)?;
+        let default = self.default_value(elem, pos)?;
         flat.resize(dims.iter().product(), default);
         Ok(flat)
     }
@@ -1694,7 +1713,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
                     let count = self.const_int(count)?;
                     let mut once = Vec::new();
                     if group.is_empty() {
-                        once.push(self.default_value(elem, 0, pos)?);
+                        once.push(self.default_value(elem, pos)?);
                     } else {
                         self.init_items(elem, group, &mut once, dims, pos)?;
                     }
@@ -1794,7 +1813,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
     /// The cells of a POU's variables before its first call.
     pub fn template(&mut self, index: usize) -> Result<Vec<Value>, Error> {
         let pos = self.code.pous[index].pos;
-        let values = self.frame(index, 0, pos)?;
+        let values = self.frame(index, pos)?;
         let mut cells = vec![Value::Bool(false); self.code.pous[index].size];
         let pou = &self.code.pous[index];
         self.code.spread_vars(&pou.vars, values, &mut cells, 0);
@@ -4074,7 +4093,7 @@ pub(crate) fn compile(
     }
     for index in 0..c.code.pous.len() {
         c.file = c.code.pous[index].file.clone();
-        c.frame(index, 0, c.code.pous[index].pos)?;
+        c.frame(index, c.code.pous[index].pos)?;
     }
     c.method_tables()?;
     let globals = c.lay_out()?;
@@ -4114,7 +4133,7 @@ pub(crate) fn compile(
         let var = c.code.globals[index].clone();
         let value = match var.init {
             Some(value) => value,
-            None => c.default_value(&var.ty, 0, Pos::default())?,
+            None => c.default_value(&var.ty, Pos::default())?,
         };
         c.code.spread(&var.ty, value, &mut cells, var.offset);
     }
@@ -4847,7 +4866,7 @@ impl<'u> Compiler<'u, '_> {
         for (var, ty) in &mut open {
             // What the variable it is a member of gives it counts as well.
             let held = self.code.gather(ty, cells, var.cell);
-            if var.init.is_some() || held != self.default_value(ty, 0, Pos::default())? {
+            if var.init.is_some() || held != self.default_value(ty, Pos::default())? {
                 var.init = Some(held);
             }
         }
