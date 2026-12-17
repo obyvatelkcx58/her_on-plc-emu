@@ -1,24 +1,34 @@
 //! Sequential function charts, converted and run.
 
 use plc_emu_plcopen::Conversion;
-use plc_emu_st::{Machine, NoHost, Value, parse};
+use plc_emu_st::{Machine, NoHost, Value, parse, to_il};
 
 const BATCH: &str = include_str!("fixtures/batch.xml");
 
-/// A chart that runs, a scan a second.
+/// A chart that runs, a scan a second, and beside it the same one in Instruction List.
 struct Chart {
     machine: Machine,
+    listed: Machine,
     now_ms: i64,
+}
+
+fn build(source: &str) -> Machine {
+    let unit = parse(source, "chart.st").unwrap_or_else(|e| panic!("{e}\n{source}"));
+    let machine = Machine::build(&[&unit], &[], &mut NoHost::default());
+    machine.unwrap_or_else(|e| panic!("{e}\n{source}"))
 }
 
 impl Chart {
     fn of(xml: &str) -> (Chart, Conversion) {
         let converted = plc_emu_plcopen::to_st(xml, "chart.xml").unwrap();
-        let unit =
-            parse(&converted.st, "chart.st").unwrap_or_else(|e| panic!("{e}\n{}", converted.st));
-        let machine = Machine::build(&[&unit], &[], &mut NoHost::default())
-            .unwrap_or_else(|e| panic!("{e}\n{}", converted.st));
-        (Chart { machine, now_ms: 0 }, converted)
+        let list = to_il::convert(&converted.st, "chart.st").unwrap();
+        assert_eq!(list.warnings, Vec::<String>::new(), "{}", converted.st);
+        let chart = Chart {
+            machine: build(&converted.st),
+            listed: build(&list.il),
+            now_ms: 0,
+        };
+        (chart, converted)
     }
 
     fn scan(&mut self) {
@@ -27,11 +37,16 @@ impl Chart {
             ..NoHost::default()
         };
         self.machine.run(0, &mut host).unwrap();
+        self.listed.run(0, &mut host).unwrap();
+        for (name, value) in self.machine.variables() {
+            assert_eq!(self.listed.watch(&name), Some(value), "{name} in IL");
+        }
         self.now_ms += 1000;
     }
 
     fn set(&mut self, path: &str, value: Value) {
-        self.machine.poke(path, value).unwrap();
+        self.machine.poke(path, value.clone()).unwrap();
+        self.listed.poke(path, value).unwrap();
     }
 
     fn on(&self, path: &str) -> bool {
@@ -531,6 +546,10 @@ fn what_cannot_be_converted_is_said() {
             "cannot be the name of a step",
         ),
         (
+            vec![step(1, "Exit", &[])],
+            "\"Exit\" cannot be the name of a step",
+        ),
+        (
             vec![step(1, "A", &[]), action(2, 1, "L", "Out")],
             "an action with the qualifier L needs a duration",
         ),
@@ -559,26 +578,53 @@ fn what_cannot_be_converted_is_said() {
 }
 
 #[test]
+fn a_step_has_any_name_that_a_variable_may_have() {
+    for name in ["Final", "Step", "Füllen"] {
+        let chart = [step(1, name, &[]), action(2, 1, "N", "Out")];
+        let (mut chart, _) = Chart::of(&pou("program", "", &chart));
+        chart.scan();
+        assert!(chart.on(&format!("Main.{name}.X")) && chart.on("Main.Out"));
+    }
+}
+
+#[test]
+fn a_transition_without_a_condition_never_fires() {
+    let inline = |text: &str| format!(r#"<condition><inline name="">{text}</inline></condition>"#);
+    for condition in [
+        String::new(),
+        r#"<condition negated="true"/>"#.to_owned(),
+        r#"<condition><reference name=""/></condition>"#.to_owned(),
+        inline("<ST><p> </p></ST>"),
+        inline("<ST><p>(* later *)</p></ST>"),
+        inline("<IL><p></p></IL>"),
+    ] {
+        let chart = [
+            step(1, "A", &[]),
+            format!(
+                r#"<transition localId="2">{}{condition}</transition>"#,
+                inputs(&[1])
+            ),
+            step(3, "B", &[2]),
+        ];
+        let (mut chart, converted) = Chart::of(&pou("program", "", &chart));
+        let warnings = converted.warnings.join("\n");
+        let said = "a transition has no condition, so it never fires";
+        assert!(warnings.contains(said), "{condition}: {warnings}");
+        chart.scan();
+        chart.scan();
+        assert_eq!(chart.active("Main", &["A", "B"]), ["A"]);
+    }
+}
+
+#[test]
 fn what_a_chart_leaves_out_is_said() {
-    let chart = [
-        step(1, "A", &[]),
-        format!(r#"<transition localId="2">{}</transition>"#, inputs(&[1])),
-        step(3, "B", &[2]),
-        action(4, 1, "N", "Out"),
-    ];
+    let chart = [step(1, "A", &[]), action(4, 1, "N", "Out")];
     let actions = r#"<actions><action name="Spare"><body><ST><p>Count := 1;</p></ST></body>
         </action></actions>"#;
-    let (mut machine, converted) = Chart::of(&pou("program", actions, &chart));
+    let (_, converted) = Chart::of(&pou("program", actions, &chart));
     let warnings = converted.warnings.join("\n");
-    assert!(
-        warnings.contains("a transition has no condition, so it never fires"),
-        "{warnings}"
-    );
     assert!(
         warnings.contains("action Spare is in no action block"),
         "{warnings}"
     );
-    machine.scan();
-    machine.scan();
-    assert_eq!(machine.active("Main", &["A", "B"]), ["A"]);
 }

@@ -80,6 +80,15 @@ const RESERVED: [&str; 58] = [
     "WITH",
 ];
 
+/// Whether `text` can be the name of a variable: one word, and not one of the language's own.
+pub fn is_name(text: &str) -> bool {
+    let is_word = |word: &str| text.to_uppercase() == word && !RESERVED.contains(&word);
+    match tokens(text, "").as_deref() {
+        Ok([(Tok::Word(word), _), (Tok::Eof, _)]) => is_word(word),
+        _ => false,
+    }
+}
+
 /// Words that end a list of statements.
 const BLOCK_ENDS: [&str; 18] = [
     "END_PROGRAM",

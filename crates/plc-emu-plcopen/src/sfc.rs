@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use plc_emu_st::il::Exit;
+use plc_emu_st::{il::Exit, lexer::tokens, parser::is_name};
 use roxmltree::{Node, NodeId};
 
 use super::{
@@ -108,7 +108,7 @@ pub(super) fn convert<'a, 'i>(
     let mut seen = HashSet::new();
     for step in of("step") {
         let step_name = named(*step)?;
-        if !is_identifier(&step_name) {
+        if !is_name(&step_name) {
             return Err(format!(
                 "{name}, line {}: {step_name:?} cannot be the name of a step",
                 line(*step)
@@ -357,7 +357,7 @@ impl<'a, 'i> Chart<'a, 'i> {
             let at = line(transition.node);
             let condition = child(transition.node, "condition");
             let negated = condition.is_some_and(|c| flag(c, "negated"));
-            let content = condition.and_then(first_element);
+            let content = condition.and_then(first_element).filter(|c| !is_blank(*c));
             // The statements to run before the condition, only where the transition can fire.
             let mut first = Vec::new();
             let text = match content.map(|c| (c.tag_name().name(), c)) {
@@ -437,7 +437,8 @@ impl<'a, 'i> Chart<'a, 'i> {
                         "{}, line {at}: a transition has no condition, so it never fires",
                         self.pou
                     ));
-                    "FALSE".into()
+                    conditions.push(("FALSE".into(), first));
+                    continue;
                 }
             };
             conditions.push((negate(&text, negated), first));
@@ -770,12 +771,10 @@ fn scope(node: Node<'_, '_>) -> String {
     let mut macros: Vec<String> = node
         .ancestors()
         .filter(|n| n.tag_name().name() == "macroStep")
-        .map(
-            |n| match attr(n, "name").filter(|name| is_identifier(name)) {
-                Some(name) => format!("{name}_"),
-                None => format!("m{}_", attr(n, "localId").unwrap_or("")),
-            },
-        )
+        .map(|n| match attr(n, "name").filter(|name| is_name(name)) {
+            Some(name) => format!("{name}_"),
+            None => format!("m{}_", attr(n, "localId").unwrap_or("")),
+        })
         .collect();
     macros.reverse();
     macros.concat()
@@ -830,6 +829,15 @@ fn definition<'a, 'i>(
         .and_then(first_element)
 }
 
+/// Whether a condition is there for its form alone: no text yet, or nothing but a comment.
+fn is_blank(content: Node<'_, '_>) -> bool {
+    match content.tag_name().name() {
+        "inline" => tokens(&text_of(content), "").is_ok_and(|tokens| tokens.len() == 1),
+        "reference" => attr(content, "name") == Some(""),
+        _ => false,
+    }
+}
+
 /// A condition as tools write it, `:= a AND b;` or `a AND b`, without the comments that would
 /// run into what follows it.
 fn expression(text: &str) -> String {
@@ -855,10 +863,4 @@ fn single(text: &str, name: &str) -> Option<String> {
         .filter(|rest| rest.starts_with(":="));
     let text = expression(assigned.unwrap_or(text));
     (!text.contains(';')).then_some(text)
-}
-
-fn is_identifier(name: &str) -> bool {
-    !name.starts_with(|c: char| c.is_ascii_digit())
-        && !name.is_empty()
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
