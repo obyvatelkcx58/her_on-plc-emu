@@ -49,7 +49,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use plc_emu_core::{Access, Personality, RegisterMap, Scalar, Seconds};
+use plc_emu_core::{Access, Vendor, RegisterMap, Scalar, Seconds};
 use plc_emu_modbus_rtu::Serial;
 use plc_emu_st::Value;
 use serde::Deserialize;
@@ -172,7 +172,7 @@ pub struct DeviceConfig {
     /// Its unit id.
     pub unit_id: u8,
     /// How it behaves on the wire, with the site's overrides.
-    pub personality: Personality,
+    pub personality: Vendor,
     /// What is in its memory.
     pub maps: Vec<RegisterMap>,
     /// Its program files.
@@ -221,7 +221,7 @@ pub struct Site {
 }
 
 impl Site {
-    /// Reads and checks the site in `path`, with its maps and personalities.
+    /// Reads and checks the site in `path`, with its maps and vendors.
     pub fn load(path: &Path) -> Result<Site> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -272,7 +272,7 @@ impl Site {
             let place = format!("device {}", raw.name);
             let personality_name = raw.personality.as_deref().unwrap_or("generic");
             let personality =
-                Personality::named(personality_name, base).map_err(|e| anyhow!("{place}: {e}"))?;
+                Vendor::named(personality_name, base).map_err(|e| anyhow!("{place}: {e}"))?;
             let personality = tuned(personality, &raw.overrides)
                 .with_context(|| format!("{place}: overrides"))?;
             let mut maps = Vec::new();
@@ -517,7 +517,7 @@ pub(crate) fn address(text: &str) -> Result<SocketAddr> {
 }
 
 /// The personality with the site's overrides: its TOML, with theirs laid over it.
-fn tuned(personality: Personality, overrides: &toml::Table) -> Result<Personality> {
+fn tuned(personality: Vendor, overrides: &toml::Table) -> Result<Vendor> {
     if overrides.is_empty() {
         return Ok(personality);
     }
@@ -538,7 +538,7 @@ fn tuned(personality: Personality, overrides: &toml::Table) -> Result<Personalit
     }
     let mut value = toml::Value::try_from(&personality)?;
     merge(&mut value, &toml::Value::Table(overrides.clone()));
-    Personality::parse(&toml::to_string(&value)?).map_err(|e| anyhow!(e))
+    Vendor::parse(&toml::to_string(&value)?).map_err(|e| anyhow!(e))
 }
 
 /// A value of the site as a program's value: a `T#` string is a duration, a `D#`, `TOD#` or

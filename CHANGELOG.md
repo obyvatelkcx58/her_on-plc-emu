@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1] - 2026-12-17
+
+### Changed
+
+**Breaking change**: Renamed `personalities` folder storing hw specs into `vendors`.
+
 ## [0.11.0] - 2026-12-17
 
 ### Added
@@ -144,8 +150,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `[hardware]` in personalities: what the device is and does, its processor, the time of an instruction on bits, on words and in floating point, and the system's share of a scan. The emulator counts the instructions of each scan and ends the scan when the hardware would: the requests that wait for the end of a scan are served then, and the next scan starts no sooner.
-- The processors of the Modicon (BMX P34 2020), Siemens (CPU 1214C) and GE (IC695CPE305) personalities, from their data sheets, and a description of the hardware of every personality.
+- `[hardware]` in vendors hw specs: what the device is and does, its processor, the time of an instruction on bits, on words and in floating point, and the system's share of a scan. The emulator counts the instructions of each scan and ends the scan when the hardware would: the requests that wait for the end of a scan are served then, and the next scan starts no sooner.
+- The processors of the Modicon (BMX P34 2020), Siemens (CPU 1214C) and GE (IC695CPE305) vendors hw specs, from their data sheets, and a description of the hardware of every personality.
 - `scan = 0`: a cyclic task, whose next scan starts as soon as the last one ends.
 - `map_keys` in a site: the keys its maps carry for another program, taken in silence.
 - Durations in microseconds and nanoseconds (`0.08us`, `60ns`).
@@ -156,17 +162,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The Siemens and GE personalities scan cyclically, as OB1 and a normal sweep do, instead of every 10 and 20 ms.
+- The Siemens and GE vendor hw scan cyclically, as OB1 and a normal sweep do, instead of every 10 and 20 ms.
 
 ## [0.1.0] - 2026-12-15
 
 ### Added
 
-- `plc-emu`: Modbus TCP devices that run their programs a scan at a time behind register maps, with the personality of a family of controllers; the commands `run`, `check`, `test`, `probe`, `personalities`, `libraries` and `convert`.
+- `plc-emu`: Modbus TCP devices that run their programs a scan at a time behind register maps, with the personality of a family of controllers; the commands `run`, `check`, `test`, `probe`, `vendors`, `libraries` and `convert`.
 - Structured Text: programs, function blocks, functions, the standard function blocks, configurations and tasks; `plc-emu check` finds the errors, wrong types of call inputs and outputs among them.
 - Ladder and function block diagram from PLCopen XML, converted to Structured Text.
 - Register maps in TOML: Modicon addresses, data types, scale and offset, access, ranges, bit fields and alarms.
-- Personalities: generic, Schneider Electric Modicon, Rockwell Logix, GE Fanuc / PACSystems, Siemens S7, Beckhoff TwinCAT, CODESYS and OpenPLC, each with the documents its values come from.
+- Vendors: generic, Schneider Electric Modicon, Rockwell Logix, GE Fanuc / PACSystems, Siemens S7, Beckhoff TwinCAT, CODESYS and OpenPLC, each with the documents its values come from.
 - The world: programs that simulate the process the devices control.
 - Scenario tests in TOML, run through Modbus.
 - A REST API to read the devices, set and force values, change variables and make a device go silent, answer exceptions or slow down.

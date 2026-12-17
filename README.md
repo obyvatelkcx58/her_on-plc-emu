@@ -15,7 +15,7 @@ register map, with the "personality" of a family of controllers on the wire.
   PLCopen XML, converted to Structured Text.
 - **Register maps** in TOML: Modicon addresses, data types, scale and offset, access, ranges, bit
   fields, alarms, and arrays of values.
-- **Personalities**: generic, Schneider Electric Modicon, Rockwell Logix, GE Fanuc / PACSystems,
+- **Vendors**: generic, Schneider Electric Modicon, Rockwell Logix, GE Fanuc / PACSystems,
   Siemens S7, Beckhoff TwinCAT, Advantech ADAM, CODESYS, OpenPLC: word order, memory, what a gap or
   a write out of range gets, connections, when a request is served, timing, and the processor: a
   scan takes as long as it would on the real one.
@@ -36,9 +36,9 @@ register map, with the "personality" of a family of controllers on the wire.
   - [Serial lines](#serial-lines)
   - [Register maps](#register-maps)
   - [Programs](#programs)
-  - [Personalities](#personalities)
+  - [Vendors](#vendors)
   - [Timing and the probe](#timing-and-the-probe)
-- [Real time](#real-time)
+  - [Real time](#real-time)
   - [A site in parts](#a-site-in-parts)
   - [Scenario tests](#scenario-tests)
   - [REST API](#rest-api)
@@ -69,7 +69,7 @@ The commands:
 | `plc-emu check FILE...` | Reads a site, or program files (`.st`, PLCopen `.xml`), and says what is wrong; runs nothing |
 | `plc-emu test SCENARIO...` | Runs scenario tests, each against its site on free ports; `--time simulated` or `--time real` runs them all so; `--report FILE` writes how it went as JSON |
 | `plc-emu probe ADDRESS` | Measures a real controller with reads only (functions 1, 2, 3, 4, 17 and 43) |
-| `plc-emu personalities [NAME]` | Lists the built-in personalities, or prints one |
+| `plc-emu vendors [NAME]` | Lists the built-in vendor hw specs, or prints one |
 | `plc-emu libraries [NAME]` | Lists the built-in libraries of function blocks, or prints one |
 | `plc-emu convert FILE` | Prints the Structured Text a PLCopen XML file converts to |
 
@@ -449,13 +449,13 @@ charge(IN := power, GAIN := 1.0 / 3600.0, LOW := 0.0, HIGH := capacity, INITIAL 
 heater(IN := temperature, ON_AT := 18.0, OFF_AT := 22.0);
 ```
 
-## Personalities
+## Vendors
 
 A personality is how a family of controllers behaves on the wire, whatever its program does. The
 built-in ones answer to their maker's name too (`schneider`, `rockwell`, `ge`, `siemens`,
 `beckhoff`, `advantech`); a site may name a file of its own, and `overrides` changes any key of one.
 
-| Personality | Words | Memory | Requests served | Connections |
+| Vendor | Words | Memory | Requests served | Connections |
 | --- | --- | --- | --- | --- |
 | `generic` | ABCD | what the map names, nothing else | at once | no limit |
 | `schneider-modicon` | CDAB | %MW, read alike by functions 3 and 4 | at the end of a MAST cycle, 8 a cycle | 32 |
@@ -470,7 +470,7 @@ built-in ones answer to their maker's name too (`schneider`, `rockwell`, `ge`, `
 The processors, whose times make a scan as long as on the real thing (see [Timing](#timing-and-the-probe)).
 \* is assumed, the rest is from the maker's data sheet or manual:
 
-| Personality | Processor | Bit | Word | Float | Overhead | Task |
+| Vendor | Processor | Bit | Word | Float | Overhead | Task |
 | --- | --- | --- | --- | --- | --- | --- |
 | `schneider-modicon` | BMX P34 2020 | 0.123 µs | 0.217 µs | 1 µs\* | 0.7 ms | MAST, periodic, 50 ms |
 | `siemens-s7` | CPU 1214C | 0.08 µs | 1.7 µs | 2.3 µs | 0.5 ms\* | OB1, cyclic |
@@ -503,7 +503,7 @@ documents its values come from, and marks with `# assumed` the values no documen
   ms per 1000 Boolean instructions).
 
 How long an answer takes, its jitter and how much longer a scan may run are not in any manual:
-they are assumptions until measured with `plc-emu probe`. `plc-emu personalities NAME` prints a
+they are assumptions until measured with `plc-emu probe`. `plc-emu vendor NAME` prints a
 personality with its references.
 
 ## Timing and the probe
@@ -844,7 +844,7 @@ parameters and request bodies are exact; responses are described, with examples.
 
 `examples/pumping` is a pump station that fills a water tank:
 
-| Device | Personality | Address | What it is |
+| Device | Vendor | Address | What it is |
 | --- | --- | --- | --- |
 | `station` | `schneider-modicon` | `127.0.0.1:5020`, unit 1 | The station controller, in Structured Text: start and stop, flow or level control, dry-run protection, emergency stop, a watchdog on the master's heartbeat, duty and standby of the pumps |
 | `flowmeter` | `generic`, strict unit id | `127.0.0.1:5021`, unit 1 | A flow meter, input registers only |
@@ -869,7 +869,7 @@ clone, `make pre-commit-install` installs the hooks of `.pre-commit-config.yaml`
 
 | Crate | What it is |
 | --- | --- |
-| `plc-emu-core` | Memory, register maps, the codec, personalities, the device |
+| `plc-emu-core` | Memory, register maps, the codec, vendors, the device |
 | `plc-emu-st` | Structured Text: the parser and the interpreter; Instruction List to Structured Text |
 | `plc-emu-plcopen` | PLCopen XML (ladder, FBD, SFC, IL, ST) to Structured Text |
 | `plc-emu-modbus` | What a device answers to a Modbus request, over TCP and RTU alike |

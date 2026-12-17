@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use plc_emu_core::{Answer, Device, EventLog, Personality, RegisterMap, Seconds};
+use plc_emu_core::{Answer, Device, EventLog, RegisterMap, Seconds, Vendor};
 use plc_emu_modbus::Endpoint;
 use plc_emu_modbus_tcp::{Options, probe, probe::Outcome, serve};
 use tokio::{net::TcpListener, sync::watch};
@@ -13,7 +13,7 @@ const MAP: &str = r#"
     level = { address = 40001, type = "uint16" }
 "#;
 
-fn device(personality: Personality) -> Arc<Device> {
+fn device(personality: Vendor) -> Arc<Device> {
     let map = RegisterMap::parse(MAP, "test", "test").unwrap();
     let events = Arc::new(EventLog::new(64));
     Arc::new(Device::new("dev", personality, &[map], &BTreeMap::new(), events).unwrap())
@@ -21,7 +21,7 @@ fn device(personality: Personality) -> Arc<Device> {
 
 #[tokio::test]
 async fn it_sees_a_controller_that_answers_between_scans() {
-    let mut personality = Personality::builtin("schneider-modicon").unwrap();
+    let mut personality = Vendor::builtin("schneider-modicon").unwrap();
     personality.scan = Seconds(0.04);
     personality.timing.per_scan = 0;
     personality.timing.scan_jitter = Seconds(0.0);
@@ -112,13 +112,13 @@ async fn it_sees_a_controller_that_answers_between_scans() {
         draft.contains("vendor_name = \"Schneider Electric\""),
         "{draft}"
     );
-    let parsed = Personality::parse(&draft).expect("the draft is a personality");
+    let parsed = Vendor::parse(&draft).expect("the draft is a personality");
     assert_eq!(parsed.timing.answer, Answer::EndOfScan);
 }
 
 #[tokio::test]
 async fn it_sees_a_strict_device_that_answers_at_once() {
-    let mut personality = Personality::default();
+    let mut personality = Vendor::default();
     personality.timing.delay = Seconds(0.004);
     personality.timing.jitter = Seconds(0.002);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -155,7 +155,7 @@ async fn it_sees_a_strict_device_that_answers_at_once() {
         draft.contains("unmapped_read = \"illegal-address\""),
         "{draft}"
     );
-    assert!(Personality::parse(&draft).is_ok(), "{draft}");
+    assert!(Vendor::parse(&draft).is_ok(), "{draft}");
 }
 
 #[tokio::test]

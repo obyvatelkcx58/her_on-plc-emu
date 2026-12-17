@@ -1,6 +1,6 @@
 # The station from rest to a flow and back, read and written through Modbus as a master would.
 # Its time is simulated, as in most scenarios here: the steps move the site's time, and half a
-# minute of the station takes a moment. setpoints, personalities and ventilation run in real time,
+# minute of the station takes a moment. setpoints, vendors and ventilation run in real time,
 # as `plc-emu run` runs the site.
 
 [scenario]
@@ -12,7 +12,16 @@ time = "simulated"
 [[step]]
 name = "at rest the station is off, its heartbeat counts and it shows the tank"
 wait = "1.5s"
-expect = ["state == 0", "running == FALSE", "flow == 0 ± 0.5", "heartbeat >= 1", "level == 50 ± 0.1", "alarms == 0", "pumpsRunning == 0", "leadPump == 1"]
+expect = [
+    "state == 0",
+    "running == FALSE",
+    "flow == 0 ± 0.5",
+    "heartbeat >= 1",
+    "level == 50 ± 0.1",
+    "alarms == 0",
+    "pumpsRunning == 0",
+    "leadPump == 1",
+]
 
 [[step]]
 name = "an order to run goes through starting"
@@ -30,12 +39,26 @@ name = "150 m3/h, as much as the town draws: the lead pump alone, at 75 %"
 world = { DEMAND = 150.0 }
 write = { flowSet = 150.0 }
 within = "8s"
-expect = ["flowCmd == 150 ± 0.1", "flow == 150 ± 1", "speedCmd == 75 ± 0.1", "pumpsRunning == 1", "level == 50 ± 3", "pumpSpeed[1] == 1110 ± 2", "pumpSpeed[2] == 0"]
+expect = [
+    "flowCmd == 150 ± 0.1",
+    "flow == 150 ± 1",
+    "speedCmd == 75 ± 0.1",
+    "pumpsRunning == 1",
+    "level == 50 ± 3",
+    "pumpSpeed[1] == 1110 ± 2",
+    "pumpSpeed[2] == 0",
+]
 
 [[step]]
 name = "its drive runs at 75 % of its rated speed"
 device = "pump-1"
-expect = ["status == 2", "run == TRUE", "speedSet == 75 ± 0.1", "speed == 1110 ± 2", "current == 42.6 ± 0.5"]
+expect = [
+    "status == 2",
+    "run == TRUE",
+    "speedSet == 75 ± 0.1",
+    "speed == 1110 ± 2",
+    "current == 42.6 ± 0.5",
+]
 
 [[step]]
 name = "the other one stands"
@@ -45,7 +68,12 @@ expect = ["status == 0", "run == FALSE", "speed == 0"]
 [[step]]
 name = "the flow meter shows it"
 device = "flowmeter"
-expect = ["flow == 150 ± 1", "velocity == 1.327 ± 0.01", "total > 0", "status == 0"]
+expect = [
+    "flow == 150 ± 1",
+    "velocity == 1.327 ± 0.01",
+    "total > 0",
+    "status == 0",
+]
 
 [[step]]
 name = "300 m3/h: both pumps, at 75 % each"
@@ -63,4 +91,10 @@ expect = ["state == 3"]
 [[step]]
 name = "and ends off, the pumps stopped; the other pump leads next time"
 within = "10s"
-expect = ["state == 0", "flowCmd == 0", "pumpsRunning == 0", "stopForced == FALSE", "leadPump == 2"]
+expect = [
+    "state == 0",
+    "flowCmd == 0",
+    "pumpsRunning == 0",
+    "stopForced == FALSE",
+    "leadPump == 2",
+]

@@ -24,7 +24,7 @@ rustc-ice-*.txt
 #.idea/
 
 # Local
-# Maps, personalities and sites of real equipment: kept out of the repository.
+# Maps, vendors hw specs and sites of real equipment: kept out of the repository.
 /private/
 .tmp/**
 .idea/**

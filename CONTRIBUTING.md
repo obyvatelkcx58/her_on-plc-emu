@@ -11,15 +11,15 @@ See:
 This repository is a PLC emulator: Modbus devices, on TCP and on serial lines, that answer as real controllers do and run their programs, in IEC 61131-3 Structured Text or Instruction List, or in ladder, function block diagram and sequential function chart from PLCopen XML, so that Modbus masters (SCADA, gateways, data collectors) can be developed and tested without the hardware.
 
 It provides:
-- `crates/plc-emu` - the `plc-emu` command: `run`, `check`, `test`, `probe`, `personalities`, `libraries`, `convert`.
+- `crates/plc-emu` - the `plc-emu` command: `run`, `check`, `test`, `probe`, `vendors`, `libraries`, `convert`.
 - `crates/plc-emu-core`, `plc-emu-st`, `plc-emu-plcopen`, `plc-emu-modbus`, `plc-emu-modbus-tcp`, `plc-emu-modbus-rtu`, `plc-emu-serial`, `plc-emu-rt` - the device, Structured Text, PLCopen XML, Modbus and its two frontends, the serial ports, and the real-time settings of the scan thread (see the crate table of `README.md`).
-- `personalities/` - the built-in personalities, one TOML file per family of controllers.
+- `vendors/` - the built-in vendors, one TOML file per family of controllers.
 - `st/` - the built-in libraries of function blocks (`lib:control`).
 - `examples/` - sites to learn from, with their scenario tests: `cargo test` runs them.
 
 ## Repository Scope
 
-- The engine only: what any user of the emulator can use. The sites, maps, personalities and libraries of one's own devices belong in the project that uses the emulator, which may take this repository as a git submodule.
+- The engine only: what any user of the emulator can use. The sites, maps, vendors and libraries of one's own devices belong in the project that uses the emulator, which may take this repository as a git submodule.
 - A built-in personality stands for a family of controllers and takes its values from its maker's documents: list them in `references` and mark `# assumed` every value they do not give.
 - `plc-emu probe` reads, never writes: function codes 1, 2, 3, 4, 17 and 43 only.
 
@@ -41,12 +41,12 @@ It provides:
 Before making changes, read:
 
 1. `README.md`, `CHANGELOG.md` and this file.
-2. The module docs (`//!`) of the files you change: the formats of sites, maps, personalities and scenarios are documented there, with examples.
+2. The module docs (`//!`) of the files you change: the formats of sites, maps, vendors and scenarios are documented there, with examples.
 3. `examples/pumping`: a site that uses every part, with its tests.
 
 ## Documentation Maintenance
 
-- `README.md` covers what the emulator does and how to use it: the commands, the formats, the personalities, the REST API and the example. Keep it in step with the code.
+- `README.md` covers what the emulator does and how to use it: the commands, the formats, the vendors, the REST API and the example. Keep it in step with the code.
 - Each format is documented once, in the module docs of the code that reads it; `README.md` shows it by example.
 - A personality says in its own file what it stands for and where its values come from (`description`, `references`, `# assumed`).
 
@@ -73,6 +73,6 @@ Before making changes, read:
 
 - `make fmt-check`, `make clippy` and `make test` pass: unit tests, doc tests and the scenarios of the examples.
 - `make check` reads the example site and its programs, `make scenarios` runs its scenario tests.
-- A personality: `plc-emu personalities NAME` prints it as it is read; a scenario shows what it changes.
+- A personality: `plc-emu vendors NAME` prints it as it is read; a scenario shows what it changes.
 - Timing and the wire: try them with a Modbus master and, where they imitate a real controller, compare with `plc-emu probe` of one.
 - `make` lists the Makefile targets, `make -n <target>` shows what a target runs.

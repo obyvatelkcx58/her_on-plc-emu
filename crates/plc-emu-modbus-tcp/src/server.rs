@@ -22,7 +22,7 @@ use std::{
 
 use plc_emu_core::{
     Device,
-    personality::{Overflow, UnitIdPolicy, UnknownUnit},
+    vendor::{Overflow, UnitIdPolicy, UnknownUnit},
 };
 use plc_emu_modbus::{Endpoint, Unit};
 use tokio::{

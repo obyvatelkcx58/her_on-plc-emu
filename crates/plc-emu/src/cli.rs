@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
-use plc_emu_core::{Personality, duration::parse_duration};
+use plc_emu_core::{Vendor, duration::parse_duration};
 use plc_emu_st::{Machine, NoHost};
 
 use crate::{
@@ -27,7 +27,7 @@ use crate::{
 #[command(
     name = "plc-emu",
     version,
-    about = "A PLC emulator: IEC 61131-3 programs, vendor personalities, Modbus TCP and RTU"
+    about = "A PLC emulator: IEC 61131-3 programs, vendor specifications, Modbus TCP and RTU"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -120,12 +120,12 @@ enum Command {
         /// controller in service, this may lock another master out for a moment.
         #[arg(long, default_value_t = 0)]
         connections: u32,
-        /// Write the draft of a personality that behaves as the probe saw to this file.
+        /// Write the draft of a vendor that behaves as the probe saw to this file.
         #[arg(long)]
         draft: Option<PathBuf>,
     },
-    /// List the built-in personalities, or print one.
-    Personalities {
+    /// List the built-in vendors, or print one.
+    Vendors {
         /// The one to print.
         name: Option<String>,
     },
@@ -297,17 +297,17 @@ async fn run(command: Command) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Personalities { name } => {
+        Command::Vendors { name } => {
             match name {
                 Some(name) => {
-                    let personality = Personality::builtin(&name)
+                    let personality = Vendor::builtin(&name)
                         .ok_or_else(|| anyhow!("{name} is not a built-in personality"))?;
                     println!("{}", toml::to_string(&personality)?);
                 }
                 None => {
-                    for name in Personality::builtins() {
-                        let personality = Personality::builtin(name).expect("built in");
-                        let aliases = Personality::aliases(name);
+                    for name in Vendor::builtins() {
+                        let personality = Vendor::builtin(name).expect("built in");
+                        let aliases = Vendor::aliases(name);
                         let also = if aliases.is_empty() {
                             String::new()
                         } else {

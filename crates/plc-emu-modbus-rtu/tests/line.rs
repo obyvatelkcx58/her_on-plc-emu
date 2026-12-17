@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use plc_emu_core::{Comm, Device, EventLog, Personality, RegisterMap, SiteTime};
+use plc_emu_core::{Comm, Device, EventLog, Vendor, RegisterMap, SiteTime};
 use plc_emu_modbus::Endpoint;
 use plc_emu_modbus_rtu::{Line, Parity, Serial};
 use plc_emu_serial::Port;
@@ -45,7 +45,7 @@ const FILL_2: &str = "02 03 02 00 c8 fd d2";
 
 /// A device with plain memory around its map, whose `fill` is `fill`.
 fn device(fill: f64) -> Device {
-    let mut personality = Personality::default();
+    let mut personality = Vendor::default();
     personality.functions.extend([7, 8]);
     personality.addressing.words = 1000;
     personality.addressing.bits = 3000;

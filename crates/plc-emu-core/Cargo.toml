@@ -1,6 +1,6 @@
 [package]
 name = "plc-emu-core"
-description = "The PLC core of the emulator: memory, codec, register maps, vendor personalities, the scan cycle"
+description = "The PLC core of the emulator: memory, codec, register maps, vendor hw specs, the scan cycle"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

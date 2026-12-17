@@ -50,6 +50,14 @@ fn flag(machine: &Machine, name: &str) -> bool {
 }
 
 #[test]
+fn basic_assertion() {
+    let source = r"
+     ASSERT(1 + 1 = 2);
+    ";
+    let _ = run(source);
+}
+
+#[test]
 fn a_body_in_instruction_list() {
     let mut m = build(
         "FUNCTION Larger : INT

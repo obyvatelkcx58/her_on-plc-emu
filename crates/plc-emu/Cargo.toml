@@ -1,6 +1,6 @@
 [package]
 name = "plc-emu"
-description = "A PLC emulator: Structured Text programs, vendor personalities, Modbus TCP and RTU"
+description = "A PLC emulator: Structured Text programs, vendor hw specs, Modbus TCP and RTU"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

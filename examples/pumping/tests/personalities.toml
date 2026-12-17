@@ -1,7 +1,7 @@
 # How each kind of controller answers what its map does not name.
 
 [scenario]
-name = "personalities"
+name = "vendors hw spec"
 site = "../site.toml"
 device = "station"
 

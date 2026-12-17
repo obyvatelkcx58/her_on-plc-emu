@@ -1,7 +1,7 @@
-//! Personalities: how a family of controllers behaves on the wire, whatever its program does.
+//! Vendors: how a family of controllers behaves on the wire, whatever its program does.
 //!
-//! A personality is a TOML file. [`Personality::default`] is the `generic` one; the files in
-//! `personalities/` are built in ([`Personality::builtin`]), and a site may name a file of its
+//! A vendor is a TOML file. [`Vendor::default`] is the `generic` one; the files in
+//! `vendors/` are built in ([`Vendor::builtin`]), and a site may name a file of its
 //! own. Every key is optional and takes the generic value when left out:
 //!
 //! ```toml
@@ -407,7 +407,7 @@ pub struct Located {
 /// How a family of controllers behaves on the wire.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Personality {
+pub struct Vendor {
     /// Its name.
     pub name: String,
     /// What it stands for, and how sure it is.
@@ -443,7 +443,7 @@ pub struct Personality {
     pub iec: BTreeMap<String, IecRule>,
 }
 
-impl Default for Personality {
+impl Default for Vendor {
     fn default() -> Self {
         let rule = |area, step, bits_per_index| IecRule {
             area,
@@ -462,7 +462,7 @@ impl Default for Personality {
             ("%IW", rule(Area::InputRegister, 1, 1)),
             ("%IX", rule(Area::DiscreteInput, 1, 8)),
         ];
-        Personality {
+        Vendor {
             name: "generic".into(),
             description: "A strict Modbus TCP server: what the map does not name does not exist."
                 .into(),
@@ -486,9 +486,9 @@ impl Default for Personality {
 
 macro_rules! builtin {
     ($($name:literal),* $(,)?) => {
-        /// The built-in personalities, by name, with their TOML.
+        /// The built-in vendors, by name, with their TOML.
         const BUILTIN: &[(&str, &str)] = &[
-            $(($name, include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../personalities/", $name, ".toml"))),)*
+            $(($name, include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendors/", $name, ".toml"))),)*
         ];
     };
 }
@@ -505,7 +505,7 @@ builtin!(
     "openplc",
 );
 
-/// Other names the built-in personalities answer to: the maker alone, or the family alone.
+/// Other names the built-in vendors answer to: the maker alone, or the family alone.
 const ALIASES: &[(&str, &str)] = &[
     ("schneider", "schneider-modicon"),
     ("schneider-electric", "schneider-modicon"),
@@ -525,8 +525,8 @@ const ALIASES: &[(&str, &str)] = &[
     ("adam", "advantech-adam"),
 ];
 
-impl Personality {
-    /// The names of the built-in personalities.
+impl Vendor {
+    /// The names of the built-in vendors.
     pub fn builtins() -> Vec<&'static str> {
         BUILTIN.iter().map(|(name, _)| *name).collect()
     }
@@ -542,38 +542,38 @@ impl Personality {
 
     /// The built-in personality named `name`, or known by that other name: `schneider` is
     /// `schneider-modicon`.
-    pub fn builtin(name: &str) -> Option<Personality> {
+    pub fn builtin(name: &str) -> Option<Vendor> {
         let folded = name.to_lowercase().replace([' ', '_'], "-");
         let name = ALIASES
             .iter()
             .find(|(alias, _)| *alias == folded)
             .map_or(folded.as_str(), |(_, of)| *of);
         let (_, text) = BUILTIN.iter().find(|(n, _)| *n == name)?;
-        Some(Personality::parse(text).unwrap_or_else(|e| panic!("personalities/{name}.toml: {e}")))
+        Some(Vendor::parse(text).unwrap_or_else(|e| panic!("vendors/{name}.toml: {e}")))
     }
 
     /// The personality a TOML text describes.
-    pub fn parse(text: &str) -> Result<Personality, String> {
-        let personality: Personality = toml::from_str(text).map_err(|e| e.to_string())?;
+    pub fn parse(text: &str) -> Result<Vendor, String> {
+        let personality: Vendor = toml::from_str(text).map_err(|e| e.to_string())?;
         personality.check()?;
         Ok(personality)
     }
 
     /// The personality `name` says: a built-in one, or the file at that path, relative to
     /// `base`.
-    pub fn named(name: &str, base: &Path) -> Result<Personality, String> {
-        if let Some(personality) = Personality::builtin(name) {
+    pub fn named(name: &str, base: &Path) -> Result<Vendor, String> {
+        if let Some(personality) = Vendor::builtin(name) {
             return Ok(personality);
         }
         let path = base.join(name);
         let text = std::fs::read_to_string(&path).map_err(|e| {
             format!(
                 "{name} is not a built-in personality ({}) and {}: {e}",
-                Personality::builtins().join(", "),
+                Vendor::builtins().join(", "),
                 path.display()
             )
         })?;
-        Personality::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+        Vendor::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     fn check(&self) -> Result<(), String> {
@@ -684,8 +684,8 @@ mod tests {
 
     #[test]
     fn builtins_parse() {
-        for name in Personality::builtins() {
-            let personality = Personality::builtin(name).unwrap();
+        for name in Vendor::builtins() {
+            let personality = Vendor::builtin(name).unwrap();
             assert_eq!(personality.name, name);
             assert!(
                 !personality.description.is_empty(),
@@ -693,22 +693,19 @@ mod tests {
             );
         }
         // The generic file is the default, spelled out.
-        assert_eq!(
-            Personality::builtin("generic").unwrap(),
-            Personality::default()
-        );
+        assert_eq!(Vendor::builtin("generic").unwrap(), Vendor::default());
     }
 
     #[test]
     fn unknown_keys_are_refused() {
-        assert!(Personality::parse("nmae = \"x\"").is_err());
-        assert!(Personality::parse("[addressing]\nunmapped_read = \"sometimes\"").is_err());
-        assert!(Personality::parse("[iec.\"%ZZ\"]\narea = \"coil\"").is_err());
+        assert!(Vendor::parse("nmae = \"x\"").is_err());
+        assert!(Vendor::parse("[addressing]\nunmapped_read = \"sometimes\"").is_err());
+        assert!(Vendor::parse("[iec.\"%ZZ\"]\narea = \"coil\"").is_err());
     }
 
     #[test]
     fn generic_addresses() {
-        let p = Personality::default();
+        let p = Vendor::default();
         let at = |a| p.locate(&a).unwrap();
         assert_eq!(
             at(address('M', Some('W'), 100, None)),
@@ -751,18 +748,15 @@ mod tests {
     #[test]
     fn family_addresses() {
         // Modicon: %MD100 is %MW100 and %MW101.
-        let modicon = Personality::builtin("schneider-modicon").unwrap();
+        let modicon = Vendor::builtin("schneider-modicon").unwrap();
+        assert_eq!(Vendor::builtin("Schneider Electric"), Some(modicon.clone()));
+        assert_eq!(Vendor::builtin("gefanuc").unwrap().name, "ge-fanuc");
         assert_eq!(
-            Personality::builtin("Schneider Electric"),
-            Some(modicon.clone())
-        );
-        assert_eq!(Personality::builtin("gefanuc").unwrap().name, "ge-fanuc");
-        assert_eq!(
-            Personality::aliases("rockwell-logix"),
+            Vendor::aliases("rockwell-logix"),
             ["rockwell", "allen-bradley", "logix"]
         );
         for (alias, of) in ALIASES {
-            assert!(Personality::builtin(alias).is_some(), "{alias} is {of}");
+            assert!(Vendor::builtin(alias).is_some(), "{alias} is {of}");
         }
         assert_eq!(
             modicon
@@ -774,7 +768,7 @@ mod tests {
         assert_eq!(modicon.byte_order, ByteOrder::CDAB);
         assert!(modicon.addressing.shared_registers);
         // OpenPLC: %MW0 is holding register 1024, %MD0 is 2048.
-        let openplc = Personality::builtin("openplc").unwrap();
+        let openplc = Vendor::builtin("openplc").unwrap();
         assert_eq!(
             openplc
                 .locate(&address('M', Some('W'), 3, None))
@@ -798,7 +792,7 @@ mod tests {
         );
         // ADAM-5510KW: the program's memory is 42001 on and its bits 02001 on; the module in
         // slot 3 has the points 00049 on and the channels 40025 on.
-        let adam = Personality::builtin("adam").unwrap();
+        let adam = Vendor::builtin("adam").unwrap();
         let at = |a| {
             let located = adam.locate(&a).unwrap();
             (located.area, located.register)
@@ -824,9 +818,9 @@ mod tests {
 
     #[test]
     fn hardware_times_a_scan() {
-        let modicon = Personality::builtin("schneider-modicon").unwrap().hardware;
+        let modicon = Vendor::builtin("schneider-modicon").unwrap().hardware;
         assert!(modicon.timed());
-        assert!(!Personality::default().hardware.timed());
+        assert!(!Vendor::default().hardware.timed());
         // 1000 instructions on bits, 500 on words and 10 in floating point, and the overhead.
         let seconds = modicon.scan_time(1000, 500, 10);
         let expected = modicon.overhead.0
@@ -835,6 +829,6 @@ mod tests {
             + 10.0 * modicon.float.0;
         assert!((seconds - expected).abs() < 1e-12);
         assert!(seconds > modicon.overhead.0);
-        assert!(Personality::parse("[hardware]\nbit = \"0.1us\"\nwatts = 3").is_err());
+        assert!(Vendor::parse("[hardware]\nbit = \"0.1us\"\nwatts = 3").is_err());
     }
 }

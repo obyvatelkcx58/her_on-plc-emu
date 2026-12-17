@@ -30,7 +30,7 @@ use anyhow::{Result, anyhow};
 use plc_emu_core::{
     Area, ByteOrder, DataType, Device, EventLog, Image, Rng, Scalar, SiteTime, Tag, TagArray,
     TagId, codec,
-    personality::{DirectAddress, Hardware},
+    vendor::{DirectAddress, Hardware},
 };
 use plc_emu_st::{
     Direct, Host, Instructions, Machine, ProgramInfo, Resolver, Trigger, Type, Unit, Value,
@@ -877,7 +877,7 @@ pub struct Station {
 }
 
 impl Station {
-    /// The scan counter its Modbus server waits on, for personalities that answer between
+    /// The scan counter its Modbus server waits on, for vendors that answer between
     /// scans.
     pub fn scans(&self) -> watch::Receiver<u64> {
         self.ticks.subscribe()

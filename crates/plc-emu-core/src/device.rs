@@ -20,10 +20,8 @@ use crate::{
     events::EventLog,
     map::{Access, Area, RegisterMap},
     memory::Memory,
-    personality::{
-        PartialValue, Personality, RangeWrite, ReadOnlyWrite, UnmappedRead, UnmappedWrite,
-    },
     time::SiteTime,
+    vendor::{PartialValue, RangeWrite, ReadOnlyWrite, UnmappedRead, UnmappedWrite, Vendor},
 };
 
 /// A tag's place in [`Device::tags`].
@@ -248,7 +246,7 @@ const OVERLAP_NOTES: usize = 10;
 #[derive(Debug)]
 pub struct Device {
     name: String,
-    personality: Personality,
+    personality: Vendor,
     tags: Vec<Tag>,
     by_name: HashMap<String, TagId>,
     by_folded_name: HashMap<String, TagId>,
@@ -269,7 +267,7 @@ impl Device {
     /// a master may do with the tags it names.
     pub fn new(
         name: &str,
-        personality: Personality,
+        personality: Vendor,
         maps: &[RegisterMap],
         access: &BTreeMap<String, Access>,
         events: Arc<EventLog>,
@@ -506,7 +504,7 @@ impl Device {
     }
 
     /// How it behaves on the wire.
-    pub fn personality(&self) -> &Personality {
+    pub fn personality(&self) -> &Vendor {
         &self.personality
     }
 
@@ -995,7 +993,7 @@ impl Image<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::personality::{Addressing, UnmappedRead};
+    use crate::vendor::{Addressing, UnmappedRead};
 
     const MAP: &str = r#"
         [map]
@@ -1015,7 +1013,7 @@ mod tests {
         fillBand = { source = "alarms", bits = "6-7" }
     "#;
 
-    fn device(personality: Personality) -> Device {
+    fn device(personality: Vendor) -> Device {
         let map = RegisterMap::parse(MAP, "test", "test").unwrap();
         Device::new(
             "dev",
@@ -1029,7 +1027,7 @@ mod tests {
 
     #[test]
     fn a_program_sees_engineering_values() {
-        let device = device(Personality::default());
+        let device = device(Vendor::default());
         let (p, fill, alarms) = (
             device.tag("flow").unwrap(),
             device.tag("fill").unwrap(),
@@ -1064,7 +1062,7 @@ mod tests {
 
     #[test]
     fn the_generic_personality_is_strict() {
-        let device = device(Personality::default());
+        let device = device(Vendor::default());
         let holding = Area::HoldingRegister;
         // A gap, a read-only value, a write-only value.
         assert_eq!(device.read(holding, 122, 1), Err(Refusal::IllegalAddress));
@@ -1097,7 +1095,7 @@ mod tests {
 
     #[test]
     fn a_controller_personality_is_plain_memory() {
-        let device = device(Personality {
+        let device = device(Vendor {
             addressing: Addressing {
                 words: 1000,
                 unmapped_read: UnmappedRead::IllegalAddress,
@@ -1106,7 +1104,7 @@ mod tests {
                 shared_registers: true,
                 ..Addressing::default()
             },
-            ..Personality::default()
+            ..Vendor::default()
         });
         let holding = Area::HoldingRegister;
         // Inside the memory a gap reads zero and takes a write; past it, nothing exists.
@@ -1129,7 +1127,7 @@ mod tests {
 
     #[test]
     fn a_mask_write_changes_the_bits_it_names() {
-        let device = device(Personality::default());
+        let device = device(Vendor::default());
         let holding = Area::HoldingRegister;
         device.write(holding, 140, &[0x0012, 0]).unwrap();
         // The example of the Modbus specification: 0x12 AND 0xF2 OR (0x25 AND NOT 0xF2).
@@ -1158,12 +1156,12 @@ mod tests {
             ready = { source = "flags", bits = 7 }
         "#;
         let map = RegisterMap::parse(BYTES, "test", "test").unwrap();
-        let personality = Personality {
+        let personality = Vendor {
             addressing: Addressing {
                 range_write: RangeWrite::IllegalValue,
                 ..Addressing::default()
             },
-            ..Personality::default()
+            ..Vendor::default()
         };
         let events = Arc::new(EventLog::new(4));
         let device = Device::new("dev", personality, &[map], &BTreeMap::new(), events).unwrap();
@@ -1211,12 +1209,12 @@ mod tests {
         "#;
         let map = RegisterMap::parse(RANGED, "test", "test").unwrap();
         let make = |range_write| {
-            let personality = Personality {
+            let personality = Vendor {
                 addressing: Addressing {
                     range_write,
                     ..Addressing::default()
                 },
-                ..Personality::default()
+                ..Vendor::default()
             };
             let events = Arc::new(EventLog::new(4));
             Device::new(
@@ -1255,12 +1253,12 @@ mod tests {
 
     #[test]
     fn half_a_value_can_be_refused() {
-        let device = device(Personality {
+        let device = device(Vendor {
             addressing: Addressing {
                 partial_value: PartialValue::IllegalAddress,
                 ..Addressing::default()
             },
-            ..Personality::default()
+            ..Vendor::default()
         });
         assert_eq!(
             device.read(Area::HoldingRegister, 121, 1),
@@ -1279,7 +1277,7 @@ mod tests {
 
     #[test]
     fn a_forced_value_stays() {
-        let device = device(Personality::default());
+        let device = device(Vendor::default());
         let set = device.tag("flowSet").unwrap();
         device.force(set, Some(42.0));
         device.image().set(set, 7.0);
@@ -1310,7 +1308,7 @@ mod tests {
         let events = Arc::new(EventLog::new(4));
         let device = Device::new(
             "dev",
-            Personality::default(),
+            Vendor::default(),
             std::slice::from_ref(&map),
             &access,
             events.clone(),
@@ -1321,7 +1319,7 @@ mod tests {
         assert!(
             Device::new(
                 "dev",
-                Personality::default(),
+                Vendor::default(),
                 std::slice::from_ref(&map),
                 &bad,
                 events.clone()
@@ -1329,7 +1327,7 @@ mod tests {
             .is_err()
         );
         let input = BTreeMap::from([("level".to_owned(), Access::ReadWrite)]);
-        assert!(Device::new("dev", Personality::default(), &[map], &input, events).is_err());
+        assert!(Device::new("dev", Vendor::default(), &[map], &input, events).is_err());
         assert_eq!(device.comm(), Comm::Normal);
         device.set_comm(Comm::Exception(4), None);
         assert_eq!(device.comm(), Comm::Exception(4));
@@ -1341,7 +1339,7 @@ mod tests {
     #[test]
     fn a_device_in_simulated_time_waits_for_the_time_to_be_moved() {
         let time = SiteTime::simulated();
-        let device = device(Personality::default()).with_time(time.clone());
+        let device = device(Vendor::default()).with_time(time.clone());
         assert_eq!(device.stats().idle(), None);
         device.stats().request();
         device.set_comm(Comm::Silent, Some(10.0));
@@ -1372,12 +1370,12 @@ mod tests {
             "test",
         )
         .unwrap();
-        let personality = Personality {
+        let personality = Vendor {
             addressing: Addressing {
                 range_write: RangeWrite::IllegalValue,
                 ..Addressing::default()
             },
-            ..Personality::default()
+            ..Vendor::default()
         };
         let events = Arc::new(EventLog::new(4));
         let device = Device::new("dev", personality, &[map], &BTreeMap::new(), events).unwrap();
@@ -1426,7 +1424,7 @@ mod tests {
         let events = Arc::new(EventLog::new(4));
         let device = Device::new(
             "dev",
-            Personality::default(),
+            Vendor::default(),
             &[map],
             &BTreeMap::new(),
             events,
@@ -1443,7 +1441,7 @@ mod tests {
             let events = Arc::new(EventLog::new(4));
             Device::new(
                 "dev",
-                Personality::default(),
+                Vendor::default(),
                 &[map],
                 &BTreeMap::new(),
                 events,
@@ -1476,7 +1474,7 @@ mod tests {
         let events = Arc::new(EventLog::new(4));
         let device = Device::new(
             "dev",
-            Personality::default(),
+            Vendor::default(),
             &[map],
             &BTreeMap::new(),
             events,

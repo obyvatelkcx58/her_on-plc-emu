@@ -8,8 +8,8 @@ use std::{
 };
 
 use plc_emu_core::{
-    Answer, Comm, Device, EventLog, Personality, RegisterMap, Seconds,
-    personality::{Overflow, UnitIdPolicy, UnknownUnit},
+    Answer, Comm, Device, EventLog, RegisterMap, Seconds, Vendor,
+    vendor::{Overflow, UnitIdPolicy, UnknownUnit},
 };
 use plc_emu_modbus::Endpoint;
 use plc_emu_modbus_tcp::serve;
@@ -34,7 +34,7 @@ const MAP: &str = r#"
     door = { address = 10003, type = "bool" }
 "#;
 
-fn device(name: &str, personality: Personality) -> Arc<Device> {
+fn device(name: &str, personality: Vendor) -> Arc<Device> {
     let map = RegisterMap::parse(MAP, "test", "test").unwrap();
     let events = Arc::new(EventLog::new(64));
     Arc::new(Device::new(name, personality, &[map], &BTreeMap::new(), events).unwrap())
@@ -54,7 +54,7 @@ async fn connect(address: SocketAddr, unit: u8) -> Context {
 
 #[tokio::test]
 async fn reads_and_writes_as_the_map_allows() {
-    let device = device("dev", Personality::default());
+    let device = device("dev", Vendor::default());
     let p = device.tag("flow").unwrap();
     device.image().set(p, -2500.5);
     device.image().set(device.tag("level").unwrap(), -3.0);
@@ -148,7 +148,7 @@ async fn reads_and_writes_as_the_map_allows() {
 
 #[tokio::test]
 async fn a_personality_says_which_functions_and_who_it_is() {
-    let mut personality = Personality::builtin("schneider-modicon").unwrap();
+    let mut personality = Vendor::builtin("schneider-modicon").unwrap();
     personality.timing = Default::default();
     let device = device("m340", personality);
     let mut client = connect(listen(vec![Endpoint::new(1, device.clone())]).await, 1).await;
@@ -199,7 +199,7 @@ async fn a_personality_says_which_functions_and_who_it_is() {
     assert_eq!(none, Err(ExceptionCode::IllegalDataAddress));
 
     // The generic one says nothing of itself, and reports its server id and that it runs.
-    let mut generic = Personality::default();
+    let mut generic = Vendor::default();
     generic.identity.server_id = 42;
     let plain = self::device("plain", generic);
     let mut client = connect(listen(vec![Endpoint::new(1, plain.clone())]).await, 1).await;
@@ -215,7 +215,7 @@ async fn a_personality_says_which_functions_and_who_it_is() {
     assert_eq!(stopped, Response::ReportServerId(42, false, Vec::new()));
 
     // GE: read exception status and the diagnostics echo.
-    let mut ge = Personality::builtin("ge-fanuc").unwrap();
+    let mut ge = Vendor::builtin("ge-fanuc").unwrap();
     ge.timing = Default::default();
     let mut client = connect(
         listen(vec![Endpoint::new(1, self::device("ge", ge))]).await,
@@ -248,8 +248,8 @@ async fn a_personality_says_which_functions_and_who_it_is() {
 #[tokio::test]
 async fn unit_ids_tell_devices_apart() {
     let (a, b) = (
-        device("a", Personality::default()),
-        device("b", Personality::default()),
+        device("a", Vendor::default()),
+        device("b", Vendor::default()),
     );
     a.image().set(a.tag("fill").unwrap(), 10.0);
     b.image().set(b.tag("fill").unwrap(), 20.0);
@@ -274,13 +274,13 @@ async fn unit_ids_tell_devices_apart() {
     assert!(silent.is_err(), "{silent:?}");
 
     // A gateway that says so, and a single device that answers to any unit id or to its own.
-    let gateway = Personality {
+    let gateway = Vendor {
         unknown_unit: UnknownUnit::GatewayTargetFailed,
-        ..Personality::default()
+        ..Vendor::default()
     };
     let address = listen(vec![
         Endpoint::new(1, device("g1", gateway)),
-        Endpoint::new(2, device("g2", Personality::default())),
+        Endpoint::new(2, device("g2", Vendor::default())),
     ])
     .await;
     let mut client = connect(address, 9).await;
@@ -289,19 +289,15 @@ async fn unit_ids_tell_devices_apart() {
         Err(ExceptionCode::GatewayTargetDevice)
     );
 
-    let address = listen(vec![Endpoint::new(
-        1,
-        device("any", Personality::default()),
-    )])
-    .await;
+    let address = listen(vec![Endpoint::new(1, device("any", Vendor::default()))]).await;
     let mut client = connect(address, 77).await;
     assert_eq!(
         client.read_holding_registers(130, 1).await.unwrap(),
         Ok(vec![0])
     );
-    let strict = Personality {
+    let strict = Vendor {
         unit_id: UnitIdPolicy::Strict,
-        ..Personality::default()
+        ..Vendor::default()
     };
     let address = listen(vec![Endpoint::new(5, device("strict", strict))]).await;
     let mut client = connect(address, 5).await;
@@ -322,7 +318,7 @@ async fn unit_ids_tell_devices_apart() {
 
 #[tokio::test]
 async fn the_connection_limit_refuses_or_drops_the_oldest() {
-    let mut personality = Personality::default();
+    let mut personality = Vendor::default();
     personality.connections.max = 2;
     let device = device("two", personality.clone());
     let address = listen(vec![Endpoint::new(1, device.clone())]).await;
@@ -362,7 +358,7 @@ async fn the_connection_limit_refuses_or_drops_the_oldest() {
 
 #[tokio::test]
 async fn a_silent_connection_is_closed_after_the_idle_timeout() {
-    let mut personality = Personality::default();
+    let mut personality = Vendor::default();
     personality.connections.idle_timeout = Seconds(0.15);
     let address = listen(vec![Endpoint::new(1, device("idle", personality))]).await;
     let mut client = connect(address, 1).await;
@@ -376,7 +372,7 @@ async fn a_silent_connection_is_closed_after_the_idle_timeout() {
 
 #[tokio::test]
 async fn communication_can_be_disturbed() {
-    let device = device("dev", Personality::default());
+    let device = device("dev", Vendor::default());
     let mut client = connect(listen(vec![Endpoint::new(1, device.clone())]).await, 1).await;
     device.set_comm(Comm::Exception(6), None);
     assert_eq!(
@@ -404,7 +400,7 @@ async fn communication_can_be_disturbed() {
 
 #[tokio::test]
 async fn an_answer_takes_the_time_the_personality_says() {
-    let mut personality = Personality::default();
+    let mut personality = Vendor::default();
     personality.timing.delay = Seconds(0.05);
     personality.timing.jitter = Seconds(0.02);
     let mut client = connect(
@@ -440,9 +436,9 @@ fn ticking(period: Duration) -> watch::Receiver<u64> {
 #[tokio::test]
 async fn requests_wait_for_the_end_of_the_scan() {
     let period = Duration::from_millis(100);
-    let mut personality = Personality {
+    let mut personality = Vendor {
         scan: Seconds(0.1),
-        ..Personality::default()
+        ..Vendor::default()
     };
     personality.timing.answer = Answer::EndOfScan;
     let device = device("scan", personality);
@@ -468,9 +464,9 @@ async fn requests_wait_for_the_end_of_the_scan() {
 
 #[tokio::test]
 async fn a_scan_serves_only_so_many_requests() {
-    let mut personality = Personality {
+    let mut personality = Vendor {
         scan: Seconds(0.1),
-        ..Personality::default()
+        ..Vendor::default()
     };
     personality.timing.answer = Answer::EndOfScan;
     personality.timing.per_scan = 2;

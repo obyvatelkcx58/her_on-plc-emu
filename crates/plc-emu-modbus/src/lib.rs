@@ -16,7 +16,7 @@ use std::{
 
 use plc_emu_core::{
     Answer, Area, Comm, Device, Refusal, Rng,
-    personality::{Identity, Limits},
+    vendor::{Identity, Limits},
 };
 use tokio::sync::watch;
 use tokio_modbus::{
@@ -35,7 +35,7 @@ pub struct Endpoint {
     pub unit_id: u8,
     /// The device.
     pub device: Arc<Device>,
-    /// Counts the device's scans, for the personalities that answer between two of them.
+    /// Counts the device's scans, for the vendors that answer between two of them.
     /// `None` when nothing scans the device: it then answers at once.
     pub scans: Option<watch::Receiver<u64>>,
 }
