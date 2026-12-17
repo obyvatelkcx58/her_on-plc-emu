@@ -71,6 +71,19 @@ impl<'a> Names<'a> {
         })
     }
 
+    /// What a function block or a class extends, the first one first, and itself.
+    pub fn line(&self, class: &'a Pou) -> Vec<&'a Pou> {
+        let mut line = vec![class];
+        while let Some((base, _)) = line[line.len() - 1].extends.first()
+            && let Some(base) = self.pou(base)
+            && line.len() < DEPTH_LIMIT
+        {
+            line.push(base);
+        }
+        line.reverse();
+        line
+    }
+
     /// What `find` finds in a class, or in what it extends.
     fn inherited<T>(
         &self,

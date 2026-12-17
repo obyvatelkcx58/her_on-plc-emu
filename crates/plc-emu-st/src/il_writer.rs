@@ -5,18 +5,16 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     fmt,
 };
 
 use crate::{
     Pos,
-    ast::{
-        Arg, BinOp, CaseLabel, Expr, Pou, PouKind, Stmt, TypeRef, UnOp, Unit, VarBlock, VarClass,
-        VarDecl,
-    },
+    ast::{Arg, BinOp, CaseLabel, Expr, Pou, PouKind, Stmt, TypeRef, UnOp, Unit, VarClass},
     builtins::{Builtin, StdFb},
     il,
+    names::{self, Names},
     value::{Type, Value},
     visitor::Visitor,
 };
@@ -61,9 +59,9 @@ impl fmt::Display for Item {
     }
 }
 
-/// A parameter of a call: its text, up to its value when that has to be worked out, and the
-/// instructions that do it.
-type Param = (String, Vec<Item>);
+/// The parameters of a call: whether it names them, and the text of each, up to its value when
+/// that has to be worked out, with the instructions that do it.
+type Params = (bool, Vec<(String, Vec<Item>)>);
 
 /// What a visit comes to, or why the body stays Structured Text.
 type Done<T = ()> = Result<T, String>;
@@ -82,11 +80,9 @@ pub struct Body {
 /// Goes through the tree of one body and writes its instructions.
 #[derive(Debug)]
 pub struct IlWriter<'a> {
-    unit: &'a Unit,
+    names: Names<'a>,
     /// The words of the file as it spells them, by their places.
     spelled: &'a BTreeMap<Pos, String>,
-    /// The variables the body sees, and whether each is a constant.
-    vars: HashMap<&'a str, (&'a VarDecl, bool)>,
     items: Vec<Item>,
     /// How many statements with labels there are so far: each has its number in them.
     number: usize,
@@ -98,25 +94,24 @@ pub struct IlWriter<'a> {
 }
 
 impl<'a> IlWriter<'a> {
-    /// A writer for a body of `pou`, in the file `unit`; `outer` is the variables of the block
-    /// a method is of.
+    /// A writer for a body of `pou`, in the file `unit`; `class` is the function block or the
+    /// class a method is of.
     pub fn new(
         unit: &'a Unit,
         spelled: &'a BTreeMap<Pos, String>,
         pou: &'a Pou,
-        outer: &'a [VarBlock],
+        class: Option<&'a Pou>,
     ) -> IlWriter<'a> {
-        let mut vars = HashMap::new();
-        for block in pou.blocks.iter().chain(outer).chain(&unit.globals) {
-            for var in &block.vars {
-                vars.entry(var.name.as_str())
-                    .or_insert((var, block.constant));
-            }
-        }
-        IlWriter {
+        let names = Names {
             unit,
+            scope: &pou.scope,
+            result: pou.ret.as_ref().map(|ty| (pou.name.as_str(), ty)),
+            own: &pou.blocks,
+            class,
+        };
+        IlWriter {
+            names,
             spelled,
-            vars,
             items: Vec::new(),
             number: 0,
             loops: Vec::new(),
@@ -186,15 +181,13 @@ impl<'a> IlWriter<'a> {
         done.map(|()| apart)
     }
 
-    /// A call: its parameters on its line when they fit there, else one a line.
-    fn calling(&mut self, open: String, params: Vec<Param>) {
-        if params.iter().all(|(_, worked)| worked.is_empty()) {
+    /// A call: its operands on its line, its parameters with names one a line.
+    fn calling(&mut self, open: String, (named, params): Params) {
+        if !named && params.iter().all(|(_, worked)| worked.is_empty()) {
             let texts: Vec<&str> = params.iter().map(|(text, _)| text.as_str()).collect();
             let line = format!("{open}{})", texts.join(", "));
-            if line.len() <= 100 {
-                self.items.push(Item::Code(0, line));
-                return;
-            }
+            self.items.push(Item::Code(0, line));
+            return;
         }
         self.items.push(Item::Code(0, open));
         let count = params.len();
@@ -241,11 +234,12 @@ impl<'a> IlWriter<'a> {
     /// A call of a function block or a method.
     fn cal(&mut self, op: &str, callee: &Expr, args: &[Arg]) -> Done {
         let target = self.text(callee);
-        if args.is_empty() {
+        let base = matches!(callee, Expr::Name(name, _) if name == "SUPER");
+        if args.is_empty() && !base {
             self.op(op, &target);
             return Ok(());
         }
-        let params = self.params(args, &[])?;
+        let params = self.params(callee, args)?;
         self.calling(format!("{op:<6} {target}("), params);
         Ok(())
     }
@@ -253,8 +247,11 @@ impl<'a> IlWriter<'a> {
     /// Whether `callee` is a function block or a method, not a function.
     fn is_block(&self, callee: &Expr) -> bool {
         match callee {
-            Expr::Name(name, _) => self.vars.contains_key(name.as_str()),
-            Expr::Member(..) | Expr::Index(..) | Expr::Deref(..) => true,
+            Expr::Name(name, _) => name == "SUPER" || self.names.var(name).is_some(),
+            Expr::Member(..) => {
+                !{ self.names.called(callee) }.is_some_and(|pou| pou.kind == PouKind::Function)
+            }
+            Expr::Index(..) | Expr::Deref(..) => true,
             _ => false,
         }
     }
@@ -265,9 +262,7 @@ impl<'a> IlWriter<'a> {
         let (Expr::Name(name, _), [arg]) = (callee, args) else {
             return None;
         };
-        let TypeRef::Named(ty, _) = &self.vars.get(name.as_str())?.0.ty else {
-            return None;
-        };
+        let ty = names::named(&self.names.var(name)?.0.ty)?;
         let (input, value) = (arg.name.as_ref()?, arg.value.as_ref()?);
         let takes = { StdFb::lookup(ty)?.fields().iter() }
             .any(|field| field.name == input && field.class == VarClass::Input);
@@ -329,7 +324,7 @@ impl<'a> IlWriter<'a> {
             ));
         };
         let mut name = name.to_owned();
-        while self.vars.contains_key(name.to_uppercase().as_str()) {
+        while self.names.var(&name.to_uppercase()).is_some() {
             name.push('_');
         }
         self.temps.push((name.clone(), ty));
@@ -360,10 +355,16 @@ impl<'a> IlWriter<'a> {
         Ok(())
     }
 
-    /// The parameters of a call. `names` has the names of those that the call gives by their
-    /// order, and whether each is an output.
-    fn params(&mut self, args: &[Arg], names: &[(String, bool)]) -> Done<Vec<Param>> {
+    /// The parameters of a call. Those it gives by their order have names as well when one of
+    /// them has to be worked out: operands stand alone.
+    fn params(&mut self, callee: &Expr, args: &[Arg]) -> Done<Params> {
         let mut params = Vec::with_capacity(args.len());
+        let operands = { args.iter() }.all(|arg| arg.value.as_ref().is_some_and(is_operand));
+        let by_name = args.iter().any(|arg| arg.name.is_some());
+        let names = match by_name || operands {
+            true => Vec::new(),
+            false => self.parameters(callee, args.len()),
+        };
         for (at, arg) in args.iter().enumerate() {
             let (name, output) = match (&arg.name, names.get(at)) {
                 (Some(name), _) => (self.word(name, arg.pos), arg.output),
@@ -384,23 +385,33 @@ impl<'a> IlWriter<'a> {
                 None => (head.trim_end().to_owned(), Vec::new()),
             });
         }
-        Ok(params)
+        Ok((by_name || !names.is_empty(), params))
     }
 
-    /// The names of the first `count` parameters of a function, and whether each is an output;
-    /// none when they are not known here.
-    fn parameters(&self, name: &str, count: usize) -> Vec<(String, bool)> {
-        let Some(function) = self.declared_function(name) else {
-            return standard(name, count);
+    /// The names of the first `count` parameters of what `callee` calls, and whether each is an
+    /// output; none when they are not known here.
+    fn parameters(&self, callee: &Expr, count: usize) -> Vec<(String, bool)> {
+        let is_output = |class| match class {
+            VarClass::Input | VarClass::InOut => Some(false),
+            VarClass::Output => Some(true),
+            _ => None,
         };
         let mut names = Vec::new();
-        for block in &function.blocks {
-            let output = match block.class {
-                VarClass::Input | VarClass::InOut => false,
-                VarClass::Output => true,
-                _ => continue,
-            };
-            names.extend(block.vars.iter().map(|var| (var.label.clone(), output)));
+        if let Some(pou) = self.names.called(callee) {
+            for pou in self.names.line(pou) {
+                for block in &pou.blocks {
+                    let Some(output) = is_output(block.class) else {
+                        continue;
+                    };
+                    names.extend(block.vars.iter().map(|var| (var.label.clone(), output)));
+                }
+            }
+        } else if let Some(ty) = self.names.type_of(callee) {
+            let block = names::named(&ty).and_then(StdFb::lookup);
+            let fields = block.map_or(&[][..], StdFb::fields).iter();
+            names.extend(fields.filter_map(|f| Some((f.name.to_owned(), is_output(f.class)?))));
+        } else if let Expr::Name(name, _) = callee {
+            return standard(name, count);
         }
         names.truncate(count);
         if names.len() < count {
@@ -431,25 +442,20 @@ impl<'a> IlWriter<'a> {
             .map_or_else(|| name.to_owned(), String::clone)
     }
 
-    fn declared_function(&self, name: &str) -> Option<&'a Pou> {
-        { self.unit.pous.iter() }.find(|pou| pou.kind == PouKind::Function && pou.name == name)
-    }
-
     /// The type of the value of `expr`, where the file says it and it has a name.
     fn type_of(&self, expr: &Expr) -> Option<String> {
-        let named = |ty: &TypeRef| match ty {
-            TypeRef::Named(ty, pos) => Some(self.word(ty, *pos)),
-            _ => None,
-        };
+        if let Some(ty) = self.names.type_of(expr) {
+            let pos = match &ty {
+                TypeRef::Named(_, pos) => *pos,
+                _ => Pos::default(),
+            };
+            return names::named(&ty).map(|name| self.word(name, pos));
+        }
         match expr {
-            Expr::Name(name, _) => named(&self.vars.get(name.as_str())?.0.ty),
             Expr::Call(callee, ..) => {
                 let Expr::Name(name, _) = &**callee else {
                     return None;
                 };
-                if let Some(function) = self.declared_function(name) {
-                    return named(function.ret.as_ref()?);
-                }
                 let (_, to) = name.rsplit_once("_TO_")?;
                 Type::elementary(to).map(|_| to.to_owned())
             }
@@ -480,7 +486,7 @@ impl<'a> IlWriter<'a> {
     fn is_constant(&self, expr: &Expr) -> bool {
         match expr {
             Expr::Lit(..) | Expr::Typed(..) | Expr::EnumValue(..) => true,
-            Expr::Name(name, _) => { self.vars.get(name.as_str()) }.is_some_and(|var| var.1),
+            Expr::Name(name, _) => self.names.var(name).is_some_and(|(_, constant)| constant),
             _ => false,
         }
     }
@@ -510,7 +516,7 @@ impl<'a> IlWriter<'a> {
                     || name.starts_with("TO_")
                     || Builtin::lookup(name).is_some_and(Builtin::is_pure);
                 standard
-                    && self.declared_function(name).is_none()
+                    && self.names.pou(name).is_none()
                     && args.iter().all(|arg| {
                         !arg.output && arg.value.as_ref().is_some_and(|value| self.is_pure(value))
                     })
@@ -547,8 +553,10 @@ impl Visitor for IlWriter<'_> {
         Err("IL has no instruction for REF=".into())
     }
 
-    fn visit_attempt(&mut self, _: &Expr, _: &Expr, _: Pos) -> Done {
-        Err("IL has no instruction for ?=".into())
+    fn visit_attempt(&mut self, target: &Expr, value: &Expr, _: Pos) -> Done {
+        self.visit_expr(value)?;
+        self.op("ST?", &self.text(target));
+        Ok(())
     }
 
     /// A call for what it does. A function is called as it is for its value: the result that
@@ -766,7 +774,7 @@ impl Visitor for IlWriter<'_> {
                 value: Some(value.clone()),
                 pos: expr.pos(),
             });
-            let params = self.params(&args, &standard("EXPT", 2))?;
+            let params = self.params(&Expr::Name("EXPT".into(), expr.pos()), &args)?;
             self.calling("EXPT(".into(), params);
             return Ok(());
         }
@@ -774,14 +782,17 @@ impl Visitor for IlWriter<'_> {
         self.apply(op, right)
     }
 
-    /// A call of a function for its value.
+    /// A call of a function or a method for its value.
     fn visit_call(&mut self, expr: &Expr, callee: &Expr, args: &[Arg]) -> Done {
-        let Expr::Name(upper, pos) = callee else {
-            let why = "IL calls no method, nor a function of a namespace, for its value";
-            self.fragment(expr, why);
+        if !is_operand(callee) {
+            self.fragment(expr, "IL calls no method of what a call gives");
             return Ok(());
+        }
+        let name = self.text(callee);
+        let upper = match callee {
+            Expr::Name(upper, _) => upper.as_str(),
+            _ => "",
         };
-        let name = self.word(upper, *pos);
         let values: Vec<&Expr> = args.iter().filter_map(|arg| arg.value.as_ref()).collect();
         let positional = args.iter().all(|arg| arg.name.is_none());
         // ADD(IN1 := a, IN2 := b) is a + b too.
@@ -809,11 +820,7 @@ impl Visitor for IlWriter<'_> {
                 self.op(&name, &rest.join(", "));
             }
             _ => {
-                let names = match positional {
-                    true => self.parameters(upper, args.len()),
-                    false => Vec::new(),
-                };
-                let params = self.params(args, &names)?;
+                let params = self.params(callee, args)?;
                 self.calling(format!("{name}("), params);
             }
         }

@@ -19,22 +19,22 @@
 //! An expression is worked out in the current result, with parentheses where its order needs
 //! them. `IF`, `CASE` and the loops become jumps to labels, `EXIT` and `CONTINUE` too; a `FOR`
 //! keeps its end and its step in variables of its own, unless they are constants. A function
-//! block is called with `CAL`, or by its input (`CU counter`); a function with its operands, or
-//! with named parameters when one of them has to be worked out first.
+//! block is called with `CAL`, or by its input (`CU counter`); a function or a method with its
+//! operands, or with named parameters, one a line, when one of them has to be worked out first.
 //!
 //! The IL does what the body did, and is no copy of its text: the comments inside the body are
 //! left out, and its literals are written anew, `16#FF` as `255`.
 //!
-//! What IL has no instruction for stays Structured Text, with a warning: a body with `REF=` or
-//! `?=` as it is, and the call of a method, or of a function of a namespace, for its value as the
-//! operand of an `LD`, which the emulator reads and other tools may not. So does a body whose IL
-//! would not read back, or would not build where the Structured Text does.
+//! What IL has no instruction for stays Structured Text, with a warning: a body with `REF=` as it
+//! is, and a part of what a call gives (`f(x).y`) as the operand of an `LD`, which the emulator
+//! reads and other tools may not. So does a body whose IL would not read back, or would not build
+//! where the Structured Text does.
 
 use std::collections::BTreeMap;
 
 use crate::{
     Error, Pos,
-    ast::{Language, Pou, Unit, VarBlock},
+    ast::{Language, Pou, Unit},
     il_writer::{Body, IlWriter},
     lexer::{self, Tok},
     machine::{Machine, NoHost},
@@ -55,13 +55,13 @@ pub fn convert(source: &str, file: &str) -> Result<Conversion, Error> {
     let unit = parse(source, file)?;
     let spelled = spelling(source, file)?;
     let builds = build(&unit).is_ok();
-    let mut bodies: Vec<(&Pou, &[VarBlock])> = Vec::new();
+    let mut bodies: Vec<(&Pou, Option<&Pou>)> = Vec::new();
     for pou in &unit.pous {
-        bodies.push((pou, &[]));
-        bodies.extend(pou.methods.iter().map(|method| (method, &pou.blocks[..])));
+        bodies.push((pou, None));
+        bodies.extend(pou.methods.iter().map(|method| (method, Some(pou))));
     }
     let (mut edits, mut warnings) = (Vec::new(), Vec::new());
-    for (pou, outer) in bodies {
+    for (pou, class) in bodies {
         let mut warn = |pos: Pos, what: String| {
             warnings.push(format!("{file}:{}:{}: {what}", pos.line, pos.col));
         };
@@ -73,7 +73,7 @@ pub fn convert(source: &str, file: &str) -> Result<Conversion, Error> {
             continue;
         }
         let done = edits.len();
-        let body = IlWriter::new(&unit, &spelled, pou, outer).body(&pou.body);
+        let body = IlWriter::new(&unit, &spelled, pou, class).body(&pou.body);
         let converted = body.and_then(|body| {
             edits.extend(in_place(source, pou, &body));
             let il = parse(&apply(source, &edits), file)
