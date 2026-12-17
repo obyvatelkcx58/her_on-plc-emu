@@ -6,10 +6,16 @@ use crate::{Direct, Pos, value::Value};
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeRef {
     /// A type by name: elementary (`INT`), or declared (a structure, an enumeration, a function
-    /// block).
+    /// block, a class, an interface); one of a namespace may be named in full, `PLANT.MOTOR`.
     Named(String, Pos),
     /// `ARRAY[low..high, ...] OF type`.
     Array(Vec<(Expr, Expr)>, Box<TypeRef>),
+    /// `ARRAY[*, ...] OF type`: of so many dimensions, whatever their bounds.
+    Open(usize, Box<TypeRef>),
+    /// `REF_TO type` and `POINTER TO type`.
+    Ref(Box<TypeRef>),
+    /// `REFERENCE TO type`: the variable is used as the one it refers to.
+    Alias(Box<TypeRef>),
 }
 
 /// An initial value.
@@ -44,9 +50,32 @@ pub struct VarDecl {
     /// Its initial value.
     pub init: Option<Init>,
     /// `AT %MW100`: where it is located.
-    pub at: Option<Direct>,
+    pub at: Option<At>,
     /// Where it is declared.
     pub pos: Pos,
+}
+
+/// Where a variable is located.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum At {
+    /// `AT %MW100`.
+    Direct(Direct),
+    /// `AT %M*`: in this area, at the address that `VAR_CONFIG` gives.
+    Open(char),
+}
+
+/// Who may reach a variable or a method from outside its function block or class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Access {
+    /// Anyone: `PUBLIC`, or nothing said.
+    #[default]
+    Public,
+    /// `PROTECTED`: the blocks and classes that extend it.
+    Protected,
+    /// `PRIVATE`: nobody.
+    Private,
+    /// `INTERNAL`: what is in the same namespace.
+    Internal,
 }
 
 /// What kind of variable a block declares.
@@ -77,6 +106,8 @@ pub struct VarBlock {
     pub constant: bool,
     /// `RETAIN` or `PERSISTENT`: its variables keep their values through a warm restart.
     pub retain: bool,
+    /// `PRIVATE` and the like.
+    pub access: Access,
     /// Its variables.
     pub vars: Vec<VarDecl>,
 }
@@ -90,18 +121,36 @@ pub enum PouKind {
     FunctionBlock,
     /// `FUNCTION`.
     Function,
+    /// `CLASS`: a function block without statements of its own.
+    Class,
+    /// `INTERFACE`: methods without statements.
+    Interface,
+    /// `METHOD` of a function block, a class or an interface.
+    Method,
 }
 
-/// A program, a function block or a function.
+/// A name of a function block, a class or an interface, and where it stands.
+pub type Named = (String, Pos);
+
+/// The names a declaration sees besides those of its own.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Scope {
+    /// The namespace it is in, such as `PLANT.PUMPS`; empty outside of any.
+    pub namespace: String,
+    /// `USING`: the namespaces whose names it uses as its own.
+    pub using: Vec<Named>,
+}
+
+/// A program, a function block, a function, a class, an interface or a method.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pou {
     /// What it is.
     pub kind: PouKind,
-    /// Its name.
+    /// Its name, after that of its namespace: `PLANT.MOTOR`.
     pub name: String,
     /// Its name as the source spells it.
     pub label: String,
-    /// A function's result type.
+    /// The type of the result of a function or a method, if it has one.
     pub ret: Option<TypeRef>,
     /// Its variables.
     pub blocks: Vec<VarBlock>,
@@ -109,38 +158,46 @@ pub struct Pou {
     pub body: Vec<Stmt>,
     /// Where it is declared.
     pub pos: Pos,
+    /// The names it sees.
+    pub scope: Scope,
+    /// `EXTENDS`: one function block or class; an interface may extend several.
+    pub extends: Vec<Named>,
+    /// `IMPLEMENTS`: its interfaces.
+    pub implements: Vec<Named>,
+    /// Its methods.
+    pub methods: Vec<Pou>,
+    /// Who may call a method.
+    pub access: Access,
+    /// `FINAL`: nothing extends it, or overrides it.
+    pub is_final: bool,
+    /// `ABSTRACT`: made to be extended, or overridden.
+    pub is_abstract: bool,
+    /// `OVERRIDE`: the method takes the place of one of the block or class extended.
+    pub is_override: bool,
 }
 
 /// A declared type.
 #[derive(Debug, Clone, PartialEq)]
-pub enum TypeDecl {
-    /// `name : STRUCT ... END_STRUCT;`
-    Struct {
-        /// Its name.
-        name: String,
-        /// Its fields.
-        fields: Vec<VarDecl>,
-        /// Where it is declared.
-        pos: Pos,
-    },
-    /// `name : (A, B := 5, C);`
-    Enum {
-        /// Its name.
-        name: String,
-        /// Its values, each with the number it is given, if any.
-        values: Vec<(String, Option<Expr>)>,
-        /// Where it is declared.
-        pos: Pos,
-    },
-    /// `name : type;`
-    Alias {
-        /// Its name.
-        name: String,
-        /// What it stands for.
-        ty: TypeRef,
-        /// Where it is declared.
-        pos: Pos,
-    },
+pub struct TypeDecl {
+    /// Its name, after that of its namespace.
+    pub name: String,
+    /// What it is.
+    pub kind: TypeKind,
+    /// Where it is declared.
+    pub pos: Pos,
+    /// The names it sees.
+    pub scope: Scope,
+}
+
+/// What a declared type is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeKind {
+    /// `STRUCT ... END_STRUCT`: its fields.
+    Struct(Vec<VarDecl>),
+    /// `(A, B := 5, C)`: its values, each with the number it is given, if any.
+    Enum(Vec<(String, Option<Expr>)>),
+    /// Another name for a type.
+    Alias(TypeRef),
 }
 
 /// `TASK name(SINGLE := Start, INTERVAL := T#20ms, PRIORITY := 1);` of a configuration.
@@ -156,7 +213,7 @@ pub struct Task {
     pub single: Option<Expr>,
 }
 
-/// `PROGRAM instance WITH task : type;` of a configuration.
+/// `PROGRAM instance WITH task : type(input := x, output => y);` of a configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Instance {
     /// The instance's name.
@@ -165,6 +222,39 @@ pub struct Instance {
     pub task: Option<String>,
     /// The program it is an instance of.
     pub program: String,
+    /// What its inputs take before each run, and its outputs go to after it.
+    pub args: Vec<Arg>,
+    /// Where it is declared.
+    pub pos: Pos,
+}
+
+/// `name : path : type READ_WRITE;` of `VAR_ACCESS`: a name for a variable wherever it is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccessPath {
+    /// The name, as the source spells it.
+    pub label: String,
+    /// The way to the variable: `Res0.main.pump.speed`, `Res0.%QX0.1`.
+    pub path: Expr,
+    /// The type it is declared with.
+    pub ty: TypeRef,
+    /// `READ_WRITE`; `READ_ONLY` is the default.
+    pub writable: bool,
+    /// Where it is declared.
+    pub pos: Pos,
+}
+
+/// `path AT %QX0.1 : type := value;` of `VAR_CONFIG`: the address or the initial value of one
+/// variable of one instance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Setting {
+    /// The way to the variable: `Res0.main.pump.speed`.
+    pub path: Expr,
+    /// Its address, when it is declared without one (`AT %Q*`).
+    pub at: Option<Direct>,
+    /// The type it is declared with, if it says.
+    pub ty: Option<TypeRef>,
+    /// Its initial value.
+    pub init: Option<Init>,
     /// Where it is declared.
     pub pos: Pos,
 }
@@ -178,12 +268,18 @@ pub struct Unit {
     pub types: Vec<TypeDecl>,
     /// Its `VAR_GLOBAL` blocks.
     pub globals: Vec<VarBlock>,
-    /// Its programs, function blocks and functions.
+    /// Its programs, function blocks, functions, classes and interfaces.
     pub pous: Vec<Pou>,
+    /// The names of its configurations and their resources: a path may begin with them.
+    pub resources: Vec<String>,
     /// The tasks of its configuration.
     pub tasks: Vec<Task>,
     /// The program instances of its configuration.
     pub instances: Vec<Instance>,
+    /// `VAR_ACCESS` of its configuration.
+    pub access: Vec<AccessPath>,
+    /// `VAR_CONFIG` of its configuration.
+    pub settings: Vec<Setting>,
 }
 
 /// A one-operand operator.
@@ -266,15 +362,18 @@ pub enum Expr {
     Member(Box<Expr>, String, Pos),
     /// `Mode#RUN`: a value of an enumeration, named with its type.
     EnumValue(String, String, Pos),
-    /// `base.3`: one bit of an integer.
-    Bit(Box<Expr>, u8, Pos),
+    /// `base.3`, `base.%X3`, `base.%B1`: a part of an integer, so many bits wide, the first such
+    /// part being 0.
+    Part(Box<Expr>, u8, u8, Pos),
     /// `base[i, j]`
     Index(Box<Expr>, Vec<Expr>, Pos),
+    /// `base^`: what a reference refers to.
+    Deref(Box<Expr>, Pos),
     /// `-x`, `NOT x`
     Unary(UnOp, Box<Expr>, Pos),
     /// `a + b`
     Binary(BinOp, Box<Expr>, Box<Expr>, Pos),
-    /// `callee(args)`: a function, or a function block instance.
+    /// `callee(args)`: a function, a function block instance or a method.
     Call(Box<Expr>, Vec<Arg>, Pos),
 }
 
@@ -287,8 +386,9 @@ impl Expr {
             | Expr::Direct(_, pos)
             | Expr::Member(_, _, pos)
             | Expr::EnumValue(_, _, pos)
-            | Expr::Bit(_, _, pos)
+            | Expr::Part(_, _, _, pos)
             | Expr::Index(_, _, pos)
+            | Expr::Deref(_, pos)
             | Expr::Unary(_, _, pos)
             | Expr::Binary(_, _, _, pos)
             | Expr::Call(_, _, pos) => *pos,
@@ -323,6 +423,10 @@ pub enum CaseLabel {
 pub enum Stmt {
     /// `place := value;`
     Assign(Expr, Expr, Pos),
+    /// `reference REF= variable;`
+    Refer(Expr, Expr, Pos),
+    /// `reference ?= other;`: `NULL` when what the other refers to is of another type.
+    Attempt(Expr, Expr, Pos),
     /// `callee(args);`: the expression is an [`Expr::Call`].
     Call(Expr, Pos),
     /// `IF`: the arms with their conditions, then the `ELSE` statements.

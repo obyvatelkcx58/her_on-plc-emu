@@ -22,8 +22,14 @@ pub enum Tok {
     Typed(String),
     /// A direct address: `%MW100`, `%QX0.3`.
     Direct(Direct),
+    /// An address in an area, left open: `%I*`, `%QX*`.
+    OpenDirect(char),
+    /// A part of an integer, after a dot: `%X3`, `%B1`, `%W0`: how many bits, and which part.
+    Part(u8, u8),
     /// `:=`
     Assign,
+    /// `?=`
+    Attempt,
     /// `=>`
     Arrow,
     /// `;`
@@ -68,9 +74,14 @@ pub enum Tok {
     Ge,
     /// `&`
     Amp,
+    /// `^`
+    Caret,
     /// The end of the source.
     Eof,
 }
+
+/// The sizes of the parts of an integer, as `%X3` and `%B1` name them, with their bits.
+const PARTS: [(char, u8); 4] = [('X', 1), ('B', 8), ('W', 16), ('D', 32)];
 
 impl Tok {
     /// How a message names the token.
@@ -84,7 +95,13 @@ impl Tok {
             Tok::Date(value) => value.to_string(),
             Tok::Typed(name) => format!("{name}#"),
             Tok::Direct(direct) => direct.to_string(),
+            Tok::OpenDirect(location) => format!("%{location}*"),
+            Tok::Part(bits, index) => {
+                let size = PARTS.iter().find(|(_, known)| known == bits);
+                format!("%{}{index}", size.map_or('X', |(size, _)| *size))
+            }
             Tok::Assign => ":=".into(),
+            Tok::Attempt => "?=".into(),
             Tok::Arrow => "=>".into(),
             Tok::Semi => ";".into(),
             Tok::Colon => ":".into(),
@@ -107,6 +124,7 @@ impl Tok {
             Tok::Gt => ">".into(),
             Tok::Ge => ">=".into(),
             Tok::Amp => "&".into(),
+            Tok::Caret => "^".into(),
             Tok::Eof => "the end of the file".into(),
         }
     }
@@ -354,8 +372,20 @@ impl Lexer<'_> {
         }
     }
 
-    /// A direct address after `%`: `MW100`, `QX0.3`, `M5`.
+    /// What comes after `%`: a direct address, `MW100`, `QX0.3`, `M5`, or one left open, `I*`; or
+    /// a part of an integer, `X3`, `B1`.
     fn direct(&mut self, pos: Pos) -> Result<Tok, Error> {
+        let size = self.peek(0).map(|c| c.to_ascii_uppercase());
+        if let Some((_, bits)) = PARTS.iter().find(|(known, _)| Some(*known) == size)
+            && self.peek(1).is_some_and(|c| c.is_ascii_digit())
+        {
+            self.bump();
+            let index = self.take_while(|c| c.is_ascii_digit());
+            return index
+                .parse()
+                .map(|index| Tok::Part(*bits, index))
+                .map_err(|_| self.error(pos, format!("no integer has a part number {index}")));
+        }
         let bad = |lexer: &Lexer| {
             lexer.error(
                 pos,
@@ -373,6 +403,10 @@ impl Lexer<'_> {
             .filter(|c| matches!(c, 'X' | 'B' | 'W' | 'D' | 'L'));
         if size.is_some() {
             self.bump();
+        }
+        if self.peek(0) == Some('*') {
+            self.bump();
+            return Ok(Tok::OpenDirect(location));
         }
         let index = self.take_while(|c| c.is_ascii_digit());
         let index = index.parse().map_err(|_| bad(self))?;
@@ -467,6 +501,11 @@ impl Lexer<'_> {
             '-' => Tok::Minus,
             '/' => Tok::Slash,
             '&' => Tok::Amp,
+            '^' => Tok::Caret,
+            '?' if self.peek(0) == Some('=') => {
+                self.bump();
+                Tok::Attempt
+            }
             other => return Err(self.error(pos, format!("unexpected character {other:?}"))),
         };
         Ok((tok, pos))
@@ -659,6 +698,27 @@ mod tests {
                 direct('I', Some('W'), 7, None)
             ]
         );
+        assert_eq!(
+            lex("%I* %qx* w.%X3 w.%b1 p^.x a ?= b"),
+            [
+                Tok::OpenDirect('I'),
+                Tok::OpenDirect('Q'),
+                Tok::Word("W".into()),
+                Tok::Dot,
+                Tok::Part(1, 3),
+                Tok::Word("W".into()),
+                Tok::Dot,
+                Tok::Part(8, 1),
+                Tok::Word("P".into()),
+                Tok::Caret,
+                Tok::Dot,
+                Tok::Word("X".into()),
+                Tok::Word("A".into()),
+                Tok::Attempt,
+                Tok::Word("B".into())
+            ]
+        );
+        assert!(tokens("w.%X999", "t").is_err());
         let toks = tokens("a\n  b", "t").unwrap();
         assert_eq!(toks[1].1, Pos { line: 2, col: 3 });
         let error = tokens("a\n  ?", "prog.st").unwrap_err();

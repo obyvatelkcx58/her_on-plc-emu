@@ -31,6 +31,10 @@ pub enum StdFb {
     Sr,
     /// `RS`: reset dominant latch.
     Rs,
+    /// `RTC`: a clock, set to `PDT` when `IN` comes on.
+    Rtc,
+    /// `SEMA`: a semaphore that one of several claims.
+    Sema,
 }
 
 /// A variable of a standard function block.
@@ -100,6 +104,20 @@ static RS: [Field; 3] = [
     field("R1", Type::Bool, Input),
     field("Q1", Type::Bool, Output),
 ];
+static RTC: [Field; 6] = [
+    field("IN", Type::Bool, Input),
+    field("PDT", Type::Dt, Input),
+    field("Q", Type::Bool, Output),
+    field("CDT", Type::Dt, Output),
+    field("OFFSET", Type::Time, Local),
+    field("M", Type::Bool, Local),
+];
+static SEMA: [Field; 4] = [
+    field("CLAIM", Type::Bool, Input),
+    field("RELEASE", Type::Bool, Input),
+    field("BUSY", Type::Bool, Output),
+    field("X", Type::Bool, Local),
+];
 
 impl StdFb {
     /// The standard function block of this name, in upper case.
@@ -115,6 +133,8 @@ impl StdFb {
             "CTUD" => StdFb::Ctud,
             "SR" => StdFb::Sr,
             "RS" => StdFb::Rs,
+            "RTC" => StdFb::Rtc,
+            "SEMA" => StdFb::Sema,
             _ => return None,
         })
     }
@@ -132,6 +152,8 @@ impl StdFb {
             StdFb::Ctud => "CTUD",
             StdFb::Sr => "SR",
             StdFb::Rs => "RS",
+            StdFb::Rtc => "RTC",
+            StdFb::Sema => "SEMA",
         }
     }
 
@@ -145,6 +167,8 @@ impl StdFb {
             StdFb::Ctud => &CTUD,
             StdFb::Sr => &SR,
             StdFb::Rs => &RS,
+            StdFb::Rtc => &RTC,
+            StdFb::Sema => &SEMA,
         }
     }
 }
@@ -280,6 +304,30 @@ pub fn step(kind: StdFb, vars: &mut [Value], now_ms: i64) {
         StdFb::Rs => {
             vars[2] = Value::Bool(!flag(vars, 1) && (flag(vars, 0) || flag(vars, 2)));
         }
+        StdFb::Rtc => {
+            let on = flag(vars, 0);
+            if on
+                && !flag(vars, 5)
+                && let Value::Dt(preset) = vars[1]
+            {
+                vars[4] = Value::Time(preset.wrapping_sub(now_ms));
+            }
+            if on {
+                vars[3] = Value::Dt(now_ms.wrapping_add(number(vars, 4)));
+            }
+            vars[2] = Value::Bool(on);
+            vars[5] = Value::Bool(on);
+        }
+        StdFb::Sema => {
+            // The standard's own definition: BUSY tells whoever claims it that it was taken.
+            vars[2] = Value::Bool(flag(vars, 3));
+            if flag(vars, 0) {
+                vars[3] = Value::Bool(true);
+            } else if flag(vars, 1) {
+                vars[2] = Value::Bool(false);
+                vars[3] = Value::Bool(false);
+            }
+        }
     }
 }
 
@@ -358,6 +406,8 @@ pub enum Builtin {
     SplitDt,
     /// `DAY_OF_WEEK(date)`: 0 for Sunday to 6 for Saturday.
     DayOfWeek,
+    /// The code of a character: the first step of `CHAR_TO_BYTE` and its kin.
+    CharCode,
     /// `EMU_DT()`: the seconds since the program's previous scan, a `REAL`.
     EmuDt,
     /// `EMU_TIME()`: the time since the emulator started, a `TIME`.
@@ -462,7 +512,7 @@ impl Builtin {
             EmuDt | EmuTime | EmuUnix | EmuRandom | EmuIdle => (0, 0),
             Abs | Sqrt | Ln | Log | Exp | Sin | Cos | Tan | Asin | Acos | Atan | Trunc | Round
             | Floor | Ceil | Not | Move | Len | FromBcd | ToBcd | SplitDate | SplitTod
-            | SplitDt | DayOfWeek => (1, 1),
+            | SplitDt | DayOfWeek | CharCode => (1, 1),
             Atan2 | Expt | Shl | Shr | Rol | Ror | Sub | Div | Mod | Ne | Left | Right | Find
             | ConcatDateTod => (2, 2),
             Limit | Sel | Mid | Insert | Delete | ConcatDate => (3, 3),
@@ -787,6 +837,12 @@ pub fn pure(function: Builtin, args: &[Value], width: Option<(u8, bool)>) -> Res
             }
             other => return Err(format!("DAY_OF_WEEK of {} makes no sense", other.kind())),
         },
+        CharCode => Value::Int(
+            text(0)?
+                .chars()
+                .next()
+                .map_or(0, |c| i64::from(u32::from(c))),
+        ),
         FromBcd => {
             let coded = int(0)? as u64;
             let mut number = 0i64;

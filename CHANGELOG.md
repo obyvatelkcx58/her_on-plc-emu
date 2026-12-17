@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-16
+
+### Added
+
+- Classes, interfaces and methods: a function block or a `CLASS` has `METHOD`s, `EXTENDS` another and `IMPLEMENTS` interfaces, and a method called through an interface, or on a block that others extend, is that of what the object is. A block runs its own body, and `SUPER()` the body of the one it extends. With `THIS^`, `SUPER^`, `ABSTRACT`, `FINAL`, `OVERRIDE`, and `PUBLIC`, `PROTECTED`, `PRIVATE` and `INTERNAL`, public when none is declared. See "Objects and references" in the README.
+- `NAMESPACE`, and `USING` to bring its names in.
+- References and pointers: `REF_TO` and `POINTER TO`, with `REF()`, `ADR()`, `^`, `REF=`, `?=`, `NULL`, `__ISVALIDREF` and `SIZEOF`. A pointer moves along its array with `+` and `-`. Following `NULL`, a variable of a call that has ended or a pointer past its array stops the program with an error. `GET /api/devices/{name}/variables` shows a reference as the name of what it refers to.
+- Inputs and in-outs of `ARRAY[*]`, which take an array of any length, with `LOWER_BOUND` and `UPPER_BOUND`.
+- The types `CHAR` and `WCHAR`, and the parts of an integer `w.%X3`, `w.%B1`, `w.%W0` and `w.%D0`, beside `w.3`.
+- The standard function blocks `RTC` and `SEMA`.
+- `VAR_CONFIG` gives a variable of a program its initial value, or its address where it is declared `AT %I*`, `AT %Q*` or `AT %M*`. `VAR_ACCESS` names a variable for the REST API and the scenario tests, `READ_ONLY` unless declared `READ_WRITE`. Before, both were read and did nothing.
+- PLCopen XML: pointers, and the access paths and the `configVars` of a configuration. Before, a pointer was an error, and the access paths were left out with a warning.
+- A device's program reaches a member of a structure or a function block of the world's by its name, `tank.level` or `beat.Q`, and writes it.
+
+### Changed
+
+- A program of a higher priority interrupts one of a lower priority between two of its statements: when the `SINGLE` variable of its task goes on, or when the moment of its interval comes, on the time the device's `[hardware]` gives its instructions. Before, a program always ran to its end, and a task due in the middle of a scan waited for the next one. See "Tasks" in the README.
+- A `VAR_IN_OUT` is its argument itself, as the standard has it: what a block writes to it is in the argument at once, and `GET /api/devices/{name}/variables` shows the argument's value. Before, the block had a copy, which went back to the argument when the call ended.
+- In the crate `plc-emu-st`, `Machine::global` takes the name of a member too (`TANK.LEVEL`) and gives where it is, which `load_global` and `store_global` take with its type.
+
+### Fixed
+
+- A device's program that writes a member of a structure of the world's, `shared.b := 7.5`, changes the world's variable. Before, the write was lost, and a read of the member worked only when the device declared the same types in the same order as the world.
+
 ## [0.9.2] - 2026-12-16
 
 ### Added

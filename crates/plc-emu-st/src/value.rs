@@ -30,6 +30,41 @@ pub enum Value {
     Array(Vec<Value>),
     /// A structure or a function block instance: its members in the order they are declared.
     Record(Vec<Value>),
+    /// `REF_TO` and its kin, and a variable of an interface: what it refers to, `None` for
+    /// `NULL`. It means something only in the machine it is from.
+    Ref(Option<Box<Reference>>),
+}
+
+/// What a reference refers to, in the machine it is from.
+#[derive(Debug, Clone)]
+pub struct Reference {
+    pub(crate) to: Address,
+    /// The call whose variable it refers to, which is there while that call lasts; 0 for a
+    /// variable that stays.
+    pub(crate) call: u64,
+    /// The function block or class of the object there, which may extend the one the reference
+    /// is declared with.
+    pub(crate) class: Option<usize>,
+    /// The cells of the array the variable is an element of, where a pointer may move; the
+    /// elements themselves, when the array is the host's.
+    pub(crate) range: (usize, usize),
+    /// What an `ARRAY[*]` is connected to: the first index and the length of each dimension.
+    pub(crate) bounds: Vec<(i64, usize)>,
+}
+
+impl PartialEq for Reference {
+    fn eq(&self, other: &Reference) -> bool {
+        self.to == other.to && self.call == other.call
+    }
+}
+
+/// Where a variable lives.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Address {
+    /// In a cell of the machine's memory.
+    Cell(usize),
+    /// Outside, by the host's number for it; the path leads to an element of an array.
+    Host(u32, Vec<usize>),
 }
 
 impl Default for Value {
@@ -188,6 +223,7 @@ impl Value {
             Value::Str(_) => "a string",
             Value::Array(_) => "an array",
             Value::Record(_) => "a structure",
+            Value::Ref(_) => "a reference",
         }
     }
 
@@ -265,6 +301,8 @@ impl fmt::Display for Value {
             Value::Str(s) => f.write_str(s),
             Value::Array(items) => list(f, items, "[", "]"),
             Value::Record(items) => list(f, items, "(", ")"),
+            Value::Ref(None) => f.write_str("NULL"),
+            Value::Ref(Some(_)) => f.write_str("a reference"),
         }
     }
 }
@@ -295,6 +333,21 @@ pub enum Type {
     Dt,
     /// `STRING`.
     Str,
+    /// `CHAR`, `WCHAR`: a string of one character.
+    Char,
+    /// `REF_TO type`, `POINTER TO type`.
+    Ref(Box<Type>),
+    /// `REFERENCE TO type`: a reference that is used as the variable it refers to.
+    Alias(Box<Type>),
+    /// An interface, by its number in the machine: a reference to an object that implements it.
+    Interface(usize),
+    /// `ARRAY[*] OF type`: whatever array the parameter is connected to.
+    Open {
+        /// How many dimensions it has.
+        dims: usize,
+        /// What its elements are.
+        elem: Box<Type>,
+    },
     /// An array of one dimension; more dimensions are arrays of arrays.
     Array {
         /// The first index.
@@ -308,7 +361,7 @@ pub enum Type {
     Struct(usize),
     /// An enumeration, by its number in the machine. Its values are integers.
     Enum(usize),
-    /// A function block of the program, by its number in the machine.
+    /// A function block or a class of the program, by its number in the machine.
     Fb(usize),
     /// A standard function block.
     StdFb(StdFb),
@@ -375,6 +428,7 @@ impl Type {
             "TIME_OF_DAY" | "TOD" | "LTIME_OF_DAY" | "LTOD" => Type::Tod,
             "DATE_AND_TIME" | "DT" | "LDATE_AND_TIME" | "LDT" => Type::Dt,
             "STRING" | "WSTRING" => Type::Str,
+            "CHAR" | "WCHAR" => Type::Char,
             _ => return None,
         })
     }
@@ -403,6 +457,11 @@ impl Type {
             Type::Tod => "TIME_OF_DAY".into(),
             Type::Dt => "DATE_AND_TIME".into(),
             Type::Str => "STRING".into(),
+            Type::Char => "CHAR".into(),
+            Type::Ref(to) => format!("REF_TO {}", to.name()),
+            Type::Alias(to) => format!("REFERENCE TO {}", to.name()),
+            Type::Interface(_) => "an interface".into(),
+            Type::Open { elem, .. } => format!("ARRAY[*] OF {}", elem.name()),
             Type::Array { elem, .. } => format!("ARRAY OF {}", elem.name()),
             Type::Struct(_) => "a structure".into(),
             Type::Enum(_) => "an enumeration".into(),
@@ -415,8 +474,14 @@ impl Type {
     pub fn is_elementary(&self) -> bool {
         !matches!(
             self,
-            Type::Array { .. } | Type::Struct(_) | Type::Fb(_) | Type::StdFb(_)
+            Type::Array { .. } | Type::Struct(_) | Type::Fb(_) | Type::StdFb(_) | Type::Open { .. }
         )
+    }
+
+    /// Whether a variable of it holds a reference: what it refers to matters, and only inside
+    /// its machine.
+    pub fn is_reference(&self) -> bool {
+        matches!(self, Type::Ref(_) | Type::Alias(_) | Type::Interface(_))
     }
 
     /// Its value before anything is stored: zero, false, an empty string. A structure or a
@@ -431,6 +496,10 @@ impl Type {
             Type::Tod => Value::Tod(0),
             Type::Dt => Value::Dt(0),
             Type::Str => Value::Str(String::new()),
+            Type::Char => Value::Str("\0".into()),
+            Type::Ref(_) | Type::Alias(_) | Type::Interface(_) | Type::Open { .. } => {
+                Value::Ref(None)
+            }
             Type::Array { len, elem, .. } => Value::Array(vec![elem.zero(); *len]),
             Type::Struct(_) | Type::Fb(_) | Type::StdFb(_) => Value::Record(Vec::new()),
         }
@@ -492,6 +561,15 @@ impl Type {
                 Value::Str(_) => value,
                 other => return Err(mismatch(&other)),
             },
+            Type::Char => match value {
+                Value::Str(s) if s.chars().count() == 1 => Value::Str(s),
+                Value::Str(s) => return Err(format!("'{s}' is not one character")),
+                other => return Err(mismatch(&other)),
+            },
+            Type::Ref(_) | Type::Alias(_) | Type::Interface(_) | Type::Open { .. } => match value {
+                Value::Ref(_) => value,
+                other => return Err(mismatch(&other)),
+            },
             Type::Array { len, elem, .. } => match value {
                 Value::Array(items) if items.len() == *len => Value::Array(
                     items
@@ -514,7 +592,8 @@ impl Type {
 ///
 /// A date and a date and time are, as numbers, the seconds since the start of 1970, and a time
 /// of day is the milliseconds since midnight, as a duration is its milliseconds. A date and
-/// time gives its date and its time of day, a date the date and time of its midnight.
+/// time gives its date and its time of day, a date the date and time of its midnight. A number
+/// gives the character of that code, a string its first one.
 pub fn convert(to: &Type, value: Value) -> Result<Value, String> {
     let number = matches!(
         to,
@@ -522,6 +601,12 @@ pub fn convert(to: &Type, value: Value) -> Result<Value, String> {
     );
     match (to, value) {
         (Type::Str, Value::Str(s)) => Ok(Value::Str(s)),
+        (Type::Char, Value::Str(s)) => Ok(Value::Str(s.chars().next().unwrap_or('\0').into())),
+        (Type::Char, Value::Int(n)) => u32::try_from(n)
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| Value::Str(c.into()))
+            .ok_or_else(|| format!("no character has the code {n}")),
         (Type::Str, other) => Ok(Value::Str(other.to_string())),
         (Type::Date, Value::Dt(ms)) => Ok(Value::Date(ms - ms.rem_euclid(DAY_MS))),
         (Type::Tod, Value::Dt(ms) | Value::Time(ms)) => Ok(Value::Tod(ms.rem_euclid(DAY_MS))),
@@ -587,6 +672,14 @@ fn compare(left: &Value, right: &Value) -> Result<Option<Ordering>, ()> {
         | (Value::Dt(a), Value::Dt(b)) => Ok(Some(a.cmp(b))),
         (Value::Bool(a), Value::Bool(b)) => Ok(Some(a.cmp(b))),
         (Value::Str(a), Value::Str(b)) => Ok(Some(a.cmp(b))),
+        // Pointers into the same memory, or into the same array of the host's.
+        (Value::Ref(Some(a)), Value::Ref(Some(b))) => match (&a.to, &b.to) {
+            (Address::Cell(a), Address::Cell(b)) => Ok(Some(a.cmp(b))),
+            (Address::Host(a, path), Address::Host(b, other)) if a == b => {
+                Ok(Some(path.cmp(other)))
+            }
+            _ => Err(()),
+        },
         _ => match (left.as_f64(), right.as_f64()) {
             (Some(a), Some(b)) => Ok(a.partial_cmp(&b)),
             _ => Err(()),
@@ -676,8 +769,9 @@ pub fn binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
             _ => return Err(bad(&left, &right)),
         },
         BinOp::Eq | BinOp::Ne
-            if matches!(left, Value::Array(_) | Value::Record(_))
-                || matches!(right, Value::Array(_) | Value::Record(_)) =>
+            if [&left, &right]
+                .iter()
+                .any(|side| matches!(side, Value::Array(_) | Value::Record(_) | Value::Ref(_))) =>
         {
             Bool((left == right) == (op == BinOp::Eq))
         }

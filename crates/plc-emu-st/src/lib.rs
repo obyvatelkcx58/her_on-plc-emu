@@ -21,13 +21,17 @@
 //!
 //! What it takes: programs, function blocks and functions; `VAR`, `VAR_INPUT`, `VAR_OUTPUT`,
 //! `VAR_IN_OUT`, `VAR_TEMP`, `VAR_EXTERNAL`, `VAR_GLOBAL`, with `CONSTANT`, `AT %MW100` and
-//! initial values; the elementary types, dates and times of day among them, arrays, structures
-//! and enumerations, with values named as `Mode#RUN`; every statement of the language; the
-//! standard functions, with those on strings, on dates and on binary coded decimal, and
-//! function blocks (`TON`, `TOF`, `TP`, `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`, `RS`);
-//! and `CONFIGURATION` blocks, for the tasks, their intervals, their priorities and the
-//! variables whose edge runs them (`SINGLE`): the programs of the task with the lowest
-//! `PRIORITY` come first. What it does not: pointers and references, methods and interfaces,
+//! initial values; the elementary types, dates, times of day and characters among them, arrays,
+//! `ARRAY[*]` of any length, structures and enumerations, with values named as `Mode#RUN`; the
+//! parts of an integer (`w.3`, `w.%X3`, `w.%B1`); every statement of the language; the standard
+//! functions, with those on strings, on dates and on binary coded decimal, and function blocks
+//! (`TON`, `TOF`, `TP`, `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`, `RS`, `RTC`, `SEMA`);
+//! classes, interfaces, methods and blocks that extend others, called on what an object is;
+//! namespaces; references and pointers (`REF_TO`, `POINTER TO`); and `CONFIGURATION` blocks,
+//! for the tasks, their intervals, their priorities and the variables whose edge runs them
+//! (`SINGLE`), with `VAR_CONFIG` and `VAR_ACCESS`: the programs of the task with the lowest
+//! `PRIORITY` come first, and one of a higher priority interrupts one of a lower between two
+//! statements when [`Host::due`] says its time has come. What it does not: `PROPERTY`, actions,
 //! `ULINT` arithmetic above 2^63. `RETAIN` and `PERSISTENT` variables keep their values through
 //! [`Machine::warm_reset`].
 //!
@@ -41,6 +45,9 @@
 
 pub mod ast;
 pub mod builtins;
+mod code;
+mod compiler;
+mod exec;
 pub mod il;
 pub mod jumps;
 pub mod lexer;

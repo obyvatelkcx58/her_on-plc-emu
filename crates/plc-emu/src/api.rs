@@ -278,6 +278,7 @@ pub fn to_json(value: &Value) -> Json_ {
         Value::Array(items) | Value::Record(items) => {
             Json_::Array(items.iter().map(to_json).collect())
         }
+        Value::Ref(_) => json!(value.to_string()),
     }
 }
 

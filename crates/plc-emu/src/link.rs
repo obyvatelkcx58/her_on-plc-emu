@@ -104,8 +104,8 @@ impl Cell {
             }
             Value::Real(x) => Cell::Bits(x.to_bits()),
             Value::Str(text) => Cell::Text(text.clone()),
-            // Never: they come an element and a member at a time.
-            Value::Array(_) | Value::Record(_) => Cell::Bits(0),
+            // Never: they come an element and a member at a time, and references stay home.
+            Value::Array(_) | Value::Record(_) | Value::Ref(_) => Cell::Bits(0),
         }
     }
 

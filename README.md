@@ -112,9 +112,12 @@ replicate = 3                     # plc-1, plc-2, plc-3, at unit ids 1, 2 and 3
 on_fault = "stop"                 # a program error stops the device (stop), or is logged (continue)
 ```
 
-A replicated device is one program for all its copies; `EMU_INDEX` tells a copy which it is. The
-copies share an address and differ by unit id, as devices behind a gateway do, or take a port
-each with `replicate_by = "port"`.
+A replicated device is one program for all its copies; `EMU_INDEX` tells a copy which it is,
+from 1, and `EMU_UNIT_ID` its unit id. The copies share an address and differ by unit id, as
+devices behind a gateway do: from `unit_id = 10`, three copies are at unit ids 10, 11 and 12,
+while `EMU_INDEX` is 1, 2 and 3. Or they take a port each with `replicate_by = "port"`, and all
+have the same unit id. A copy finds its own element of an array by `EMU_INDEX`, which does not
+change with the addresses.
 
 ## Serial lines
 
@@ -229,20 +232,54 @@ master never reads half of one. A program reaches outside itself by name:
   says; an array there takes one value of the address's size after another
   (`log AT %MW200 : ARRAY[0..9] OF INT`), and an array of `BOOL` at a bit one bit after another
   (`flags AT %MX300.0 : ARRAY[0..31] OF BOOL`);
-- the world's global variables;
+- the world's global variables, and the members of its structures and function blocks by name
+  (`tank.level`, `beat.Q`);
 - another device's values, as `DEVICE.NAME`: `pump_2.speed`;
-- `EMU_INDEX`, which copy of a replicated device it runs in, and `EMU_UNIT_ID`.
+- `EMU_INDEX`, which copy of a replicated device it runs in, from 1 (1 for a device that is not
+  replicated), and `EMU_UNIT_ID`, its unit id; [Sites](#sites) shows how the two differ.
 
 **Structured Text.** Programs, function blocks and functions; `VAR`, `VAR_INPUT`, `VAR_OUTPUT`,
 `VAR_IN_OUT`, `VAR_TEMP`, `VAR_EXTERNAL`, `VAR_GLOBAL`, with `CONSTANT`, `AT` and initial values;
-the elementary types, arrays, structures and enumerations, whose values a program may name with
-their type (`Mode#RUN`); every statement; the standard functions, with those on strings (`LEN`,
-`LEFT`, `RIGHT`, `MID`, `FIND`, `CONCAT`, `INSERT`, `DELETE`, `REPLACE`) and on binary coded
-decimal (`BCD_TO_INT`, `INT_TO_BCD`, `WORD_BCD_TO_INT` and the like), and the standard function
-blocks (`TON`, `TOF`, `TP`, `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`, `RS`); and
-`CONFIGURATION` blocks for the tasks. Not supported: pointers and references, methods and
-interfaces, and `ULINT` arithmetic above 2^63 (a 64-bit value is computed with a sign; `16#`
-literals give any pattern of bits).
+the elementary types, `CHAR` and `WCHAR` among them, arrays, structures and enumerations, whose
+values a program may name with their type (`Mode#RUN`); a bit or another part of an integer,
+`w.3` or `w.%X3`, `w.%B1`, `d.%W0`; every statement; the standard functions, with those on strings
+(`LEN`, `LEFT`, `RIGHT`, `MID`, `FIND`, `CONCAT`, `INSERT`, `DELETE`, `REPLACE`) and on binary
+coded decimal (`BCD_TO_INT`, `INT_TO_BCD`, `WORD_BCD_TO_INT` and the like), and the standard
+function blocks (`TON`, `TOF`, `TP`, `R_TRIG`, `F_TRIG`, `CTU`, `CTD`, `CTUD`, `SR`, `RS`, `RTC`,
+`SEMA`); and `CONFIGURATION` blocks for the tasks, with `VAR_CONFIG`, which gives a variable of a
+program its initial value or its address (where it is declared `AT %I*`), and `VAR_ACCESS`, names
+by which the REST API and the tests reach a variable, `READ_ONLY` unless declared `READ_WRITE`.
+Not supported: `PROPERTY`, actions, and `ULINT` arithmetic above 2^63 (a 64-bit value is computed
+with a sign; `16#` literals give any pattern of bits).
+
+**Objects and references.** A function block `EXTENDS` another, `IMPLEMENTS` interfaces and has
+`METHOD`s; a `CLASS` is one with methods only. A method called through an interface, or on a
+block that others extend, is that of what the object is. A block runs its own body, and `SUPER()`
+the body of the one it extends; `THIS^` and `SUPER^` name the object. `ABSTRACT`, `FINAL` and
+`OVERRIDE` are checked, and so are `PUBLIC`, `PROTECTED`, `PRIVATE` and `INTERNAL`, public when
+none is declared. `NAMESPACE` qualifies the names in it, and `USING` brings them in.
+
+`REF_TO` and `POINTER TO` refer to a variable: `REF()` or `ADR()` gives the reference, `^` follows
+it, `REF=` sets it, and `?=` sets it to an object if the object is of its type, `NULL` if not.
+`__ISVALIDREF` says whether a reference refers to anything and `SIZEOF` how many bytes a variable
+takes; a pointer moves along its array with `+` and `-`. Following `NULL`, a variable of a call
+that has ended or a pointer past its array stops the program with an error. A `VAR_IN_OUT` is its
+argument itself, not a copy, and one of `ARRAY[*]`, as an input, takes an array of any length,
+with `LOWER_BOUND` and `UPPER_BOUND`.
+
+```
+FUNCTION_BLOCK Pump EXTENDS Drive          (* Drive IMPLEMENTS IStartable *)
+    VAR_INPUT fault : BOOL; END_VAR
+    METHOD OVERRIDE Start : BOOL
+        Start := NOT fault AND SUPER^.Start();
+    END_METHOD
+END_FUNCTION_BLOCK
+
+drive := pumps[1];       (* drive : IStartable *)
+drive.Start();           (* Pump.Start *)
+next REF= pumps[2];      (* next : REF_TO Pump *)
+next^.Start();
+```
 
 **Tasks.** Programs without a configuration run in every scan, in the order of their files. With
 one, a task runs its programs at its `INTERVAL`, in every scan if it has none, or on an event:
@@ -257,8 +294,15 @@ a global variable, a value of the map or a direct address, is looked at once a s
 programs run: each time it goes on, the task's programs run once. A task with an `INTERVAL` too
 also runs them at that interval while it is off. Of the programs due in the same scan those of the
 task with the lowest `PRIORITY` run first (0 is the highest); those of the same priority, and after
-them those whose task states none, run in the order of the configuration. No task interrupts
-another, as it may on a controller: what comes up during a scan waits for the next one.
+them those whose task states none, run in the order of the configuration.
+
+A program of a higher priority interrupts one of a lower that runs, as on a controller, between
+two of its statements: when the `SINGLE` variable of its task goes on, or when the moment of its
+interval comes. The moment within a scan is the hardware's: what the instructions so far take the
+processor of the device's `[hardware]` (see [how long a scan takes](#timing-and-the-probe)).
+Without processor times a scan takes no time, and only an event interrupts. When a program that
+interrupts another fails, the device stops, or with `on_fault = "continue"` the one it
+interrupted goes on.
 
 **Dates and times of day.** `DATE`, `TIME_OF_DAY` (`TOD`) and `DATE_AND_TIME` (`DT`), to the
 millisecond and without a time zone, with their literals: `D#2026-12-16`, `TOD#14:30:00`,

@@ -73,7 +73,7 @@ impl Stored {
                 at: value.to_string(),
             },
             Value::Str(text) => Stored::Text(text.clone()),
-            Value::Real(_) | Value::Array(_) | Value::Record(_) => return None,
+            Value::Real(_) | Value::Array(_) | Value::Record(_) | Value::Ref(_) => return None,
         })
     }
 

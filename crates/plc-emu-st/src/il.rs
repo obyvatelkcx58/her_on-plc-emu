@@ -29,8 +29,8 @@ use crate::{
     Error, Pos,
     ast::BinOp,
     builtins::StdFb,
+    compiler::binary_type,
     jumps::{self, Line},
-    machine::binary_type,
     value::Type,
 };
 

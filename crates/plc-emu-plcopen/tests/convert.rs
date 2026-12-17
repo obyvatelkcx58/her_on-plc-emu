@@ -51,6 +51,38 @@ fn the_configuration_and_the_warnings() {
     );
 }
 
+#[test]
+fn pointers_access_paths_and_the_settings_of_a_configuration() {
+    let xml = r#"<project><types><pous>
+      <pou name="Main" pouType="program"><interface><localVars>
+        <variable name="n"><type><INT/></type></variable>
+        <variable name="limit"><type><INT/></type></variable>
+        <variable name="p"><type><pointer><baseType><INT/></baseType></pointer></type></variable>
+      </localVars></interface>
+      <body><ST><p>p := ADR(n); p^ := p^ + 1;</p></ST></body></pou></pous></types>
+      <instances><configurations><configuration name="Plant">
+        <resource name="Cpu"><task name="Cyclic" interval="T#100ms" priority="1">
+          <pouInstance name="main" typeName="Main"/></task></resource>
+        <accessVars><accessVariable alias="Count" instancePathAndName="Cpu.main.n"
+          direction="readOnly"><type><INT/></type></accessVariable></accessVars>
+        <configVars><configVariable instancePathAndName="Cpu.main.limit"><type><INT/></type>
+          <initialValue><simpleValue value="7"/></initialValue></configVariable></configVars>
+      </configuration></configurations></instances></project>"#;
+    let converted = plc_emu_plcopen::to_st(xml, "plant.xml").unwrap();
+    assert_eq!(converted.warnings, Vec::<String>::new(), "{}", converted.st);
+    let unit = parse(&converted.st, "plant.st").unwrap_or_else(|e| panic!("{e}\n{}", converted.st));
+    let mut machine = Machine::build(&[&unit], &[], &mut NoHost::default())
+        .unwrap_or_else(|e| panic!("{e}\n{}", converted.st));
+    run(&mut machine, 0, 0);
+    run(&mut machine, 0, 100);
+    assert_eq!(machine.watch("Count"), Some(Value::Int(2)));
+    assert_eq!(machine.watch("main.limit"), Some(Value::Int(7)));
+    assert!(
+        machine.poke("Count", Value::Int(5)).is_err(),
+        "Count is READ_ONLY"
+    );
+}
+
 /// A project of one function and one program, whose body is `il`.
 fn listed(il: &str) -> plc_emu_plcopen::Conversion {
     let variable =

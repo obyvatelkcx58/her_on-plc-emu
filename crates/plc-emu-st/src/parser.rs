@@ -5,15 +5,18 @@ use std::collections::HashMap;
 use crate::{
     Error, Pos,
     ast::{
-        Arg, ArrayInit, BinOp, CaseLabel, Expr, Init, Instance, Pou, PouKind, Stmt, Task, TypeDecl,
-        TypeRef, UnOp, Unit, VarBlock, VarClass, VarDecl,
+        Access, AccessPath, Arg, ArrayInit, At, BinOp, CaseLabel, Expr, Init, Instance, Named, Pou,
+        PouKind, Scope, Setting, Stmt, Task, TypeDecl, TypeKind, TypeRef, UnOp, Unit, VarBlock,
+        VarClass, VarDecl,
     },
     il,
     lexer::{Tok, tokens},
     value::{Type, Value},
 };
 
-/// Words a name cannot be.
+/// Words a name cannot be. Those of the third edition of the standard are not among them: `class`
+/// or `final` may well be a variable of an older program, so they count where they can mean
+/// nothing else.
 const RESERVED: [&str; 58] = [
     "PROGRAM",
     "END_PROGRAM",
@@ -76,10 +79,13 @@ const RESERVED: [&str; 58] = [
 ];
 
 /// Words that end a list of statements.
-const BLOCK_ENDS: [&str; 11] = [
+const BLOCK_ENDS: [&str; 14] = [
     "END_PROGRAM",
     "END_FUNCTION_BLOCK",
     "END_FUNCTION",
+    "END_METHOD",
+    "END_CLASS",
+    "END_NAMESPACE",
     "END_IF",
     "ELSIF",
     "ELSE",
@@ -90,32 +96,19 @@ const BLOCK_ENDS: [&str; 11] = [
     "END_REPEAT",
 ];
 
-/// Reads a source file: its types, global variables, programs, function blocks, functions and
-/// configuration. `file` names it in errors.
+/// Reads a source file: its types, global variables, programs, function blocks, functions,
+/// classes, interfaces and configuration. `file` names it in errors.
 ///
 /// A file of statements alone, with or without `VAR` blocks before them, is a program named
 /// after the file: the way some vendors keep a section of code, its variables declared
 /// elsewhere.
 pub fn parse(source: &str, file: &str) -> Result<Unit, Error> {
-    let mut parser = Parser {
-        toks: tokens(source, file)?,
-        at: 0,
-        file,
-        lines: source.split('\n').collect(),
-        in_case: 0,
-    };
-    parser.unit()
+    Parser::new(source, file)?.unit()
 }
 
 /// Reads one expression, such as a contact's variable in a ladder diagram.
 pub fn parse_expr(source: &str, file: &str) -> Result<Expr, Error> {
-    let mut parser = Parser {
-        toks: tokens(source, file)?,
-        at: 0,
-        file,
-        lines: source.split('\n').collect(),
-        in_case: 0,
-    };
+    let mut parser = Parser::new(source, file)?;
     let expr = parser.expr()?;
     match parser.peek() {
         Tok::Eof => Ok(expr),
@@ -134,9 +127,22 @@ struct Parser<'a> {
     /// How many `CASE` statements enclose the one being read: inside one, a statement may turn
     /// out to be the label of the next arm.
     in_case: u32,
+    /// The namespace being read, and those it uses.
+    scope: Scope,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(source: &'a str, file: &'a str) -> Result<Parser<'a>, Error> {
+        Ok(Parser {
+            toks: tokens(source, file)?,
+            at: 0,
+            file,
+            lines: source.split('\n').collect(),
+            in_case: 0,
+            scope: Scope::default(),
+        })
+    }
+
     fn peek(&self) -> &Tok {
         &self.toks[self.at].0
     }
@@ -234,36 +240,73 @@ impl Parser<'_> {
         }
     }
 
+    /// Whether `word` is here with a name after it: a keyword, not a variable of that name.
+    fn is_clause(&self, word: &str) -> bool {
+        self.is_word(word)
+            && matches!(self.peek_at(1), Tok::Word(next) if !RESERVED.contains(&next.as_str()))
+    }
+
+    fn eat_clause(&mut self, word: &str) -> bool {
+        let found = self.is_clause(word);
+        if found {
+            self.next();
+        }
+        found
+    }
+
+    /// A name with those of its namespaces before it, `PLANT.PUMPS.MOTOR`, and where it is.
+    fn full_name(&mut self) -> Result<Named, Error> {
+        let (mut name, _, pos) = self.name()?;
+        while matches!((self.peek(), self.peek_at(1)), (Tok::Dot, Tok::Word(_))) {
+            self.next();
+            name.push('.');
+            name.push_str(&self.name()?.0);
+        }
+        Ok((name, pos))
+    }
+
+    fn full_names(&mut self) -> Result<Vec<Named>, Error> {
+        let mut names = vec![self.full_name()?];
+        while self.eat(&Tok::Comma) {
+            names.push(self.full_name()?);
+        }
+        Ok(names)
+    }
+
+    /// `name` as a name of the namespace being read.
+    fn in_namespace(&self, name: &str) -> String {
+        match self.scope.namespace.as_str() {
+            "" => name.to_owned(),
+            namespace => format!("{namespace}.{name}"),
+        }
+    }
+
     fn unit(&mut self) -> Result<Unit, Error> {
         let mut unit = Unit {
             file: self.file.to_owned(),
             ..Unit::default()
         };
         loop {
+            if self.element(&mut unit)? {
+                continue;
+            }
             let word = match self.peek() {
                 Tok::Eof => return Ok(unit),
-                Tok::Semi => {
-                    self.next();
-                    continue;
-                }
                 Tok::Word(word) => word.clone(),
                 _ => String::new(),
             };
             match word.as_str() {
-                "PROGRAM" | "FUNCTION_BLOCK" | "FUNCTION" => {
-                    let pou = self.pou(&mut unit)?;
+                "PROGRAM" => {
+                    let pou = self.pou(&mut unit, &[])?;
                     unit.pous.push(pou);
                 }
-                "TYPE" => self.types(&mut unit)?,
                 "VAR_GLOBAL" => {
                     let block = self.var_block()?;
                     unit.globals.push(block);
                 }
                 "CONFIGURATION" => self.configuration(&mut unit)?,
-                "INTERFACE" | "METHOD" | "PROPERTY" | "CLASS" | "NAMESPACE" | "ACTION" => {
-                    return Err(self.error(format!(
-                        "{word} is not supported: programs, function blocks and functions are"
-                    )));
+                "METHOD" | "PROPERTY" | "ACTION" if self.is_clause(&word) => {
+                    return Err(self.out_of_place(&word));
                 }
                 _ => {
                     let pou = self.bare(&mut unit)?;
@@ -271,6 +314,66 @@ impl Parser<'_> {
                 }
             }
         }
+    }
+
+    /// Reads what may stand in a namespace as well as outside of any; `false` when something else
+    /// comes.
+    fn element(&mut self, unit: &mut Unit) -> Result<bool, Error> {
+        let word = match self.peek() {
+            Tok::Semi => {
+                self.next();
+                return Ok(true);
+            }
+            Tok::Word(word) => word.clone(),
+            _ => return Ok(false),
+        };
+        match word.as_str() {
+            "FUNCTION_BLOCK" | "FUNCTION" => {
+                let pou = self.pou(unit, &[])?;
+                unit.pous.push(pou);
+            }
+            "CLASS" | "INTERFACE" if self.is_clause(&word) => {
+                let pou = self.pou(unit, &[])?;
+                unit.pous.push(pou);
+            }
+            "TYPE" => self.types(unit)?,
+            "USING" if self.is_clause("USING") => self.using()?,
+            "NAMESPACE" if self.is_clause("NAMESPACE") => {
+                self.next();
+                let (name, _) = self.full_name()?;
+                let mut inner = self.scope.clone();
+                inner.namespace = self.in_namespace(&name);
+                let outer = std::mem::replace(&mut self.scope, inner);
+                while self.element(unit)? {}
+                if !self.eat_word("END_NAMESPACE") {
+                    return Err(self.error(format!(
+                        "expected END_NAMESPACE, found {}: a namespace holds types, functions, \
+                         function blocks, classes and interfaces",
+                        self.peek().describe()
+                    )));
+                }
+                self.scope = outer;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// `USING PLANT, PLANT.PUMPS;`
+    fn using(&mut self) -> Result<(), Error> {
+        self.next();
+        let names = self.full_names()?;
+        self.scope.using.extend(names);
+        self.expect(Tok::Semi)
+    }
+
+    fn out_of_place(&self, word: &str) -> Error {
+        self.error(match word {
+            "METHOD" => "a METHOD belongs to a function block, a class or an interface: it is \
+                         declared between its variables and its statements, or after these"
+                .to_owned(),
+            _ => format!("{word} is not supported: a METHOD does the same"),
+        })
     }
 
     /// Statements without a `PROGRAM` around them: a program named after the file.
@@ -288,66 +391,159 @@ impl Parser<'_> {
             label.insert_str(0, "PROGRAM_");
         }
         let mut blocks = self.var_blocks(unit)?;
-        let body = self.body(unit, None, &mut blocks)?;
+        let body = self.body(unit, None, &[], &mut blocks)?;
         match self.peek() {
             Tok::Eof => {}
             other => return Err(self.error(format!("unexpected {}", other.describe()))),
         }
-        Ok(Pou {
-            kind: PouKind::Program,
-            name: label.to_uppercase(),
-            label,
-            ret: None,
-            blocks,
-            body,
-            pos,
-        })
+        let mut pou = self.empty_pou(PouKind::Program, pos);
+        pou.name = label.to_uppercase();
+        pou.label = label;
+        pou.blocks = blocks;
+        pou.body = body;
+        Ok(pou)
     }
 
-    fn pou(&mut self, unit: &mut Unit) -> Result<Pou, Error> {
-        let pos = self.pos();
-        let (kind, end) = match self.next() {
-            Tok::Word(word) if word == "PROGRAM" => (PouKind::Program, "END_PROGRAM"),
-            Tok::Word(word) if word == "FUNCTION_BLOCK" => {
-                (PouKind::FunctionBlock, "END_FUNCTION_BLOCK")
-            }
-            _ => (PouKind::Function, "END_FUNCTION"),
-        };
-        let (name, label, _) = self.name()?;
-        if self.is_word("EXTENDS") || self.is_word("IMPLEMENTS") {
-            return Err(self.error("EXTENDS and IMPLEMENTS are not supported"));
+    fn empty_pou(&self, kind: PouKind, pos: Pos) -> Pou {
+        Pou {
+            kind,
+            name: String::new(),
+            label: String::new(),
+            ret: None,
+            blocks: Vec::new(),
+            body: Vec::new(),
+            pos,
+            scope: self.scope.clone(),
+            extends: Vec::new(),
+            implements: Vec::new(),
+            methods: Vec::new(),
+            access: Access::Public,
+            is_final: false,
+            is_abstract: false,
+            is_override: false,
         }
-        let ret = if kind == PouKind::Function {
-            self.expect(Tok::Colon)?;
-            Some(self.type_ref()?)
-        } else {
-            None
+    }
+
+    /// A program, a function block, a function, a class, an interface or a method; `outer` is the
+    /// variables of the block a method is of.
+    fn pou(&mut self, unit: &mut Unit, outer: &[VarBlock]) -> Result<Pou, Error> {
+        let pos = self.pos();
+        let word = match self.next() {
+            Tok::Word(word) => word,
+            _ => String::new(),
         };
+        let kind = match word.as_str() {
+            "PROGRAM" => PouKind::Program,
+            "FUNCTION_BLOCK" => PouKind::FunctionBlock,
+            "CLASS" => PouKind::Class,
+            "INTERFACE" => PouKind::Interface,
+            "METHOD" => PouKind::Method,
+            _ => PouKind::Function,
+        };
+        let mut pou = self.empty_pou(kind, pos);
+        if matches!(
+            kind,
+            PouKind::FunctionBlock | PouKind::Class | PouKind::Method
+        ) {
+            self.modifiers(&mut pou);
+        }
+        let (name, label, _) = self.name()?;
+        pou.name = if kind == PouKind::Method {
+            name.clone()
+        } else {
+            self.in_namespace(&name)
+        };
+        pou.label = label;
+        let file = self.scope.using.len();
+        while self.is_clause("USING") {
+            self.using()?;
+        }
+        let used = self.scope.using.split_off(file);
+        pou.scope.using.extend(used);
+        if self.eat_clause("EXTENDS") {
+            pou.extends = self.full_names()?;
+        }
+        if self.eat_clause("IMPLEMENTS") {
+            pou.implements = self.full_names()?;
+        }
+        let returns = matches!(kind, PouKind::Function | PouKind::Method);
+        if returns && self.eat(&Tok::Colon) {
+            pou.ret = Some(self.type_ref()?);
+        }
         self.eat(&Tok::Semi);
-        let mut blocks = self.var_blocks(unit)?;
+        pou.blocks = self.var_blocks(unit)?;
         // Siemens SCL puts BEGIN between the variables and the statements.
         self.eat_word("BEGIN");
-        let result = ret.as_ref().map(|ty| (name.as_str(), ty));
-        let body = self.body(unit, result, &mut blocks)?;
-        self.expect_word(end)?;
+        let mut body = None;
+        loop {
+            let word = match self.peek() {
+                Tok::Word(word) => word.clone(),
+                _ => String::new(),
+            };
+            let of_method = matches!(word.as_str(), "METHOD" | "PROPERTY" | "ACTION");
+            if of_method && self.is_clause(&word) {
+                if word != "METHOD" || returns {
+                    return Err(self.out_of_place(&word));
+                }
+                let method = self.pou(unit, &pou.blocks)?;
+                pou.methods.push(method);
+            } else if body.is_none() && !matches!(kind, PouKind::Class | PouKind::Interface) {
+                let result = pou.ret.as_ref().map(|ty| (name.as_str(), ty));
+                body = Some(self.body(unit, result, outer, &mut pou.blocks)?);
+            } else {
+                break;
+            }
+        }
+        pou.body = body.unwrap_or_default();
+        self.expect_word(&format!("END_{word}"))?;
         self.eat(&Tok::Semi);
-        Ok(Pou {
-            kind,
-            name,
-            label,
-            ret,
-            blocks,
-            body,
-            pos,
+        Ok(pou)
+    }
+
+    /// `PUBLIC`, `FINAL`, `ABSTRACT` and the like, before a name.
+    fn modifiers(&mut self, pou: &mut Pou) {
+        loop {
+            if self.eat_clause("FINAL") {
+                pou.is_final = true;
+            } else if self.eat_clause("ABSTRACT") {
+                pou.is_abstract = true;
+            } else if self.eat_clause("OVERRIDE") {
+                pou.is_override = true;
+            } else if let Some(access) = self.access() {
+                pou.access = access;
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn access(&mut self) -> Option<Access> {
+        let access = match self.peek() {
+            Tok::Word(word) => match word.as_str() {
+                "PUBLIC" => Access::Public,
+                "PROTECTED" => Access::Protected,
+                "PRIVATE" => Access::Private,
+                "INTERNAL" => Access::Internal,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        // VAR private : INT; and VAR private AT %MW1 : INT; declare a variable of that name.
+        let before = matches!(self.peek_at(1), Tok::Word(next) if next != "AT");
+        before.then(|| {
+            self.next();
+            access
         })
     }
 
-    /// The statements of a program, function block or function, which may be in IL; `result` is
-    /// the name of a function and the type of its result.
+    /// The statements of a program, function block, function or method, which may be in IL;
+    /// `result` is the name of a function and the type of its result, `outer` the variables of the
+    /// block a method is of.
     fn body(
         &mut self,
         unit: &Unit,
         result: Option<(&str, &TypeRef)>,
+        outer: &[VarBlock],
         blocks: &mut Vec<VarBlock>,
     ) -> Result<Vec<Stmt>, Error> {
         // `LD x` begins no statement of ST, and `label: LD x` no declaration out of its place.
@@ -361,8 +557,19 @@ impl Parser<'_> {
         let is_il = match (self.peek_at(ahead), self.peek_at(ahead + 1)) {
             (Tok::Word(_), Tok::LParen) => ahead > 0,
             (Tok::Word(word), next) => {
+                let refers = matches!(next, Tok::Word(word) if word == "REF")
+                    && *self.peek_at(ahead + 2) == Tok::Eq;
                 il::is_operator(word)
-                    && !matches!(next, Tok::Assign | Tok::Dot | Tok::LBracket | Tok::Semi)
+                    && !refers
+                    && !matches!(
+                        next,
+                        Tok::Assign
+                            | Tok::Attempt
+                            | Tok::Caret
+                            | Tok::Dot
+                            | Tok::LBracket
+                            | Tok::Semi
+                    )
             }
             _ => false,
         };
@@ -373,6 +580,7 @@ impl Parser<'_> {
         let start = self.pos();
         while !matches!(self.peek(), Tok::Eof)
             && !matches!(self.peek(), Tok::Word(word) if BLOCK_ENDS.contains(&word.as_str()))
+            && !self.is_clause("METHOD")
         {
             self.next();
         }
@@ -387,7 +595,8 @@ impl Parser<'_> {
         source[0] = source[0].chars().skip(start.col as usize - 1).collect();
 
         let types = |name: &str| {
-            let variable = blocks.iter().chain(&unit.globals).find_map(|block| {
+            let all = blocks.iter().chain(outer).chain(&unit.globals);
+            let variable = { all }.find_map(|block| {
                 let found = block.vars.iter().find(|var| var.name == name);
                 found.map(|var| &var.ty)
             });
@@ -398,10 +607,11 @@ impl Parser<'_> {
             };
             match variable.or_else(own).or_else(function)? {
                 TypeRef::Named(ty, _) => Some(ty.clone()),
-                TypeRef::Array(_, of) => match &**of {
+                TypeRef::Array(_, of) | TypeRef::Open(_, of) => match &**of {
                     TypeRef::Named(ty, _) => Some(format!("ARRAY [] OF {ty}")),
-                    TypeRef::Array(..) => None,
+                    _ => None,
                 },
+                TypeRef::Ref(_) | TypeRef::Alias(_) => None,
             }
         };
         let first = start.line - 1;
@@ -452,6 +662,7 @@ impl Parser<'_> {
             file: self.file,
             lines: Vec::new(),
             in_case: 0,
+            scope: self.scope.clone(),
         };
         blocks.push(inner.var_block()?);
         let body = inner.stmts()?;
@@ -499,11 +710,14 @@ impl Parser<'_> {
             other => return Err(self.error(format!("expected VAR, found {}", other.describe()))),
         };
         let (mut constant, mut retain) = (false, false);
+        let mut access = Access::Public;
         loop {
             if self.eat_word("CONSTANT") {
                 constant = true;
             } else if self.eat_word("RETAIN") || self.eat_word("PERSISTENT") {
                 retain = true;
+            } else if let Some(found) = self.access() {
+                access = found;
             } else if !self.eat_word("NON_RETAIN") {
                 break;
             }
@@ -519,6 +733,7 @@ impl Parser<'_> {
             class,
             constant,
             retain,
+            access,
             vars,
         })
     }
@@ -531,7 +746,8 @@ impl Parser<'_> {
         }
         let at = if self.eat_word("AT") {
             match self.next() {
-                Tok::Direct(direct) => Some(direct),
+                Tok::Direct(direct) => Some(At::Direct(direct)),
+                Tok::OpenDirect(location) => Some(At::Open(location)),
                 other => {
                     return Err(self.error(format!(
                         "AT takes a direct address such as %MW100, not {}",
@@ -549,11 +765,7 @@ impl Parser<'_> {
         let ty = self.type_ref()?;
         // The edge qualifiers of counter inputs.
         let _ = self.eat_word("R_EDGE") || self.eat_word("F_EDGE");
-        let init = if self.eat(&Tok::Assign) {
-            Some(self.init()?)
-        } else {
-            None
-        };
+        let init = self.initial()?;
         self.expect(Tok::Semi)?;
         Ok(names
             .into_iter()
@@ -568,9 +780,52 @@ impl Parser<'_> {
             .collect())
     }
 
+    /// `:= value`, or `REF= variable` of a `REFERENCE TO`, if either comes.
+    fn initial(&mut self) -> Result<Option<Init>, Error> {
+        if self.eat(&Tok::Assign) {
+            return self.init().map(Some);
+        }
+        let pos = self.pos();
+        if !self.eat_refers() {
+            return Ok(None);
+        }
+        let arg = Arg {
+            name: None,
+            output: false,
+            value: Some(self.expr()?),
+            pos,
+        };
+        let function = Expr::Name("REF".into(), pos);
+        Ok(Some(Init::Value(Expr::Call(
+            Box::new(function),
+            vec![arg],
+            pos,
+        ))))
+    }
+
+    /// `REF=`
+    fn eat_refers(&mut self) -> bool {
+        let found = self.is_word("REF") && *self.peek_at(1) == Tok::Eq;
+        if found {
+            self.next();
+            self.next();
+        }
+        found
+    }
+
     fn type_ref(&mut self) -> Result<TypeRef, Error> {
         if self.eat_word("ARRAY") {
             self.expect(Tok::LBracket)?;
+            if self.eat(&Tok::Star) {
+                let mut count = 1;
+                while self.eat(&Tok::Comma) {
+                    self.expect(Tok::Star)?;
+                    count += 1;
+                }
+                self.expect(Tok::RBracket)?;
+                self.expect_word("OF")?;
+                return Ok(TypeRef::Open(count, Box::new(self.type_ref()?)));
+            }
             let mut dims = Vec::new();
             loop {
                 let low = self.expr()?;
@@ -584,10 +839,20 @@ impl Parser<'_> {
             self.expect_word("OF")?;
             return Ok(TypeRef::Array(dims, Box::new(self.type_ref()?)));
         }
-        if self.is_word("POINTER") || self.is_word("REFERENCE") || self.is_word("REF_TO") {
-            return Err(self.error("pointers and references are not supported"));
+        if self.eat_word("REF_TO") {
+            return Ok(TypeRef::Ref(Box::new(self.type_ref()?)));
         }
-        let (name, _, pos) = self.name()?;
+        if matches!(self.peek_at(1), Tok::Word(to) if to == "TO") {
+            if self.eat_word("POINTER") {
+                self.next();
+                return Ok(TypeRef::Ref(Box::new(self.type_ref()?)));
+            }
+            if self.eat_word("REFERENCE") {
+                self.next();
+                return Ok(TypeRef::Alias(Box::new(self.type_ref()?)));
+            }
+        }
+        let (name, pos) = self.full_name()?;
         // STRING[80] and STRING(80) say a length, INT(0..100) a range: neither changes the type.
         if self.eat(&Tok::LBracket) {
             self.expr()?;
@@ -652,8 +917,9 @@ impl Parser<'_> {
         self.next();
         while !self.eat_word("END_TYPE") {
             let (name, _, pos) = self.name()?;
+            let name = self.in_namespace(&name);
             self.expect(Tok::Colon)?;
-            if self.eat_word("STRUCT") {
+            let kind = if self.eat_word("STRUCT") {
                 let mut fields = Vec::new();
                 while !self.eat_word("END_STRUCT") {
                     if matches!(self.peek(), Tok::Eof) {
@@ -661,7 +927,7 @@ impl Parser<'_> {
                     }
                     fields.extend(self.var_decls()?);
                 }
-                unit.types.push(TypeDecl::Struct { name, fields, pos });
+                TypeKind::Struct(fields)
             } else if self.eat(&Tok::LParen) {
                 let mut values = Vec::new();
                 loop {
@@ -684,14 +950,20 @@ impl Parser<'_> {
                 if self.eat(&Tok::Assign) {
                     self.expr()?;
                 }
-                unit.types.push(TypeDecl::Enum { name, values, pos });
+                TypeKind::Enum(values)
             } else {
                 let ty = self.type_ref()?;
                 if self.eat(&Tok::Assign) {
                     self.init()?;
                 }
-                unit.types.push(TypeDecl::Alias { name, ty, pos });
-            }
+                TypeKind::Alias(ty)
+            };
+            unit.types.push(TypeDecl {
+                name,
+                kind,
+                pos,
+                scope: self.scope.clone(),
+            });
             self.eat(&Tok::Semi);
         }
         self.eat(&Tok::Semi);
@@ -702,7 +974,7 @@ impl Parser<'_> {
     /// only group them.
     fn configuration(&mut self, unit: &mut Unit) -> Result<(), Error> {
         self.next();
-        self.name()?;
+        unit.resources.push(self.name()?.0);
         loop {
             let word = match self.peek() {
                 Tok::Semi => {
@@ -726,16 +998,21 @@ impl Parser<'_> {
                     let block = self.var_block()?;
                     unit.globals.push(block);
                 }
-                "VAR_ACCESS" | "VAR_CONFIG" => {
+                "VAR_ACCESS" => {
+                    self.next();
                     while !self.eat_word("END_VAR") {
-                        if matches!(self.next(), Tok::Eof) {
-                            return Err(self.error("END_VAR is missing"));
-                        }
+                        unit.access.push(self.access_path()?);
+                    }
+                }
+                "VAR_CONFIG" => {
+                    self.next();
+                    while !self.eat_word("END_VAR") {
+                        unit.settings.push(self.setting()?);
                     }
                 }
                 "RESOURCE" => {
                     self.next();
-                    self.name()?;
+                    unit.resources.push(self.name()?.0);
                     if self.eat_word("ON") {
                         self.name()?;
                     }
@@ -791,29 +1068,91 @@ impl Parser<'_> {
                     };
                     self.expect(Tok::Colon)?;
                     let (program, _, _) = self.name()?;
-                    // What the instance's parameters are wired to is not the emulator's business.
-                    if self.eat(&Tok::LParen) {
-                        let mut depth = 1;
-                        while depth > 0 {
-                            match self.next() {
-                                Tok::LParen => depth += 1,
-                                Tok::RParen => depth -= 1,
-                                Tok::Eof => return Err(self.error(") is missing")),
-                                _ => {}
-                            }
-                        }
-                    }
+                    let args = if self.eat(&Tok::LParen) {
+                        self.args()?
+                    } else {
+                        Vec::new()
+                    };
                     self.expect(Tok::Semi)?;
                     unit.instances.push(Instance {
                         name: label,
                         task,
                         program,
+                        args,
                         pos,
                     });
                 }
                 other => return Err(self.error(format!("unexpected {other} in a CONFIGURATION"))),
             }
         }
+    }
+
+    /// `name : path : type READ_WRITE;`
+    fn access_path(&mut self) -> Result<AccessPath, Error> {
+        let (_, label, pos) = self.name()?;
+        self.expect(Tok::Colon)?;
+        let path = self.path()?;
+        self.expect(Tok::Colon)?;
+        let ty = self.type_ref()?;
+        let writable = self.eat_word("READ_WRITE");
+        if !writable {
+            self.eat_word("READ_ONLY");
+        }
+        self.expect(Tok::Semi)?;
+        Ok(AccessPath {
+            label,
+            path,
+            ty,
+            writable,
+            pos,
+        })
+    }
+
+    /// `path AT %QX0.1 : type := value;`
+    fn setting(&mut self) -> Result<Setting, Error> {
+        let pos = self.pos();
+        let path = self.path()?;
+        let at = match (self.eat_word("AT"), self.peek()) {
+            (false, _) => None,
+            (true, Tok::Direct(direct)) => {
+                let direct = *direct;
+                self.next();
+                Some(direct)
+            }
+            (true, other) => {
+                return Err(self.error(format!(
+                    "AT takes a direct address such as %MW100 here, not {}",
+                    other.describe()
+                )));
+            }
+        };
+        let ty = if self.eat(&Tok::Colon) {
+            Some(self.type_ref()?)
+        } else {
+            None
+        };
+        let init = self.initial()?;
+        self.expect(Tok::Semi)?;
+        Ok(Setting {
+            path,
+            at,
+            ty,
+            init,
+            pos,
+        })
+    }
+
+    /// The way to a variable from outside of its program. The resource that an address is of
+    /// makes no difference: every resource runs in one machine.
+    fn path(&mut self) -> Result<Expr, Error> {
+        if matches!(
+            (self.peek(), self.peek_at(1), self.peek_at(2)),
+            (Tok::Word(_), Tok::Dot, Tok::Direct(_))
+        ) {
+            self.next();
+            self.next();
+        }
+        self.postfix()
     }
 
     fn stmts(&mut self) -> Result<Vec<Stmt>, Error> {
@@ -826,6 +1165,12 @@ impl Parser<'_> {
                     continue;
                 }
                 Tok::Word(word) if BLOCK_ENDS.contains(&word.as_str()) => break,
+                Tok::Word(word)
+                    if matches!(word.as_str(), "METHOD" | "PROPERTY" | "ACTION")
+                        && self.is_clause(word) =>
+                {
+                    break;
+                }
                 _ => {}
             }
             if self.in_case > 0 && self.label_ahead() {
@@ -981,6 +1326,16 @@ impl Parser<'_> {
                     self.expect(Tok::Semi)?;
                     return Ok(Stmt::Assign(target, value, pos));
                 }
+                if self.eat(&Tok::Attempt) {
+                    let value = self.expr()?;
+                    self.expect(Tok::Semi)?;
+                    return Ok(Stmt::Attempt(target, value, pos));
+                }
+                if self.eat_refers() {
+                    let value = self.expr()?;
+                    self.expect(Tok::Semi)?;
+                    return Ok(Stmt::Refer(target, value, pos));
+                }
                 if matches!(target, Expr::Call(..)) {
                     self.expect(Tok::Semi)?;
                     return Ok(Stmt::Call(target, pos));
@@ -1082,7 +1437,16 @@ impl Parser<'_> {
                     expr = match self.next() {
                         Tok::Word(name) => Expr::Member(Box::new(expr), name, pos),
                         Tok::Int(bit) if (0..64).contains(&bit) => {
-                            Expr::Bit(Box::new(expr), bit as u8, pos)
+                            Expr::Part(Box::new(expr), 1, bit as u8, pos)
+                        }
+                        Tok::Part(bits, index) => Expr::Part(Box::new(expr), bits, index, pos),
+                        // PLANT.MODE#RUN: a value of an enumeration of a namespace.
+                        Tok::Typed(ty)
+                            if dotted(&expr).is_some() && matches!(self.peek(), Tok::Word(_)) =>
+                        {
+                            let namespace = dotted(&expr).unwrap_or_default();
+                            let (value, _, _) = self.name()?;
+                            Expr::EnumValue(format!("{namespace}.{ty}"), value, pos)
                         }
                         other => {
                             return Err(Error::new(
@@ -1105,8 +1469,15 @@ impl Parser<'_> {
                     self.expect(Tok::RBracket)?;
                     expr = Expr::Index(Box::new(expr), indices, pos);
                 }
+                Tok::Caret => {
+                    self.next();
+                    expr = Expr::Deref(Box::new(expr), pos);
+                }
                 Tok::LParen
-                    if matches!(expr, Expr::Name(..) | Expr::Member(..) | Expr::Index(..)) =>
+                    if matches!(
+                        expr,
+                        Expr::Name(..) | Expr::Member(..) | Expr::Index(..) | Expr::Deref(..)
+                    ) =>
                 {
                     self.next();
                     expr = Expr::Call(Box::new(expr), self.args()?, pos);
@@ -1215,6 +1586,15 @@ impl Parser<'_> {
     }
 }
 
+/// `expr` as a name with those of its namespaces before it, if it is names and dots alone.
+pub(crate) fn dotted(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Name(name, _) => Some(name.clone()),
+        Expr::Member(base, name, _) => Some(format!("{}.{name}", dotted(base)?)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1231,7 +1611,9 @@ mod tests {
             Expr::Direct(direct, _) => direct.to_string(),
             Expr::Member(base, name, _) => format!("{}.{name}", shape(base)),
             Expr::EnumValue(ty, value, _) => format!("{ty}#{value}"),
-            Expr::Bit(base, bit, _) => format!("{}.{bit}", shape(base)),
+            Expr::Part(base, 1, bit, _) => format!("{}.{bit}", shape(base)),
+            Expr::Part(base, bits, part, _) => format!("{}.{bits}x{part}", shape(base)),
+            Expr::Deref(base, _) => format!("{}^", shape(base)),
             Expr::Index(base, indices, _) => {
                 format!(
                     "{}[{}]",
@@ -1391,10 +1773,7 @@ mod tests {
         assert_eq!(names, ["Half", "Ramp", "Main"]);
         let main = &unit.pous[2];
         let vars = &main.blocks[0].vars;
-        assert_eq!(
-            vars[0].at.map(|at| at.to_string()).as_deref(),
-            Some("%MW100")
-        );
+        assert!(matches!(vars[0].at, Some(At::Direct(at)) if at.to_string() == "%MW100"));
         let Some(Init::Array(items)) = &vars[1].init else {
             panic!()
         };
@@ -1447,13 +1826,187 @@ mod tests {
         assert_eq!(error.to_string(), "p.st:3:1: expected ;, found END_PROGRAM");
         let error = parse("PROGRAM P VAR x : INT;\n x := 1; END_PROGRAM", "p.st").unwrap_err();
         assert!(error.message.contains("expected"), "{error}");
-        assert!(parse("FUNCTION_BLOCK A EXTENDS B END_FUNCTION_BLOCK", "p.st").is_err());
-        assert!(
-            parse(
-                "PROGRAM P VAR p : POINTER TO INT; END_VAR END_PROGRAM",
-                "p.st"
-            )
-            .is_err()
+        let says = |source: &str, what: &str| {
+            let error = parse(source, "p.st").unwrap_err();
+            assert!(error.message.contains(what), "{source}: {error}");
+        };
+        says("METHOD Open END_METHOD", "belongs to a function block");
+        says(
+            "FUNCTION_BLOCK B PROPERTY Speed : INT END_PROPERTY END_FUNCTION_BLOCK",
+            "PROPERTY is not supported",
         );
+        says(
+            "FUNCTION_BLOCK B METHOD M x := 1; END_FUNCTION_BLOCK",
+            "expected END_METHOD, found END_FUNCTION_BLOCK",
+        );
+        says(
+            "NAMESPACE N PROGRAM P END_PROGRAM END_NAMESPACE",
+            "expected END_NAMESPACE, found PROGRAM",
+        );
+    }
+
+    #[test]
+    fn classes_and_their_methods() {
+        let unit = parse(
+            "USING Units;
+             NAMESPACE Plant.Pumps
+               USING Plant;
+               INTERFACE Drive EXTENDS Base, Units.Other
+                 METHOD Start : BOOL VAR_INPUT speed : REAL; END_VAR END_METHOD
+               END_INTERFACE
+               FUNCTION_BLOCK ABSTRACT Motor EXTENDS Machine IMPLEMENTS Drive, Units.Counted
+                 VAR PRIVATE speed : REAL; END_VAR
+                 VAR private : INT; END_VAR
+                 METHOD PUBLIC FINAL OVERRIDE Start : BOOL
+                   VAR_INPUT speed : REAL; END_VAR
+                   THIS^.speed := speed; Start := TRUE;
+                 END_METHOD
+                 speed := 0.0;
+                 METHOD PROTECTED Stop END_METHOD
+               END_FUNCTION_BLOCK
+               TYPE Mode : (IDLE, RUN); END_TYPE
+             END_NAMESPACE
+             CLASS FINAL Counter
+               VAR n : INT; END_VAR
+               METHOD Up n := n + 1; END_METHOD
+             END_CLASS
+             FUNCTION Note VAR_INPUT x : INT; END_VAR END_FUNCTION",
+            "t.st",
+        )
+        .unwrap();
+        let names: Vec<&str> = unit.pous.iter().map(|pou| pou.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["PLANT.PUMPS.DRIVE", "PLANT.PUMPS.MOTOR", "COUNTER", "NOTE"]
+        );
+        assert_eq!(unit.types[0].name, "PLANT.PUMPS.MODE");
+        let called = |names: &[Named]| names.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+        let drive = &unit.pous[0];
+        assert_eq!(called(&drive.extends), ["BASE", "UNITS.OTHER"]);
+        assert_eq!(called(&drive.scope.using), ["UNITS", "PLANT"]);
+        assert!(drive.methods[0].ret.is_some() && drive.methods[0].body.is_empty());
+        let motor = &unit.pous[1];
+        assert!(motor.is_abstract && !motor.is_final);
+        assert_eq!(called(&motor.implements), ["DRIVE", "UNITS.COUNTED"]);
+        assert_eq!(motor.blocks[0].access, Access::Private);
+        assert_eq!(motor.blocks[1].vars[0].name, "PRIVATE");
+        assert_eq!((motor.methods.len(), motor.body.len()), (2, 1));
+        let start = &motor.methods[0];
+        assert!(start.is_final && start.is_override && start.access == Access::Public);
+        assert_eq!((start.name.as_str(), start.body.len()), ("START", 2));
+        assert!(motor.methods[1].ret.is_none());
+        let counter = &unit.pous[2];
+        assert!(counter.is_final && counter.scope.namespace.is_empty());
+        assert_eq!(counter.kind, PouKind::Class);
+        assert!(unit.pous[3].ret.is_none());
+    }
+
+    #[test]
+    fn references() {
+        let unit = parse(
+            "PROGRAM P
+               VAR
+                 a : REF_TO INT := REF(x);
+                 b : POINTER TO ARRAY[1..3] OF Plant.Motor;
+                 c : REFERENCE TO INT REF= x;
+                 d : ARRAY[*, *] OF INT;
+               END_VAR
+               r REF= x; s ?= t; s^ := a^ + b^[1].n; fb^(in := 1); SUPER^(); SUPER.Open();
+             END_PROGRAM",
+            "t.st",
+        )
+        .unwrap();
+        let pou = &unit.pous[0];
+        let types: Vec<&TypeRef> = pou.blocks[0].vars.iter().map(|var| &var.ty).collect();
+        assert!(matches!(types[0], TypeRef::Ref(to) if matches!(**to, TypeRef::Named(..))));
+        assert!(
+            matches!(types[1], TypeRef::Ref(to) if matches!(&**to, TypeRef::Array(_, of)
+                if matches!(&**of, TypeRef::Named(name, _) if name == "PLANT.MOTOR")))
+        );
+        assert!(matches!(types[2], TypeRef::Alias(_)));
+        assert!(matches!(types[3], TypeRef::Open(2, _)));
+        assert!(matches!(
+            &pou.blocks[0].vars[2].init,
+            Some(Init::Value(Expr::Call(..)))
+        ));
+        assert!(matches!(pou.body[0], Stmt::Refer(..)));
+        assert!(matches!(pou.body[1], Stmt::Attempt(..)));
+        let Stmt::Assign(target, value, _) = &pou.body[2] else {
+            panic!()
+        };
+        assert_eq!(
+            (shape(target), shape(value)),
+            ("S^".into(), "(A^ + B^[1].N)".into())
+        );
+        let called: Vec<String> = pou.body[3..]
+            .iter()
+            .map(|stmt| match stmt {
+                Stmt::Call(call, _) => shape(call),
+                _ => panic!(),
+            })
+            .collect();
+        assert_eq!(called, ["FB^(IN:=1)", "SUPER^()", "SUPER.OPEN()"]);
+        assert_eq!(
+            expr("w.%X3 + w.%B1 + w.5 + Plant.Mode#RUN"),
+            "(((W.3 + W.8x1) + W.5) + PLANT.MODE#RUN)"
+        );
+    }
+
+    #[test]
+    fn configurations_name_variables_from_outside() {
+        let unit = parse(
+            "PROGRAM Main VAR_INPUT x : INT; END_VAR VAR v AT %I* : BOOL; END_VAR END_PROGRAM
+             CONFIGURATION Plant
+               VAR_ACCESS
+                 Speed : Res0.m.pump.speed : REAL READ_WRITE;
+                 Lamp : Res0.%QX0.1 : BOOL READ_ONLY;
+                 Third : m.list[3] : INT;
+               END_VAR
+               RESOURCE Res0 ON PLC
+                 PROGRAM m : Main(x := g, y => %QW3);
+               END_RESOURCE
+               VAR_CONFIG
+                 Res0.m.v AT %IX0.3 : BOOL;
+                 Res0.m.pump.limit : REAL := 5.0;
+               END_VAR
+             END_CONFIGURATION",
+            "t.st",
+        )
+        .unwrap();
+        assert_eq!(unit.resources, ["PLANT", "RES0"]);
+        let paths: Vec<(String, bool)> = { unit.access.iter() }
+            .map(|access| (shape(&access.path), access.writable))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                ("RES0.M.PUMP.SPEED".into(), true),
+                ("%QX0.1".into(), false),
+                ("M.LIST[3]".into(), false)
+            ]
+        );
+        assert_eq!(unit.instances[0].args.len(), 2);
+        assert_eq!(unit.settings[0].at.unwrap().to_string(), "%IX0.3");
+        assert!(unit.settings[1].init.is_some() && unit.settings[1].at.is_none());
+        let at = unit.pous[0].blocks[1].vars[0].at;
+        assert_eq!(at, Some(At::Open('I')));
+    }
+
+    #[test]
+    fn words_of_the_third_edition_stay_names() {
+        let unit = parse(
+            "class := 1; final := class; method(x := 1); interface := ref; null := this;",
+            "t.st",
+        )
+        .unwrap();
+        assert_eq!(unit.pous[0].body.len(), 5);
+        parse(
+            "FUNCTION_BLOCK final
+               VAR using, internal : INT; override AT %MW1 : INT; END_VAR
+               using := internal; extends := 1;
+             END_FUNCTION_BLOCK",
+            "t.st",
+        )
+        .unwrap();
     }
 }

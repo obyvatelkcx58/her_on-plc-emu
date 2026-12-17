@@ -4,8 +4,8 @@
 //! project to: Beremiz and OpenPLC Editor keep projects in it, CODESYS, TwinCAT and others
 //! export to it. This crate turns one into Structured Text that `plc-emu-st` runs:
 //!
-//! - data types, global variables, and the configuration (resources, tasks, program
-//!   instances);
+//! - data types, pointers among them, global variables, and the configuration (resources,
+//!   tasks, program instances, access paths and `VAR_CONFIG`);
 //! - POUs with an ST body, as they are;
 //! - POUs drawn in ladder diagram (LD) or function block diagram (FBD): every rung or network
 //!   becomes statements. A contact is an `AND` of the power that comes to it, parallel branches
@@ -239,8 +239,9 @@ fn type_text(node: Node<'_, '_>) -> Result<String> {
             text.push_str("    END_STRUCT");
             text
         }
-        "pointer" | "reference" => {
-            return Err(format!("line {}: pointers are not supported", line(inner)));
+        "pointer" => {
+            let base = child(inner, "baseType").ok_or("a pointer without a base type")?;
+            format!("POINTER TO {}", type_text(base)?)
         }
         other => return Err(format!("line {}: unknown type <{other}>", line(inner))),
     })
@@ -323,9 +324,12 @@ fn var_blocks(out: &mut Output, holder: Node<'_, '_>, pou: &str) -> Result<()> {
             "tempVars" => "VAR_TEMP",
             "externalVars" => "VAR_EXTERNAL",
             "globalVars" => "VAR_GLOBAL",
+            // Those of a configuration are its access paths, which convert_configuration
+            // writes; those of a POU name no variable they lead to.
+            "accessVars" if holder.tag_name().name() == "configuration" => continue,
             "accessVars" => {
                 out.warnings.push(format!(
-                    "{pou}: VAR_ACCESS is not supported and was left out"
+                    "{pou}: VAR_ACCESS in a POU is not supported and was left out"
                 ));
                 continue;
             }
@@ -535,6 +539,45 @@ fn convert_configuration(out: &mut Output, configuration: Node<'_, '_>) -> Resul
             out.line(&format!("    PROGRAM {} : {type_name};", named(instance)?));
         }
         out.line("END_RESOURCE");
+    }
+    if let Some(paths) = child(configuration, "accessVars") {
+        out.line("VAR_ACCESS");
+        for path in children(paths, "accessVariable") {
+            let alias = attr(path, "alias").ok_or("an access path without an alias")?;
+            let to = attr(path, "instancePathAndName")
+                .ok_or_else(|| format!("the access path {alias} leads nowhere"))?;
+            let ty = child(path, "type")
+                .ok_or_else(|| format!("the access path {alias} has no type"))?;
+            let direction = match attr(path, "direction") {
+                Some("readWrite") => " READ_WRITE",
+                Some("readOnly") => " READ_ONLY",
+                _ => "",
+            };
+            out.line(&format!(
+                "    {alias} : {to} : {}{direction};",
+                type_text(ty)?
+            ));
+        }
+        out.line("END_VAR");
+    }
+    if let Some(settings) = child(configuration, "configVars") {
+        out.line("VAR_CONFIG");
+        for setting in children(settings, "configVariable") {
+            let path = attr(setting, "instancePathAndName")
+                .ok_or("a variable of VAR_CONFIG without its path")?;
+            let mut text = format!("    {path}");
+            if let Some(address) = attr(setting, "address") {
+                text.push_str(&format!(" AT {address}"));
+            }
+            let ty = child(setting, "type").ok_or_else(|| format!("{path} has no type"))?;
+            text.push_str(&format!(" : {}", type_text(ty)?));
+            if let Some(init) = child(setting, "initialValue") {
+                text.push_str(&format!(" := {}", value_text(init)?));
+            }
+            text.push(';');
+            out.line(&text);
+        }
+        out.line("END_VAR");
     }
     out.line("END_CONFIGURATION");
     out.line("");
