@@ -714,6 +714,81 @@ fn a_configuration_names_what_runs_and_how_often() {
 }
 
 #[test]
+fn two_resources_have_names_and_tasks_of_their_own() {
+    let source = "PROGRAM Count
+          VAR_EXTERNAL step : INT; END_VAR
+          VAR n : INT; END_VAR
+          n := n + step;
+        END_PROGRAM
+        CONFIGURATION Plant
+          RESOURCE Left ON PLC
+            VAR_GLOBAL step : INT := 1; END_VAR
+            TASK Cyclic(INTERVAL := T#10ms, PRIORITY := 3);
+            PROGRAM main WITH Cyclic : Count;
+          END_RESOURCE
+          RESOURCE Right ON PLC
+            VAR_GLOBAL step : INT := 2; alone : INT := 7; END_VAR
+            TASK Cyclic(INTERVAL := T#1s, PRIORITY := 1);
+            PROGRAM main WITH Cyclic : Count;
+            PROGRAM other : Count;
+          END_RESOURCE
+        END_CONFIGURATION";
+    let unit = parse(source, "test.st").unwrap();
+    let overrides = [("right.step".to_owned(), Value::Int(5))];
+    let mut m = Machine::build(&[&unit], &overrides, &mut NoHost::default()).unwrap();
+    let programs = m.programs();
+    let seen: Vec<(&str, Option<i64>, Option<i64>)> = programs
+        .iter()
+        .map(|p| (p.name.as_str(), p.interval_ms, p.priority))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("Left.main", Some(10), Some(3)),
+            ("Right.main", Some(1000), Some(1)),
+            ("other", None, None)
+        ]
+    );
+    let names: Vec<String> = m.globals().into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["Left.step", "Right.step", "alone"]);
+    assert!(m.global("step").is_none());
+    let (index, ty) = m.global("LEFT.STEP").unwrap();
+    m.store_global(index, &ty, &[], Value::Int(100));
+    m.scan(&mut NoHost::default()).unwrap();
+    assert_eq!(int(&m, "Left.main.n"), 100);
+    assert_eq!((int(&m, "Right.main.n"), int(&m, "other.n")), (5, 5));
+}
+
+#[test]
+fn a_task_interrupts_the_programs_of_its_own_resource() {
+    let mut m = build(
+        "VAR_GLOBAL go : BOOL; n : INT; log : ARRAY[1..4] OF INT; END_VAR
+        PROGRAM Slow go := TRUE; n := n + 1; log[n] := 1; END_PROGRAM
+        PROGRAM Urgent
+          VAR_INPUT mark : INT; END_VAR
+          n := n + 1; log[n] := mark;
+        END_PROGRAM
+        CONFIGURATION Plant
+          RESOURCE Left ON PLC
+            TASK Background(INTERVAL := T#100ms, PRIORITY := 5);
+            TASK Alarm(SINGLE := go, PRIORITY := 1);
+            PROGRAM slow WITH Background : Slow;
+            PROGRAM near WITH Alarm : Urgent(mark := 8);
+          END_RESOURCE
+          RESOURCE Right ON PLC
+            TASK Alarm(SINGLE := go, PRIORITY := 0);
+            PROGRAM far WITH Alarm : Urgent(mark := 9);
+          END_RESOURCE
+        END_CONFIGURATION",
+    );
+    let names: Vec<String> = m.programs().into_iter().map(|p| p.name).collect();
+    assert_eq!(names, ["near", "slow", "far"]);
+    m.run(1, &mut NoHost::default()).unwrap();
+    assert_eq!((int(&m, "log[1]"), int(&m, "log[2]")), (8, 1));
+    assert_eq!(int(&m, "n"), 2);
+}
+
+#[test]
 fn the_programs_of_a_scan_run_by_priority() {
     let m = run("VAR_GLOBAL trace : STRING; END_VAR
         PROGRAM A trace := CONCAT(trace, 'a'); END_PROGRAM

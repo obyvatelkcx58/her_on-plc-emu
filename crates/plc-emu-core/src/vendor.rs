@@ -770,6 +770,26 @@ mod tests {
     }
 
     #[test]
+    fn addresses_of_several_numbers() {
+        let text = |levels| format!("[iec.\"%IW\"]\narea = \"input\"\nlevels = {levels}");
+        let racks = Vendor::parse(&text("[64, 1]")).unwrap();
+        let at = |numbers: &[u32]| {
+            racks.locate(&DirectAddress {
+                location: 'I',
+                size: Some('W'),
+                numbers: numbers.to_vec(),
+            })
+        };
+        let located = at(&[2, 5]).unwrap();
+        assert_eq!((located.register, located.bit), (133, None));
+        let located = at(&[2, 5, 7]).unwrap();
+        assert_eq!((located.register, located.bit), (133, Some(7)));
+        assert!(at(&[2]).is_err() && at(&[2, 5, 7, 1]).is_err());
+        assert!(at(&[1024, 0]).is_err() && at(&[u32::MAX, u32::MAX]).is_err());
+        assert!(Vendor::parse(&text("[]")).is_err());
+    }
+
+    #[test]
     fn family_addresses() {
         // Modicon: %MD100 is %MW100 and %MW101.
         let modicon = Vendor::builtin("schneider-modicon").unwrap();
