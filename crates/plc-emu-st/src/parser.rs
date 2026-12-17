@@ -12,6 +12,7 @@ use crate::{
     chart::{self, Chart},
     il,
     lexer::{Tok, tokens},
+    names::{self, Names},
     value::{self, Type, Value},
 };
 
@@ -130,44 +131,6 @@ pub fn parse_expr(source: &str, file: &str) -> Result<Expr, Error> {
             "unexpected {} after the expression",
             other.describe()
         ))),
-    }
-}
-
-/// What gives the names in a body of IL their types, besides the variables of its own.
-struct Names<'p> {
-    unit: &'p Unit,
-    /// The name of the function the body is of, and the type of its result.
-    result: Option<(&'p str, &'p TypeRef)>,
-    /// The variables of the block a method is of.
-    outer: &'p [VarBlock],
-}
-
-impl Names<'_> {
-    /// The name of the type of a variable, or of the result of a function or a method.
-    fn type_of(&self, name: &str, blocks: &[VarBlock]) -> Option<String> {
-        let named = |ty: &TypeRef| match ty {
-            TypeRef::Named(ty, _) | TypeRef::Sized(ty, ..) | TypeRef::Subrange(ty, ..) => {
-                Some(ty.clone())
-            }
-            _ => None,
-        };
-        let pou = |name: &str| self.unit.pous.iter().find(|pou| pou.name == name);
-        if let Some((object, method)) = name.split_once('.') {
-            let class = self.type_of(object, blocks)?;
-            let method = pou(&class)?.methods.iter().find(|own| own.name == method)?;
-            return named(method.ret.as_ref()?);
-        }
-        let variable = { blocks.iter().chain(self.outer).chain(&self.unit.globals) }
-            .flat_map(|block| &block.vars)
-            .find(|var| var.name == name)
-            .map(|var| &var.ty);
-        let own = || { self.result }.filter(|(own, _)| *own == name).map(|(_, ty)| ty);
-        match variable.or_else(own).or_else(|| pou(name)?.ret.as_ref())? {
-            TypeRef::Array(_, of) | TypeRef::Open(_, of) => {
-                named(of).map(|ty| format!("ARRAY [] OF {ty}"))
-            }
-            ty => named(ty),
-        }
     }
 }
 
@@ -368,7 +331,7 @@ impl<'a> Parser<'a> {
             };
             match word.as_str() {
                 "PROGRAM" => {
-                    let pou = self.pou(&mut unit, &[])?;
+                    let pou = self.pou(&mut unit, None)?;
                     unit.pous.push(pou);
                 }
                 "VAR_GLOBAL" => {
@@ -400,11 +363,11 @@ impl<'a> Parser<'a> {
         };
         match word.as_str() {
             "FUNCTION_BLOCK" | "FUNCTION" => {
-                let pou = self.pou(unit, &[])?;
+                let pou = self.pou(unit, None)?;
                 unit.pous.push(pou);
             }
             "CLASS" | "INTERFACE" if self.is_clause(&word) => {
-                let pou = self.pou(unit, &[])?;
+                let pou = self.pou(unit, None)?;
                 unit.pous.push(pou);
             }
             "TYPE" => self.types(unit)?,
@@ -477,7 +440,7 @@ impl<'a> Parser<'a> {
         let (body, language) = if self.chart_ahead() {
             (self.chart(unit, &mut blocks)?, Language::Chart)
         } else {
-            self.body(unit, None, &[], &mut blocks)?
+            self.body(unit, None, None, &mut blocks)?
         };
         match self.peek() {
             Tok::Eof => {}
@@ -521,9 +484,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A program, a function block, a function, a class, an interface or a method; `outer` is the
-    /// variables of the block a method is of.
-    fn pou(&mut self, unit: &mut Unit, outer: &[VarBlock]) -> Result<Pou, Error> {
+    /// A program, a function block, a function, a class, an interface or a method; `class` is the
+    /// function block or the class a method is of.
+    fn pou(&mut self, unit: &mut Unit, class: Option<&Pou>) -> Result<Pou, Error> {
         let pos = self.pos();
         let word = match self.next() {
             Tok::Word(word) => word,
@@ -621,7 +584,7 @@ impl<'a> Parser<'a> {
                 if returns || matches!(word.as_str(), "PROPERTY" | "ACTION") {
                     return Err(self.out_of_place(&word));
                 }
-                let method = self.pou(unit, &pou.blocks)?;
+                let method = self.pou(unit, Some(&pou))?;
                 pou.methods.push(method);
             } else if body.is_none() && !matches!(kind, PouKind::Class | PouKind::Interface) {
                 if self.chart_ahead() {
@@ -639,7 +602,7 @@ impl<'a> Parser<'a> {
                 }
                 let result = pou.ret.as_ref().map(|ty| (name.as_str(), ty));
                 pou.source.from = self.pos();
-                let (statements, language) = self.body(unit, result, outer, &mut pou.blocks)?;
+                let (statements, language) = self.body(unit, result, class, &mut pou.blocks)?;
                 body = Some(statements);
                 pou.source.to = self.pos();
                 pou.source.language = language;
@@ -679,14 +642,9 @@ impl<'a> Parser<'a> {
             } else if self.eat_word("ACTION") {
                 let (name, _, pos) = self.name()?;
                 self.eat(&Tok::Colon);
-                let names = Names {
-                    unit,
-                    result: None,
-                    outer: &[],
-                };
                 let scope = format!("{}_", name.to_lowercase());
                 let body = if self.instructions_ahead() {
-                    self.instructions(&names, blocks, &scope, il::Exit::Body)?
+                    self.instructions(unit, None, None, blocks, &scope, il::Exit::Body)?
                 } else {
                     self.stmts()?
                 };
@@ -821,11 +779,6 @@ impl<'a> Parser<'a> {
         let pos = self.pos();
         let loads = ["LD", "LDN"].iter().any(|word| self.is_word(word));
         let (before, condition) = if is_il || (loads && self.instructions_ahead()) {
-            let names = Names {
-                unit,
-                result: None,
-                outer: &[],
-            };
             let scope = format!("transition{number}_");
             let name = format!("_il_{scope}result").to_uppercase();
             blocks.push(VarBlock {
@@ -843,7 +796,8 @@ impl<'a> Parser<'a> {
                     pos,
                 }],
             });
-            let before = self.instructions(&names, blocks, &scope, il::Exit::Into(&name))?;
+            let exit = il::Exit::Into(&name);
+            let before = self.instructions(unit, None, None, blocks, &scope, exit)?;
             (before, Expr::Name(name, pos))
         } else {
             let condition = self.expr()?;
@@ -927,23 +881,18 @@ impl<'a> Parser<'a> {
 
     /// The statements of a program, function block, function or method, which may be in IL,
     /// and which of the two they are; `result` is the name of a function and the type of its
-    /// result, `outer` the variables of the block a method is of.
+    /// result, `class` the function block or the class a method is of.
     fn body(
         &mut self,
         unit: &Unit,
         result: Option<(&str, &TypeRef)>,
-        outer: &[VarBlock],
+        class: Option<&Pou>,
         blocks: &mut Vec<VarBlock>,
     ) -> Result<(Vec<Stmt>, Language), Error> {
         if !self.instructions_ahead() {
             return Ok((self.stmts()?, Language::St));
         }
-        let names = Names {
-            unit,
-            result,
-            outer,
-        };
-        let body = self.instructions(&names, blocks, "", il::Exit::Program)?;
+        let body = self.instructions(unit, result, class, blocks, "", il::Exit::Program)?;
         Ok((body, Language::Il))
     }
 
@@ -1006,7 +955,9 @@ impl<'a> Parser<'a> {
     /// they need go to `blocks`, with `scope` in their names.
     fn instructions(
         &mut self,
-        names: &Names<'_>,
+        unit: &Unit,
+        result: Option<(&str, &TypeRef)>,
+        class: Option<&Pou>,
         blocks: &mut Vec<VarBlock>,
         scope: &str,
         exit: il::Exit<'_>,
@@ -1029,7 +980,18 @@ impl<'a> Parser<'a> {
         }
         source[0] = source[0].chars().skip(start.col as usize - 1).collect();
 
-        let types = |name: &str| names.type_of(name, blocks);
+        let names = Names {
+            unit,
+            scope: &self.scope,
+            result,
+            own: blocks,
+            class,
+        };
+        let types = |name: &str| {
+            let expr = parse_expr(name, self.file).ok()?;
+            let ty = { names.type_of(&expr) }.or_else(|| names.called(&expr)?.ret.clone())?;
+            names::named(&ty).map(str::to_owned)
+        };
         let first = start.line - 1;
         let converted = il::to_st(&source.join("\n"), self.file, scope, exit, &types)
             .map_err(|e| self.moved(e, |line| first + line))?;

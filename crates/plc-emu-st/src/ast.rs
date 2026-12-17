@@ -207,6 +207,21 @@ pub struct Scope {
     pub using: Vec<Named>,
 }
 
+impl Scope {
+    /// The full names `name` may stand for, the nearest first.
+    pub(crate) fn names(&self, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut namespace = self.namespace.as_str();
+        while !namespace.is_empty() {
+            out.push(format!("{namespace}.{name}"));
+            namespace = namespace.rsplit_once('.').map_or("", |(outer, _)| outer);
+        }
+        out.push(name.to_owned());
+        out.extend(self.using.iter().map(|(using, _)| format!("{using}.{name}")));
+        out
+    }
+}
+
 /// A program, a function block, a function, a class, an interface or a method.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pou {

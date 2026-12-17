@@ -61,6 +61,7 @@ mod il_writer;
 pub mod jumps;
 pub mod lexer;
 pub mod machine;
+mod names;
 pub mod parser;
 pub mod to_il;
 pub mod value;

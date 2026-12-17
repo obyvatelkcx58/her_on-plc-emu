@@ -343,16 +343,7 @@ impl<'u, 'r> Compiler<'u, 'r> {
 
     /// The full names `name` may stand for where the code being compiled is, the nearest first.
     fn full_names(&self, name: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut namespace = self.scope.namespace.as_str();
-        while !namespace.is_empty() {
-            out.push(format!("{namespace}.{name}"));
-            namespace = namespace.rsplit_once('.').map_or("", |(outer, _)| outer);
-        }
-        out.push(name.to_owned());
-        for (using, _) in &self.scope.using {
-            out.push(format!("{using}.{name}"));
-        }
+        let mut out = self.scope.names(name);
         out.retain(|full| self.may_see(full));
         out
     }
