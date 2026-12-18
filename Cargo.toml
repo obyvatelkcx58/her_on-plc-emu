@@ -1,6 +1,11 @@
 [workspace]
 members = ["crates/*"]
-exclude = ["./crates/plc-emu-tests"]
+exclude = [
+    "./crates/plc-emu-tests",
+    "./crates/plc-emu-tests-e2e",
+    "./crates/plc-emu-tests-integration",
+    "./crates/plc-emu-tests-smoke",
+]
 # What cargo run and cargo build mean without -p: the emulator's binary, plc-emu.
 default-members = ["crates/plc-emu"]
 resolver = "3"
