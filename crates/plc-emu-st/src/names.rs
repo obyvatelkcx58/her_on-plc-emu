@@ -104,7 +104,7 @@ impl<'a> Names<'a> {
     }
 
     /// What a type is that only gives another one a name.
-    fn plain(&self, mut ty: TypeRef) -> TypeRef {
+    pub fn plain(&self, mut ty: TypeRef) -> TypeRef {
         // As many times as there are types: one more goes round in a circle.
         for _ in 0..=self.unit.types.len() {
             ty = match ty {

@@ -34,13 +34,13 @@ impl Space {
         }
     }
 
-    fn set(&mut self, address: u16, value: u16) {
-        match self.index(address) {
-            Some(index) => self.cells[index] = value,
-            None => {
-                self.stray.insert(address, value);
-            }
-        }
+    /// Puts `value` at `address`, and says whether it is another one than before.
+    fn set(&mut self, address: u16, value: u16) -> bool {
+        let before = match self.index(address) {
+            Some(index) => std::mem::replace(&mut self.cells[index], value),
+            None => self.stray.insert(address, value).unwrap_or(0),
+        };
+        before != value
     }
 }
 
@@ -50,6 +50,7 @@ pub struct Memory {
     spaces: [Space; 4],
     /// Which space holds each area: its own, or another's when two areas are one memory.
     held_by: [usize; 4],
+    changes: u64,
 }
 
 impl Memory {
@@ -88,7 +89,16 @@ impl Memory {
                 }
             }
         }
-        Memory { spaces, held_by }
+        Memory {
+            spaces,
+            held_by,
+            changes: 0,
+        }
+    }
+
+    /// How many times a cell has changed: as long as it is the same, so are the cells.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     fn space(&self, area: Area) -> &Space {
@@ -112,7 +122,8 @@ impl Memory {
         } else {
             value
         };
-        self.spaces[self.held_by[area.index()]].set(address, value);
+        let changed = self.spaces[self.held_by[area.index()]].set(address, value);
+        self.changes += u64::from(changed);
     }
 
     /// `count` cells from `address`; what lies past the end of the area reads 0.
@@ -162,6 +173,21 @@ mod tests {
         // The last register of the area.
         memory.write(Area::HoldingRegister, 65535, &[1, 2]);
         assert_eq!(memory.read(Area::HoldingRegister, 65535, 2), [1, 0]);
+    }
+
+    #[test]
+    fn counts_what_changes() {
+        let mut memory = Memory::new(&[(Area::HoldingRegister, 100, 4)], true, false);
+        memory.write(Area::HoldingRegister, 100, &[7, 0, 9]);
+        assert_eq!(memory.changes(), 2);
+        memory.write(Area::InputRegister, 100, &[7, 0, 9]);
+        memory.set(Area::HoldingRegister, 9000, 0);
+        assert_eq!(memory.changes(), 2);
+        memory.set(Area::InputRegister, 102, 8);
+        memory.set(Area::HoldingRegister, 9000, 42);
+        memory.set(Area::Coil, 3, 0xFF00);
+        memory.set(Area::Coil, 3, 1);
+        assert_eq!(memory.changes(), 5);
     }
 
     #[test]

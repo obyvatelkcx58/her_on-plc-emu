@@ -216,16 +216,22 @@ const WORLD: &str = "VAR_GLOBAL BELL : BOOL; END_VAR
 
 /// The file of that site, in a folder of its own for the test `name`.
 fn counting(name: &str) -> std::path::PathBuf {
-    let folder = std::env::temp_dir().join(format!("plc-emu-parts-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(&folder).expect("a folder");
     let site = SITE.replace("maps =", "initial = { divisor = 1 }\n    maps =");
-    for (file, text) in [
+    let files = [
         ("count.st", COUNT),
         ("map.toml", MAP),
         ("site.toml", &site),
         ("world.st", WORLD),
-    ] {
+    ];
+    written(name, &files)
+}
+
+/// The site of these files, in a folder of its own for the test `name`.
+fn written(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let folder = std::env::temp_dir().join(format!("plc-emu-parts-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).expect("a folder");
+    for (file, text) in files {
         std::fs::write(folder.join(file), text).expect("a file");
     }
     folder.join("site.toml")
@@ -277,6 +283,54 @@ fn whole(running: &Running, device: usize, variable: &str) -> i64 {
     match runtime.watch(Some(device), variable) {
         Some(Value::Int(n)) => n,
         other => panic!("{variable}: {other:?}"),
+    }
+}
+
+/// Two devices hand each other a number, which `near` raises once `far` has it: it goes there and
+/// back as often as they scan, or every other time if both scan at almost the same moment.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_hears_what_a_scan_changed_at_once() {
+    let site = r#"
+        [[devices]]
+        name = "near"
+        listen = "127.0.0.1:0"
+        maps = ["map.toml"]
+        programs = ["throw.st"]
+        scan = "10ms"
+
+        [[devices]]
+        name = "far"
+        listen = "127.0.0.1:0"
+        unit_id = 2
+        maps = ["map.toml"]
+        programs = ["back.st"]
+        scan = "10ms"
+    "#;
+    let files = [
+        (
+            "throw.st",
+            "PROGRAM Throw IF FAR.ball = ball THEN ball := ball + 1; END_IF; END_PROGRAM",
+        ),
+        ("back.st", "PROGRAM Back ball := NEAR.ball; END_PROGRAM"),
+        (
+            "map.toml",
+            "[points]\nball = { address = 40001, type = 'uint32' }\n",
+        ),
+        ("site.toml", site),
+    ];
+    let (near, _far) = near_and_far(&written("ball", &files)).await;
+    let scans = || near.runtime.lock().expect("the runtime").stations[0].scans as f64;
+    let rounds = || get(&near, "near", "ball");
+    let begun = Instant::now();
+    loop {
+        let before = (scans(), rounds());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (scans, rounds) = (scans() - before.0, rounds() - before.1);
+        if rounds * 3.0 > scans {
+            break;
+        }
+        let late = begun.elapsed() >= PATIENCE;
+        assert!(!late, "{rounds} rounds in {scans} scans");
     }
 }
 

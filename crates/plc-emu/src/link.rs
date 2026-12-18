@@ -13,9 +13,10 @@
 //! runs all of it. Every part reads the same site file. It runs the programs of its own devices
 //! and puts them on the network; the main part, which the others join, runs the world too. Of the
 //! rest of the site a part holds the values: the devices' and the world's global variables, so a
-//! program finds `PUMP_1.speed` as if the pump ran beside it. A change is in the next part within
-//! [`EVERY`] and the time the network takes; between two parts that joined it goes through the
-//! main one, and takes twice that.
+//! program finds `PUMP_1.speed` as if the pump ran beside it. What a scan changed is in the next
+//! part within [`EVERY`] and the time the network takes, most of it at once, and what a master or
+//! the REST API changed within twice that; between two parts that joined it goes through the main
+//! one, and takes twice as long.
 //!
 //! - Each part scans on a clock of its own: two devices may act on a change from another part a
 //!   scan apart, where in one process they do in the same cycle.
@@ -39,7 +40,8 @@
 //! On the wire a message is a line of JSON. The part that joins says what site it has and what
 //! it runs (`Hello`), and the main part answers with what it keeps of that, or why not
 //! (`Welcome`). From then on the two take turns: the one that joined says what changed and what
-//! happened since the last time (`Word`), and the main one what changed (`News`).
+//! happened since the last time (`Word`), and the main one what changed (`News`). Whose turn it is
+//! speaks once something has scanned there, or after [`EVERY`].
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -58,6 +60,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufStream},
     net::{TcpListener, TcpStream},
+    sync::watch,
     task::JoinSet,
     time::{sleep, timeout},
 };
@@ -67,8 +70,8 @@ use crate::{
     runtime::Runtime,
 };
 
-/// How long a part that joined waits between two exchanges.
-pub const EVERY: Duration = Duration::from_millis(20);
+/// How long an end whose turn it is to speak waits for a scan to end.
+pub const EVERY: Duration = Duration::from_millis(5);
 
 /// How long an end waits for the other before it takes it for gone.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -308,6 +311,11 @@ impl Shared {
         self.joined().values().copied().flatten().collect()
     }
 
+    /// How many times the memory of the device at `place` has changed; the world's is not counted.
+    fn changes(&self, place: usize) -> Option<u64> {
+        Some(self.devices.get(place)?.image().changes())
+    }
+
     /// Holds a place still, gives `change` its cells, and puts back those it says it changed.
     fn hold(&self, place: usize, change: impl FnOnce(&mut [Cell]) -> Vec<usize>) {
         if let Some(device) = self.devices.get(place) {
@@ -399,6 +407,11 @@ fn reach(at: SocketAddr, from: IpAddr) -> Option<SocketAddr> {
     (!at.ip().is_loopback() || from.is_loopback()).then_some(at)
 }
 
+/// Waits until a scan has ended since the last time, for as long as `at_most`.
+async fn a_scan(scans: &mut watch::Receiver<u64>, at_most: Duration) {
+    let _ = timeout(at_most, scans.changed()).await;
+}
+
 /// One end of a link.
 #[derive(Debug)]
 pub(crate) struct End {
@@ -406,6 +419,10 @@ pub(crate) struct End {
     wire: BufStream<TcpStream>,
     /// What the other end has of each place; nothing before the first exchange.
     seen: Vec<Vec<Cell>>,
+    /// [`Shared::changes`] of each place when this end last looked for what to tell.
+    looked: Vec<Option<u64>>,
+    /// Changes when something has scanned here.
+    scans: watch::Receiver<u64>,
     /// What the main part keeps of this one, if the site keeps values, and when this part last
     /// looked whether it still holds that.
     kept: Option<(Kept, Instant)>,
@@ -414,8 +431,15 @@ pub(crate) struct End {
 impl End {
     fn new(site: Arc<Shared>, stream: TcpStream) -> Result<End> {
         stream.set_nodelay(true)?;
+        let scans = site
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scanned();
         Ok(End {
             seen: vec![Vec::new(); site.here.len()],
+            looked: vec![None; site.here.len()],
+            scans,
             wire: BufStream::new(stream),
             site,
             kept: None,
@@ -450,15 +474,22 @@ impl End {
     fn tell(&mut self, which: impl Fn(usize) -> bool) -> News {
         let mut news = News::new();
         for (place, seen) in self.seen.iter_mut().enumerate() {
-            if which(place) {
-                self.site.hold(place, |now| {
-                    let runs = fresh(now, seen);
-                    if !runs.is_empty() {
-                        news.push((place, runs));
-                    }
-                    Vec::new()
-                });
+            if !which(place) {
+                continue;
             }
+            // Counted before the cells are read: one that changes in between is told the next time.
+            let changes = self.site.changes(place);
+            if changes.is_some() && changes == self.looked[place] {
+                continue;
+            }
+            self.looked[place] = changes;
+            self.site.hold(place, |now| {
+                let runs = fresh(now, seen);
+                if !runs.is_empty() {
+                    news.push((place, runs));
+                }
+                Vec::new()
+            });
         }
         news
     }
@@ -561,6 +592,7 @@ async fn serve(stream: TcpStream, from: SocketAddr, site: Arc<Shared>) {
             if let (Some(keeper), Some(kept)) = (&site.keeper, word.kept) {
                 keeper.hear(kept);
             }
+            a_scan(&mut end.scans, EVERY).await;
             let news = end.tell(|_| true);
             end.send(&news).await?;
         }
@@ -631,8 +663,9 @@ pub(crate) async fn follow(address: String, site: Arc<Shared>, end: Joined) {
     loop {
         let talk = async {
             loop {
-                sleep(EVERY).await;
-                end.lock().await.exchange(|_| true, false).await?;
+                let mut end = end.lock().await;
+                a_scan(&mut end.scans, EVERY).await;
+                end.exchange(|_| true, false).await?;
             }
         };
         let gone: Result<()> = talk.await;
@@ -746,6 +779,18 @@ mod tests {
             assert_eq!(pair.told_by_main, pair.told_by_part, "round {round}");
             assert!(fresh(&pair.main, &mut pair.told_by_main).is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn an_end_waits_for_a_scan_and_no_longer_than_it_may() {
+        let (scanned, mut scans) = watch::channel(0);
+        let begun = Instant::now();
+        a_scan(&mut scans, Duration::from_millis(2)).await;
+        assert!(begun.elapsed() >= Duration::from_millis(2));
+        // One that ended while the other end had its turn counts.
+        scanned.send_modify(|count| *count += 1);
+        a_scan(&mut scans, PATIENCE).await;
+        assert!(begun.elapsed() < PATIENCE);
     }
 
     #[test]

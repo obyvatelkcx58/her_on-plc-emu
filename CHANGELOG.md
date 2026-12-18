@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.1] - 2026-12-17
+
+### Changed
+
+- The parts of a site tell each other what a scan changed as soon as it ends, and any other change within 10 ms. Before, they did so every 20 ms, so that a device could act on the values of one in another part a scan or more too late. The link compares only the devices in which something has changed, so it takes no more of the processor than before, but on a site where something scans all the time. See "A site in parts" in the README.
+
+### Fixed
+
+- `plc-emu convert`: the Instruction List of a `FOR` ends as the `FOR` does when its end is a variable that holds the greatest value of its type, and when its counter has a subrange, `hour : INT (0..23)`, or a named type. Before, the Instruction List went on for ever, or stopped the device with a value outside the subrange.
+
 ## [0.13.0] - 2026-12-17
 
 Structured Text, Instruction List and the textual charts follow IEC 61131-3 in full. Programs that the standard refuses, and that ran before, may now be refused when they are read: run `plc-emu check` on a site before the update. What still runs beyond the standard is listed in "Beyond the standard" in the README.
