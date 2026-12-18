@@ -15,6 +15,14 @@ path = "src/lib.rs"
 name = "plc-emu"
 path = "src/main.rs"
 
+[[test]]
+name = "mix"
+path = "../../tests/mix.rs"
+
+[[test]]
+name = "mix2"
+path = "../plc-emu-tests/mix.rs"
+
 [dependencies]
 plc-emu-core.workspace = true
 plc-emu-modbus.workspace = true

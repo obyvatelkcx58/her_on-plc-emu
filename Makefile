@@ -21,14 +21,30 @@ TOKIO_SERIAL = -p plc-emu-serial -p plc-emu-modbus-rtu --features tokio-serial
 	trivy-install \
 	scan \
 	trivy \
+	audit \
+	licenses \
+	license-check \
+	deny \
+	deny-all \
+	security \
+	sec \
+	ci \
+	cargo-sort \
+	cargo-generate-lockfile \
+	rust-apply-base-toml-files \
+	fix-scripts \
+	pre-commit-install \
+	pre-commit-run \
+	git-submodules-update \
+	git-pull \
+	cargo-fmt \
+	fmt \
+	clippy \
 	run \
 	check \
 	scenarios \
-	fmt \
 	fmt-check \
-	clippy \
 	lint \
-	pre-commit-install \
 	clean
 
 help: ## Show available targets
@@ -56,6 +72,47 @@ scan: ## Run Trivy and fail on HIGH/CRITICAL vulnerabilities
 
 trivy: scan ## Alias for scan
 
+audit: ## Run RustSec advisory checks with cargo-audit
+	$(CARGO) audit --format terminal
+	@echo $$?
+
+licenses: ## List licenses in the active workspace dependency graph
+	$(CARGO) deny --workspace --all-features --exclude-dev list
+	@echo $$?
+
+license-check: ## Run cargo-deny license policy checks from deny.toml
+	$(CARGO) deny --workspace --all-features --exclude-dev check licenses --show-stats
+	@echo $$?
+
+deny: ## Run cargo-deny advisories check using the workspace graph
+	$(CARGO) deny --workspace --all-features --exclude-dev check advisories
+	@echo $$?
+
+deny-all: ## Run all configured cargo-deny checks from deny.toml
+	$(CARGO) deny --workspace --all-features --exclude-dev check all
+	@echo $$?
+
+security: ## Run the default security checks (all of them run even if one fails; exit code is non-zero if any failed)
+	$(MAKE) --keep-going audit deny scan
+
+sec: security ## Alias for security
+
+ci: build test security ## Run the local CI bundle
+
+cargo-sort: ## Sort all Cargo.toml files inside the project
+	python3 ./her_on-scripts-dev-rust-env-setup/scripts/cargo-sort.py --use-cwd
+
+cargo-generate-lockfile: ## (Re)generate all cargo .lock files inside the project
+	find . -name Cargo.lock -not -path '*/target/*' -delete
+	## for d in . crates/*/; do (cd "$d" && [ -f Cargo.toml ] && cargo generate-lockfile); done
+	python3 ./her_on-scripts-dev-rust-env-setup/scripts/cargo-generate-lockfile.py --use-cwd
+
+rust-apply-base-toml-files: ## Apply base Rust .toml files
+	python3 ./her_on-scripts-dev-rust-env-setup/scripts/rust-apply-base-toml-files.py --mode copy --force
+
+fix-scripts: ## Fix .sh and .py scripts new line endings and missing +x permissions
+	bash ./her_on-scripts-dev-rust-env-setup/scripts/perms.sh --use-cwd --skip her_on-scripts-dev-rust-env-setup
+
 run: ## Run a site and its REST API (SITE=..., the example pump station by default)
 	$(PLC_EMU) run $(SITE)
 
@@ -78,8 +135,28 @@ clippy: ## Lint the code, warnings are errors
 
 lint: fmt-check clippy ## fmt-check and clippy
 
-pre-commit-install: ## Install the hooks of .pre-commit-config.yaml, once per clone
-	pre-commit install
+pre-commit-install: ## (Re)installs pre-commit hooks defined in the .pre-commit-config.yaml
+	pre-commit uninstall 2>/dev/null || true
+	pre-commit install --install-hooks
+
+pre-commit-run: ## Run pre-commit against all files in the current repository no matter their git status is and whether they are staged or not
+	$(MAKE) fix-scripts
+	pre-commit run --all-files
+
+git-submodules-update: ## Update git submodules to the latest commit on their respective branches
+	bash ./PCS.RustScripts/scripts/git-sync-submodules.sh --no-recursive
+
+git-pull: ## Pull the latest changes from the remote repository and all submodules recursively (matching their respective upstream commit hashes)
+	git pull --all --recurse-submodules
+
+fmt: ## Format Rust code
+	$(CARGO) +nightly fmt --all
+
+cargo-fmt: # Alias for make fmt
+	$(MAKE) fmt
+
+clippy: ## Run Clippy and reject warnings
+	$(CARGO) clippy --locked $(WORKSPACE_FLAGS) -- -D warnings
 
 clean: ## Remove what cargo built
 	$(CARGO) clean
