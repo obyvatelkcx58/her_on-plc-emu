@@ -934,6 +934,8 @@ pub struct Runtime {
     clock: Clock,
     rng: Rng,
     started: Instant,
+    /// Counts the steps that scanned something.
+    scanned: watch::Sender<u64>,
     /// What converting PLCopen files left out.
     pub warnings: Vec<String>,
     /// The `ASSERT`s that failed.
@@ -1087,11 +1089,17 @@ impl Runtime {
             clock,
             rng,
             started: Instant::now(),
+            scanned: watch::channel(0).0,
             warnings: sources.warnings,
             asserts: Asserts::default(),
         };
         runtime.cold_start_all();
         Ok(runtime)
+    }
+
+    /// Changes whenever something here has scanned, which is when programs have changed values.
+    pub(crate) fn scanned(&self) -> watch::Receiver<u64> {
+        self.scanned.subscribe()
     }
 
     /// Seconds since the runtime was built, in real time.
@@ -1196,13 +1204,19 @@ impl Runtime {
                 station.ticks.send_modify(|count| *count += 1);
             }
         }
+        let mut scanned = false;
         if self.world.as_ref().is_some_and(|w| w.next_ms <= now) {
             self.scan_world(now);
+            scanned = true;
         }
         for at in 0..self.stations.len() {
             if self.stations[at].next_ms <= now {
                 self.scan_device(at, now);
+                scanned = true;
             }
+        }
+        if scanned {
+            self.scanned.send_modify(|count| *count += 1);
         }
         let next = self.due();
         if next == f64::MAX {
