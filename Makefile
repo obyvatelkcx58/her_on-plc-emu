@@ -4,6 +4,9 @@ SHELL := /bin/bash
 
 CARGO ?= cargo
 TRIVY ?= trivy
+# What scan leaves out: modbusctl, the Go tool of the end-to-end tests, which the emulator neither
+# links nor ships.
+TRIVY_SKIP_DIRS ?= --skip-dirs deps/modbusctl
 # The site of run and check, and the scenarios of scenarios.
 SITE ?= examples/pumping/site.toml
 SCENARIOS ?= examples/pumping/tests/*.toml
@@ -18,6 +21,10 @@ TOKIO_SERIAL = -p plc-emu-serial -p plc-emu-modbus-rtu --features tokio-serial
 	release \
 	test \
 	t \
+	test-smoke \
+	test-integration \
+	test-e2e \
+	modbusctl \
 	trivy-install \
 	scan \
 	trivy \
@@ -59,10 +66,25 @@ release: ## Build plc-emu optimised: target/release/plc-emu
 	$(CARGO) build --release -p plc-emu
 
 test: ## Run the unit tests, the doc tests and the scenarios of the examples
+	$(CARGO) test-smoke
 	$(CARGO) test --workspace --no-fail-fast
 	$(CARGO) test $(TOKIO_SERIAL)
+	$(CARGO) test-integration
+	$(CARGO) test-e2e
 
 t: test ## Short for test
+
+test-smoke: ## Run the smoke tests: the program checks a site, runs one and stops
+	$(CARGO) test -p plc-emu-tests-smoke
+
+test-integration: ## Run the integration tests: Modbus TCP, RTU and REST on one site
+	$(CARGO) test -p plc-emu-tests-integration
+
+test-e2e: modbusctl ## Run the end-to-end tests: modbusctl, a Modbus master, asks a site
+	$(CARGO) test -p plc-emu-tests-e2e -- --include-ignored
+
+modbusctl: ## Build modbusctl, the master of the end-to-end tests (deps/modbusctl)
+	bash ./scripts/build-modbusctl.sh
 
 trivy-install: ## Install Trivy
 	curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin v0.76.0
@@ -144,19 +166,13 @@ pre-commit-run: ## Run pre-commit against all files in the current repository no
 	pre-commit run --all-files
 
 git-submodules-update: ## Update git submodules to the latest commit on their respective branches
-	bash ./PCS.RustScripts/scripts/git-sync-submodules.sh --no-recursive
+	bash ./her_on-scripts-dev-rust-env-setup/scripts/git-sync-submodules.sh --no-recursive
 
 git-pull: ## Pull the latest changes from the remote repository and all submodules recursively (matching their respective upstream commit hashes)
 	git pull --all --recurse-submodules
 
-fmt: ## Format Rust code
-	$(CARGO) +nightly fmt --all
-
 cargo-fmt: # Alias for make fmt
 	$(MAKE) fmt
-
-clippy: ## Run Clippy and reject warnings
-	$(CARGO) clippy --locked $(WORKSPACE_FLAGS) -- -D warnings
 
 clean: ## Remove what cargo built
 	$(CARGO) clean

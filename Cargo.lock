@@ -436,9 +436,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "log"
@@ -571,7 +571,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "plc-emu"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-core"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-modbus"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "plc-emu-core",
  "tokio",
@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-modbus-rtu"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "plc-emu-core",
  "plc-emu-modbus",
@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-modbus-tcp"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "plc-emu-core",
  "plc-emu-modbus",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-plcopen"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "plc-emu-st",
  "roxmltree",
@@ -648,14 +648,14 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-rt"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "plc-emu-serial"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "libc",
  "serde",
@@ -667,7 +667,43 @@ dependencies = [
 
 [[package]]
 name = "plc-emu-st"
-version = "0.13.1"
+version = "0.14.0"
+
+[[package]]
+name = "plc-emu-tests"
+version = "0.14.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "plc-emu-tests-e2e"
+version = "0.14.0"
+dependencies = [
+ "plc-emu",
+ "plc-emu-tests",
+ "serde_json",
+]
+
+[[package]]
+name = "plc-emu-tests-integration"
+version = "0.14.0"
+dependencies = [
+ "plc-emu",
+ "plc-emu-tests",
+ "serde_json",
+ "tokio",
+ "tokio-modbus",
+]
+
+[[package]]
+name = "plc-emu-tests-smoke"
+version = "0.14.0"
+dependencies = [
+ "plc-emu",
+ "plc-emu-tests",
+ "serde_json",
+]
 
 [[package]]
 name = "proc-macro2"

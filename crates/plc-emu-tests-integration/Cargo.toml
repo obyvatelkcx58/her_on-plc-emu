@@ -1,0 +1,20 @@
+[package]
+name = "plc-emu-tests-integration"
+description = "Integration tests: a site asked by Modbus TCP, by Modbus RTU and by its REST API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+plc-emu.workspace = true
+plc-emu-tests.workspace = true
+
+serde_json.workspace = true
+tokio.workspace = true
+tokio-modbus.workspace = true
+
+[lints]
+workspace = true

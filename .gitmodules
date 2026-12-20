@@ -3,3 +3,8 @@
 	url = https://github.com/obyvatelkcx58/her_on-scripts-dev-rust-env-setup.git
     branch = master
     update = checkout
+[submodule "deps/modbusctl"]
+	path = deps/modbusctl
+	url = https://github.com/otfabric/modbusctl.git
+	tag = v3.8.0
+	update = checkout

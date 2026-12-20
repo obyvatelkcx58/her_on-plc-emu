@@ -13,6 +13,8 @@ This repository is a PLC emulator: Modbus devices, on TCP and on serial lines, t
 It provides:
 - `crates/plc-emu` - the `plc-emu` command: `run`, `check`, `test`, `probe`, `vendors`, `libraries`, `convert`.
 - `crates/plc-emu-core`, `plc-emu-st`, `plc-emu-plcopen`, `plc-emu-modbus`, `plc-emu-modbus-tcp`, `plc-emu-modbus-rtu`, `plc-emu-serial`, `plc-emu-rt` - the device, Structured Text, PLCopen XML, Modbus and its two frontends, the serial ports, and the real-time settings of the scan thread (see the crate table of `README.md`).
+- `crates/plc-emu-tests`, `plc-emu-tests-smoke`, `plc-emu-tests-integration`, `plc-emu-tests-e2e` - the tests of the emulator as a whole and what they share; `tests/` - a test of the repository as a whole.
+- `deps/` - what the tests need and Rust does not bring, as git submodules: `modbusctl`, the Modbus master of the end-to-end tests.
 - `vendors/` - the built-in vendors, one TOML file per family of controllers.
 - `st/` - the built-in libraries of function blocks (`lib:control`).
 - `examples/` - sites to learn from, with their scenario tests: `cargo test` runs them.
@@ -29,6 +31,7 @@ It provides:
 - make
 - pre-commit (`make pre-commit-install`) for the hooks of `.pre-commit-config.yaml`
 - Optional: a Modbus TCP master (mbpoll, QModMaster, ...) to look at a running site
+- For the end-to-end tests (`make test-e2e`): Go, or podman or docker, to build modbusctl. Without Go, `scripts/build-modbusctl.sh` installs it with apt-get or dnf
 
 ## Versioning and Changelog
 
@@ -68,11 +71,13 @@ Before making changes, read:
 - No `unwrap`, `expect` or `panic!` outside tests, but for what cannot fail; an error says what was wrong and where (file, line, name).
 - A new key of a site, map, vendor or scenario keeps `deny_unknown_fields`, gets a default that keeps the files of old working, and is documented where its format is.
 - Unit tests next to the code, integration tests in `tests/`, the behaviour of a whole site as a scenario in `examples/*/tests`.
+- The emulator as a whole in `crates/plc-emu-tests-smoke` (the program), `plc-emu-tests-integration` (a site through its three interfaces) and `plc-emu-tests-e2e` (a site asked by modbusctl): they run the site of `crates/plc-emu-tests/site`.
 
 ## Validation
 
 - `make fmt-check`, `make clippy` and `make test` pass: unit tests, doc tests and the scenarios of the examples.
 - `make check` reads the example site and its programs, `make scenarios` runs its scenario tests.
+- `make test-e2e` passes where the change touches what a device answers on the wire: it builds modbusctl and runs the end-to-end tests.
 - A vendor: `plc-emu vendors NAME` prints it as it is read; a scenario shows what it changes.
 - Timing and the wire: try them with a Modbus master and, where they imitate a real controller, compare with `plc-emu probe` of one.
 - `make` lists the Makefile targets, `make -n <target>` shows what a target runs.
