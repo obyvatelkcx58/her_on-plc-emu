@@ -3,6 +3,8 @@
 
 use std::process::Command;
 
+use googletest::prelude::*;
+
 const PROGRAM: &str = env!("CARGO_BIN_EXE_plc-emu-tests-smoke");
 
 /// What the program gives for `arguments`: whether it ended well, what it printed, and what it
@@ -24,6 +26,17 @@ fn it_says_its_name_and_the_version_of_the_engine() {
     assert_eq!(
         said,
         format!("plc-emu-tests-smoke {version} (plc-emu {version})\n")
+    );
+}
+
+#[gtest]
+fn help_cli_command() {
+    let (well, said, _) = program(&["--help"]);
+    assert!(well);
+    println!("{}", said);
+    expect_that!(
+        said,
+        contains_substring("Usage: plc-emu-tests-smoke <COMMAND>")
     );
 }
 

@@ -13,6 +13,7 @@ plc-emu.workspace = true
 
 [dev-dependencies]
 plc-emu-tests.workspace = true
+googletest = "~0.14.4"
 
 serde_json.workspace = true
 

@@ -77,13 +77,13 @@ test: ## Run the unit tests, the doc tests and the scenarios of the examples
 t: test ## Short for test
 
 test-smoke: ## Run the smoke tests: the program checks a site, runs one and stops
-	$(CARGO) test -p plc-emu-tests-smoke
+	$(CARGO) test -p plc-emu-tests-smoke --no-fail-fast
 
 test-integration: ## Run the integration tests: Modbus TCP, RTU and REST on one site
-	$(CARGO) test -p plc-emu-tests-integration
+	$(CARGO) test -p plc-emu-tests-integration --no-fail-fast
 
 test-e2e: modbusctl ## Run the end-to-end tests: modbusctl, a Modbus master, asks a site
-	$(CARGO) test -p plc-emu-tests-e2e -- --include-ignored
+	$(CARGO) test -p plc-emu-tests-e2e --no-fail-fast -- --include-ignored
 
 modbusctl: ## Build modbusctl, the master of the end-to-end tests (deps/modbusctl)
 	bash ./scripts/build-modbusctl.sh
