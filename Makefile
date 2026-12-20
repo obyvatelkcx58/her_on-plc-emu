@@ -14,6 +14,8 @@ SCENARIOS ?= examples/pumping/tests/*.toml
 PLC_EMU = $(CARGO) run -q -p plc-emu --
 # What the feature tokio-serial changes: off by default, so it is linted and tested apart.
 TOKIO_SERIAL = -p plc-emu-serial -p plc-emu-modbus-rtu --features tokio-serial
+# Run by test-smoke, test-integration and test-e2e: test leaves them out of its workspace run.
+TEST_CRATES_EXCLUDED = --exclude plc-emu-tests-smoke --exclude plc-emu-tests-integration --exclude plc-emu-tests-e2e
 
 .PHONY: help \
 	build \
@@ -66,11 +68,11 @@ release: ## Build plc-emu optimised: target/release/plc-emu
 	$(CARGO) build --release -p plc-emu
 
 test: ## Run the unit tests, the doc tests and the scenarios of the examples
-	$(CARGO) test-smoke
-	$(CARGO) test --workspace --no-fail-fast
+	$(MAKE) test-smoke
+	$(CARGO) test --workspace --no-fail-fast $(TEST_CRATES_EXCLUDED)
 	$(CARGO) test $(TOKIO_SERIAL)
-	$(CARGO) test-integration
-	$(CARGO) test-e2e
+	$(MAKE) test-integration
+	$(MAKE) test-e2e
 
 t: test ## Short for test
 
