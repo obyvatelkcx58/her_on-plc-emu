@@ -1,0 +1,20 @@
+# The thermostat of the tests' site. On some controllers functions 3 and 4 read the same words, and
+# functions 1 and 2 the same bits: the input registers and the discrete input have numbers that
+# no holding register and no coil has.
+
+[map]
+name = "Thermostat"
+description = "A thermostat, for the tests"
+address_base = 1
+
+[points]
+temperature = { address = 40001, type = "float32", unit = "°C", initial = 19.5, description = "The room: nothing warms it, a test sets it" }
+setpoint    = { address = 40003, type = "float32", unit = "°C", access = "read-write", min = 5, max = 30, initial = 21.0 }
+scans       = { address = 40005, type = "uint32", description = "How many times the program ran" }
+starts      = { address = 40007, type = "uint16", description = "How many times the heating started" }
+humidity    = { address = 40008, type = "int16", scale = 0.1, unit = "%", initial = 45.5 }
+model       = { address = 40011, type = "string", length = 8, initial = "TH-100" }
+energy      = { address = 30101, type = "float64", unit = "kWh", initial = 1234.5 }
+enable      = { address = 1, type = "bool", access = "read-write", description = "Coil 1" }
+heating     = { address = 2, type = "bool", description = "Coil 2" }
+windowOpen  = { address = 10011, type = "bool", description = "Discrete input 11" }

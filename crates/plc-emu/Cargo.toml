@@ -15,6 +15,10 @@ path = "src/lib.rs"
 name = "plc-emu"
 path = "src/main.rs"
 
+[[test]]
+name = "builtins"
+path = "../../tests/builtins.rs"
+
 [dependencies]
 plc-emu-core.workspace = true
 plc-emu-modbus.workspace = true

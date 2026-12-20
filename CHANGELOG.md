@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-12-20
+
+### Added
+
+- Tests of the emulator as a whole, in crates of their own: smoke tests of the program (`plc-emu-tests-smoke`), integration tests that ask one site by Modbus TCP, by Modbus RTU and by the REST API (`plc-emu-tests-integration`), and end-to-end tests in which `modbusctl`, a Modbus master that shares no code with the emulator, asks a site that the program runs (`plc-emu-tests-e2e`). `make test-e2e` builds `modbusctl` from the submodule `deps/modbusctl` and runs the last ones. See "Development" in the README.
+
 ## [0.13.1] - 2026-12-17
 
 ### Changed
@@ -14,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `plc-emu convert`: the Instruction List of a `FOR` ends as the `FOR` does when its end is a variable that holds the greatest value of its type, and when its counter has a subrange, `hour : INT (0..23)`, or a named type. Before, the Instruction List went on for ever, or stopped the device with a value outside the subrange.
+- `make git-submodules-update` runs the script of this repository's submodule. Before, it named one that is not there. `make clippy` lints every target, and the feature `tokio-serial`, again: a second `clippy` further down the Makefile had taken its place.
 
 ## [0.13.0] - 2026-12-17
 

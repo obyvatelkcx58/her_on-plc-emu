@@ -1,0 +1,31 @@
+# The site of the tests: one thermostat on two kinds of controller, behind one address and on one
+# serial line. What differs between the two on the wire is the vendor's.
+#
+# Paths are relative to this file.
+
+[site]
+name = "tests"
+http = "127.0.0.1:0"
+seed = 1
+
+[[devices]]
+name = "controller"
+description = "A thermostat on a controller whose memory goes on around its map"
+listen = "127.0.0.1:0"
+serial = { port = "pty:line" }
+unit_id = 1
+vendor = "schneider-modicon"
+maps = ["thermostat.toml"]
+programs = ["thermostat.st"]
+scan = "20ms"
+
+[[devices]]
+name = "instrument"
+description = "The same thermostat behind a strict interface: nothing but its map"
+listen = "127.0.0.1:0"
+serial = { port = "pty:line" }
+unit_id = 2
+vendor = "generic"
+maps = ["thermostat.toml"]
+programs = ["thermostat.st"]
+scan = "20ms"

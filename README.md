@@ -919,6 +919,7 @@ The world (`world/process.st`) fills and drains the tank and warms the pump hous
 make help        # the targets
 make build       # every crate, with the tests
 make test        # unit tests, doc tests and the scenarios of the examples
+make test-e2e    # the end-to-end tests: modbusctl, a Modbus master, asks a running site
 make clippy      # warnings are errors
 make fmt         # rustfmt.toml has options of nightly rustfmt only
 ```
@@ -937,8 +938,21 @@ clone, `make pre-commit-install` installs the hooks of `.pre-commit-config.yaml`
 | `plc-emu-serial` | Serial ports and pseudo-terminals, on serial2 or on tokio-serial |
 | `plc-emu-rt` | The real-time settings of the thread that scans |
 | `plc-emu` | Sites, the runtime, scenario tests, the REST API and the command line |
+| `plc-emu-tests` | What the tests of the emulator as a whole share: their site, and a site run in a process of its own |
+| `plc-emu-tests-smoke` | Smoke tests: the program says what it is, checks a site, runs one and stops |
+| `plc-emu-tests-integration` | Integration tests: one site asked by Modbus TCP, by Modbus RTU and by its REST API |
+| `plc-emu-tests-e2e` | End-to-end tests: `modbusctl` asks a site that the program runs |
 
 Only `plc-emu-rt` and `plc-emu-serial` have unsafe code, the calls to the C library.
+
+`make test` runs the smoke and the integration tests with the rest; `make test-smoke` and
+`make test-integration` run them alone. The end-to-end tests ask the emulator with
+[modbusctl](https://github.com/otfabric/modbusctl), a Modbus master in Go that shares no code with
+it. It is the git submodule `deps/modbusctl`, at a release, and `make test-e2e` builds it before
+it runs them (`scripts/build-modbusctl.sh`): with the Go of the host, or with the Go of the
+distribution, which it installs with apt-get or dnf where there is none, or else in a container,
+with podman or docker. `MODBUSCTL=/a/path/to/modbusctl` runs them with another one. `make test`
+leaves them out, and needs nothing but Rust. A test of the repository as a whole is in `tests`.
 
 The dependencies: tokio, tokio-modbus, serial2, serial2-tokio, axum, clap, serde, serde_json, toml,
 thiserror, anyhow, tracing, tracing-subscriber, roxmltree, libc, utoipa and utoipa-axum.
