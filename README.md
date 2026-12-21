@@ -485,7 +485,7 @@ their results, and what is refused.
 | `EMU_LOG(...)` | Writes its arguments to the event log |
 | `EMU_IDLE()` | The seconds since a master last asked the device anything |
 
-**Libraries.** `lib:control` (`st/control.st`) has function blocks for the control of a process:
+**Libraries.** `lib:control` (`resources/st/control.st`) has function blocks for the control of a process:
 `RampLimiter`, `FirstOrderLag`, `Integrator`, `PiecewiseCurve`, `Hysteresis`, `BandTrip`, `Pid`,
 `HeartbeatCounter`, `HeartbeatWatchdog`, `StartStopSequencer`. A site names it among its programs;
 `plc-emu libraries control` prints it.

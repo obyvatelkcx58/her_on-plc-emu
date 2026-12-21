@@ -6,7 +6,7 @@
    alternates the pump that starts first, and shares the flow among the pumps it has. The values
    of its map (maps/station.toml) are its variables by name; the flow meter's and the drives' are
    FLOWMETER.flow and PUMP_1.speedSet; the tank's level is the world's. The function blocks are
-   the emulator's library lib:control (st/control.st of its source). *)
+   the emulator's library lib:control (resources/st/control.st of its source). *)
 
 VAR_GLOBAL
     PUMP_CAPACITY : LREAL := 200.0;     (* m3/h of one pump at full speed *)

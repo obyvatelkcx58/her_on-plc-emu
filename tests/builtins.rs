@@ -35,6 +35,8 @@ fn listed(command: &str) -> BTreeSet<String> {
 #[test]
 fn what_is_built_in_is_what_the_repository_holds() {
     assert_eq!(listed("vendors"), files("vendors"));
-    let libraries = files("st").into_iter().map(|name| format!("lib:{name}"));
+    let libraries = files("resources/st")
+        .into_iter()
+        .map(|name| format!("lib:{name}"));
     assert_eq!(listed("libraries"), libraries.collect());
 }

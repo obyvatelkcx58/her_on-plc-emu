@@ -17,7 +17,10 @@ pub const LIBRARY_PREFIX: &str = "lib:";
 /// The libraries of function blocks built into the emulator, by name, with their text.
 const LIBRARIES: &[(&str, &str)] = &[(
     "control",
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../st/control.st")),
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../resources/st/control.st"
+    )),
 )];
 
 /// The names of the built-in libraries.
