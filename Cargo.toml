@@ -1,5 +1,19 @@
 [workspace]
-members = ["crates/*"]
+members = [
+    "crates/plc-emu",
+    "crates/plc-emu-core",
+    "crates/plc-emu-modbus",
+    "crates/plc-emu-modbus-rtu",
+    "crates/plc-emu-modbus-tcp",
+    "crates/plc-emu-plcopen",
+    "crates/plc-emu-rt",
+    "crates/plc-emu-serial",
+    "crates/plc-emu-st",
+    "crates/tests/plc-emu-tests",
+    "crates/tests/plc-emu-tests-e2e",
+    "crates/tests/plc-emu-tests-integration",
+    "crates/tests/plc-emu-tests-smoke",
+]
 # What cargo run and cargo build mean without -p: the emulator's binary, plc-emu.
 default-members = ["crates/plc-emu"]
 resolver = "3"
@@ -22,7 +36,7 @@ plc-emu-modbus-tcp = { path = "crates/plc-emu-modbus-tcp" }
 plc-emu-plcopen = { path = "crates/plc-emu-plcopen" }
 plc-emu-rt = { path = "crates/plc-emu-rt" }
 plc-emu-serial = { path = "crates/plc-emu-serial" }
-plc-emu-tests = { path = "crates/plc-emu-tests" }
+plc-emu-tests = { path = "crates/tests/plc-emu-tests" }
 
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = [

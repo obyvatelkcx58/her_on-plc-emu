@@ -28,7 +28,7 @@ fn modbusctl() -> PathBuf {
     if let Some(named) = std::env::var_os("MODBUSCTL") {
         return named.into();
     }
-    let built = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/modbusctl/bin/modbusctl");
+    let built = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../deps/modbusctl/bin/modbusctl");
     assert!(
         built.is_file(),
         "modbusctl is not built: make modbusctl, or name one with MODBUSCTL"
