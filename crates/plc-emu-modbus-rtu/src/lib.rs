@@ -67,11 +67,13 @@ pub struct Serial {
     pub stop_bits: Option<u8>,
 }
 
-fn default_baud() -> u32 {
+#[inline]
+const fn default_baud() -> u32 {
     19_200
 }
 
-fn default_parity() -> Parity {
+#[inline]
+const fn default_parity() -> Parity {
     Parity::Even
 }
 

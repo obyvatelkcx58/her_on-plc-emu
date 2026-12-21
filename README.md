@@ -918,8 +918,8 @@ The world (`world/process.st`) fills and drains the tank and warms the pump hous
 ```bash
 make help        # the targets
 make build       # every crate, with the tests
-make test        # unit tests, doc tests and the scenarios of the examples
-make test-e2e    # the end-to-end tests: modbusctl, a Modbus master, asks a running site
+make test        # every test, the end-to-end ones too, and the scenarios of the examples
+make test-e2e    # the end-to-end tests alone: modbusctl, a Modbus master, asks a running site
 make clippy      # warnings are errors
 make fmt         # rustfmt.toml has options of nightly rustfmt only
 ```
@@ -945,13 +945,14 @@ clone, `make pre-commit-install` installs the hooks of `.pre-commit-config.yaml`
 
 Only `plc-emu-rt` and `plc-emu-serial` have unsafe code, the calls to the C library.
 
-`make test` runs the smoke and the integration tests with the rest; `make test-smoke` and
-`make test-integration` run them alone. The end-to-end tests ask the emulator with
+`make test` runs every test: the unit tests, the doc tests and the scenarios of the examples, and
+the smoke, the integration and the end-to-end tests, which `make test-smoke`,
+`make test-integration` and `make test-e2e` run alone. The end-to-end tests ask the emulator with
 [modbusctl](https://github.com/otfabric/modbusctl), a Modbus master in Go that shares no code with
-it. It is the git submodule `deps/modbusctl`, at a release, and `make test-e2e` builds it before
-it runs them (`scripts/build-modbusctl.sh`): with the Go of the host, or with the Go of the
-distribution, which it installs with apt-get or dnf where there is none, or else in a container,
-with podman or docker. `MODBUSCTL=/a/path/to/modbusctl` runs them with another one. `make test`
+it. It is the git submodule `deps/modbusctl`, at a release, and `make` builds it before it runs
+them (`scripts/build-modbusctl.sh`): with the Go of the host, or with the Go of the distribution,
+which it installs with apt-get or dnf where there is none, or else in a container, with podman or
+docker. `MODBUSCTL=/a/path/to/modbusctl` runs them with another one. `cargo test --workspace`
 leaves them out, and needs nothing but Rust. A test of the repository as a whole is in `tests`.
 
 The dependencies: tokio, tokio-modbus, serial2, serial2-tokio, axum, clap, serde, serde_json, toml,

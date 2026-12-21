@@ -68,7 +68,7 @@ b: build ## Short for build
 release: ## Build plc-emu optimised: target/release/plc-emu
 	$(CARGO) build --release -p plc-emu
 
-test: ## Run the unit tests, the doc tests and the scenarios of the examples
+test: ## Run every test, the end-to-end ones too, and the example scenarios
 	$(MAKE) test-smoke
 	$(CARGO) test --workspace --no-fail-fast $(TEST_CRATES_EXCLUDED)
 	$(CARGO) test $(TOKIO_SERIAL)

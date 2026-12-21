@@ -75,9 +75,9 @@ Before making changes, read:
 
 ## Validation
 
-- `make fmt-check`, `make clippy` and `make test` pass: unit tests, doc tests and the scenarios of the examples.
+- `make fmt-check`, `make clippy` and `make test` pass: every test, the end-to-end ones too, and the scenarios of the examples.
 - `make check` reads the example site and its programs, `make scenarios` runs its scenario tests.
-- `make test-e2e` passes where the change touches what a device answers on the wire: it builds modbusctl and runs the end-to-end tests.
+- `make test-e2e` runs the end-to-end tests alone, for a change to what a device answers on the wire: it builds modbusctl first.
 - A vendor: `plc-emu vendors NAME` prints it as it is read; a scenario shows what it changes.
 - Timing and the wire: try them with a Modbus master and, where they imitate a real controller, compare with `plc-emu probe` of one.
 - `make` lists the Makefile targets, `make -n <target>` shows what a target runs.
