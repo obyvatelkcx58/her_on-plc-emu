@@ -12,8 +12,8 @@ publish.workspace = true
 plc-emu.workspace = true
 
 [dev-dependencies]
-plc-emu-tests.workspace = true
 googletest = "~0.14.4"
+plc-emu-tests.workspace = true
 
 serde_json.workspace = true
 
