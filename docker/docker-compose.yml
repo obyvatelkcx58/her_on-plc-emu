@@ -1,0 +1,15 @@
+services:
+  plc-emu:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: ["run", "${SITE:-examples/pumping/site.toml}"]
+    image: plc-emu
+    # A site says where its devices listen, the example on 127.0.0.1, which ports would not reach.
+    network_mode: host
+    # SELinux, as on Fedora, would keep the container from reading the repository.
+    security_opt: ["label=disable"]
+    # Who writes the file of a site's retain: make docker-run says the user of the host.
+    user: "${PLC_EMU_USER:-1000:1000}"
+    volumes:
+      - ..:/app

@@ -3,15 +3,25 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
 CARGO ?= cargo
+# The compose of docker-build and docker-run: the first of these that reaches its engine.
+COMPOSE ?= $(shell for compose in "docker compose" docker-compose "podman compose" podman-compose; do \
+	$$compose -f docker/docker-compose.yml ps >/dev/null 2>&1 && echo "$$compose" && break; done)
 TRIVY ?= trivy
 # What scan leaves out: modbusctl, the Go tool of the end-to-end tests, which the emulator neither
 # links nor ships.
 TRIVY_SKIP_DIRS ?= --skip-dirs deps/modbusctl
-# The site of run and check, and the scenarios of scenarios.
+# The site of run, check and docker-run, and the scenarios of scenarios.
 SITE ?= examples/pumping/site.toml
 SCENARIOS ?= examples/pumping/tests/*.toml
 
 PLC_EMU = $(CARGO) run -q -p plc-emu --
+# The user of the host, whom rootless podman knows as root in the container.
+PLC_EMU_USER = $(if $(findstring podman,$(COMPOSE)),0:0,$(shell id -u):$(shell id -g))
+# The old docker-compose, in Python, refuses a name: in the file, hence -p, and fails to recreate a
+# container that up has left, hence run --rm.
+PLC_EMU_COMPOSE = SITE=$(SITE) PLC_EMU_USER=$(PLC_EMU_USER) \
+	$(or $(COMPOSE),$(error No compose reaches Docker or Podman: start the engine (systemctl --user start podman.socket) or install docker compose or podman-compose)) \
+	-p plc-emu -f docker/docker-compose.yml
 # What the feature tokio-serial changes: off by default, so it is linted and tested apart.
 TOKIO_SERIAL = -p plc-emu-serial -p plc-emu-modbus-rtu --features tokio-serial
 # Run by test-smoke, test-integration and test-e2e: test leaves them out of its workspace run.
@@ -52,6 +62,8 @@ TEST_CRATES_EXCLUDED = --exclude plc-emu-tests-smoke --exclude plc-emu-tests-int
 	run \
 	check \
 	scenarios \
+	docker-build \
+	docker-run \
 	fmt-check \
 	lint \
 	clean \
@@ -146,6 +158,12 @@ check: ## Read a site and build its programs without running it (SITE=...)
 
 scenarios: ## Run scenario tests, each against its site on free ports (SCENARIOS=...)
 	$(PLC_EMU) test $(SCENARIOS)
+
+docker-build: ## Build the Docker image plc-emu (docker/Dockerfile)
+	$(PLC_EMU_COMPOSE) build
+
+docker-run: docker-build ## Build the image and run a site in it, as run does (SITE=..., a path in this repository)
+	$(PLC_EMU_COMPOSE) run --rm plc-emu
 
 # rustfmt.toml has options of nightly rustfmt only.
 fmt: ## Format the code

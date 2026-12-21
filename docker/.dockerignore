@@ -1,0 +1,9 @@
+# What cargo needs to build plc-emu, and nothing else: no target/, private/, deps/ or .git.
+*
+!.cargo/
+!Cargo.lock
+!Cargo.toml
+!assets/
+!crates/
+!resources/
+!vendors/

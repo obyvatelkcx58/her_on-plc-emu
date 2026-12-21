@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 2026-12-21
+
+### Added
+
+- An image of `plc-emu`, on Alpine. `make docker-build` builds it, and `make docker-run` runs a site in it, the example or the one of `SITE=`, with Docker or Podman and the compose that is there. See "Quick start" in the README.
+
 ## [0.14.0] - 2026-12-20
 
 ### Added

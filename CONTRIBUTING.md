@@ -18,6 +18,7 @@ It provides:
 - `vendors/` - the built-in vendors, one TOML file per family of controllers.
 - `st/` - the built-in libraries of function blocks (`lib:control`).
 - `examples/` - sites to learn from, with their scenario tests: `cargo test` runs them.
+- `docker/` - the image of `plc-emu`, and the compose file that builds it and runs a site in it.
 
 ## Repository Scope
 
@@ -30,6 +31,7 @@ It provides:
 - Rust: the toolchain of `rust-toolchain.toml` (rustup installs it on first use), and a nightly rustfmt for `make fmt`
 - make
 - pre-commit (`make pre-commit-install`) for the hooks of `.pre-commit-config.yaml`
+- Optional: Docker or Podman, with any compose, for `make docker-build` and `make docker-run`
 - Optional: a Modbus TCP master (mbpoll, QModMaster, ...) to look at a running site
 - For the end-to-end tests (`make test-e2e`): Go, or podman or docker, to build modbusctl. Without Go, `scripts/build-modbusctl.sh` installs it with apt-get or dnf
 

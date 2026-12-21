@@ -61,6 +61,19 @@ curl -s http://127.0.0.1:8080/api/devices
 curl -s http://127.0.0.1:8080/api/devices/station/points
 ```
 
+Or in a container, with Docker or Podman and no Rust on the host:
+
+```bash
+make docker-run                             # builds the image, plc-emu, and runs the example in it
+make docker-run SITE=path/to/site.toml      # another site of this repository
+docker run --rm --network host -v "$PWD:/app:z" plc-emu run site.toml    # a site of any folder
+```
+
+`make` takes the first compose that works: `docker compose`, `docker-compose` (the old one in
+Python too), `podman compose` or `podman-compose`; `COMPOSE="podman compose"` names one. The
+container is on the host's network, so the devices listen where the site says. A pseudo-terminal
+(`pty:`) of a serial line stays inside the container.
+
 The commands:
 
 | Command | What it does |
