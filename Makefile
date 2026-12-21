@@ -71,8 +71,12 @@ TEST_CRATES_EXCLUDED = --exclude plc-emu-tests-smoke --exclude plc-emu-tests-int
 	clean \
 	sweep
 
-help: ## Show available targets
+help: $(RUST_SCRIPTS)/scripts/make-help.sh ## Show available targets
 	@bash ./$(RUST_SCRIPTS)/scripts/make-help.sh $(MAKEFILE_LIST)
+
+# A clone without its submodules gets the scripts the first time make needs one.
+$(RUST_SCRIPTS)/scripts/make-help.sh:
+	git submodule update --init -- $(RUST_SCRIPTS)
 
 build: ## Build every crate, with the tests
 	$(CARGO) build --workspace --all-targets
