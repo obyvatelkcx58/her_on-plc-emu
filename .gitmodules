@@ -1,10 +1,10 @@
-[submodule "her_on-scripts-dev-rust-env-setup"]
-	path = her_on-scripts-dev-rust-env-setup
+[submodule "deps/her_on-rust-scripts"]
+	path = deps/her_on-rust-scripts
 	url = https://github.com/obyvatelkcx58/her_on-scripts-dev-rust-env-setup.git
     branch = master
     update = checkout
-[submodule "deps/modbusctl"]
-	path = deps/modbusctl
+[submodule "deps/otfabric/modbusctl"]
+	path = deps/otfabric/modbusctl
 	url = https://github.com/otfabric/modbusctl.git
 	tag = v3.8.0
 	update = checkout

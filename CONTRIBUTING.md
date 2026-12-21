@@ -14,7 +14,7 @@ It provides:
 - `crates/plc-emu` - the `plc-emu` command: `run`, `check`, `test`, `probe`, `vendors`, `libraries`, `convert`.
 - `crates/plc-emu-core`, `plc-emu-st`, `plc-emu-plcopen`, `plc-emu-modbus`, `plc-emu-modbus-tcp`, `plc-emu-modbus-rtu`, `plc-emu-serial`, `plc-emu-rt` - the device, Structured Text, PLCopen XML, Modbus and its two frontends, the serial ports, and the real-time settings of the scan thread (see the crate table of `README.md`).
 - `crates/tests/plc-emu-tests`, `plc-emu-tests-smoke`, `plc-emu-tests-integration`, `plc-emu-tests-e2e` - the tests of the emulator as a whole and what they share; `tests/` - a test of the repository as a whole.
-- `deps/` - what the tests need and Rust does not bring, as git submodules: `modbusctl`, the Modbus master of the end-to-end tests.
+- `deps/` - what the repository needs and Rust does not bring, as git submodules: `her_on-rust-scripts`, the scripts that the Makefile runs, and `otfabric/modbusctl`, the Modbus master of the end-to-end tests.
 - `vendors/` - the built-in vendors, one TOML file per family of controllers.
 - `st/` - the built-in libraries of function blocks (`lib:control`).
 - `examples/` - sites to learn from, with their scenario tests: `cargo test` runs them.

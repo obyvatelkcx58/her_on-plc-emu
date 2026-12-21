@@ -3,7 +3,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SOURCE_DIR="$ROOT_DIR/deps/modbusctl"
+SUBMODULE="deps/otfabric/modbusctl"
+SOURCE_DIR="$ROOT_DIR/$SUBMODULE"
 BINARY="$SOURCE_DIR/bin/modbusctl"
 # The commit the binary was built from: while the submodule stays there, nothing is built again.
 STAMP="$BINARY.commit"
@@ -17,7 +18,7 @@ Usage:
   build-modbusctl.sh [--container]
 
 Builds modbusctl, the Modbus master of the end-to-end tests, from the submodule
-deps/modbusctl into deps/modbusctl/bin/modbusctl. Nothing is built while the
+deps/otfabric/modbusctl into its bin/modbusctl. Nothing is built while the
 binary is that of the commit the submodule is at.
 
 It builds with the Go of the host. Without one it installs the Go of the
@@ -127,11 +128,11 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
-command -v git >/dev/null 2>&1 || die "git is needed, for the submodule deps/modbusctl."
+command -v git >/dev/null 2>&1 || die "git is needed, for the submodule $SUBMODULE."
 
 if [[ ! -f "$SOURCE_DIR/go.mod" ]]; then
-    log "Fetching the submodule deps/modbusctl"
-    git -C "$ROOT_DIR" submodule update --init deps/modbusctl
+    log "Fetching the submodule $SUBMODULE"
+    git -C "$ROOT_DIR" submodule update --init "$SUBMODULE"
 fi
 
 COMMIT="$(git -C "$SOURCE_DIR" rev-parse HEAD)"

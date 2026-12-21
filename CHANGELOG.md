@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - An image of `plc-emu`, on Alpine. `make docker-build` builds it, and `make docker-run` runs a site in it, the example or the one of `SITE=`, with Docker or Podman and the compose that is there. See "Quick start" in the README.
 
+### Changed
+
+- The git submodules are both under `deps/`: the scripts that the Makefile runs as `deps/her_on-rust-scripts`, before `her_on-scripts-dev-rust-env-setup`, and `modbusctl` as `deps/otfabric/modbusctl`, before `deps/modbusctl`. A clone of before gets them there with `git submodule update --init --recursive`; its old folders stay behind, to be deleted.
+
 ## [0.14.0] - 2026-12-20
 
 ### Added

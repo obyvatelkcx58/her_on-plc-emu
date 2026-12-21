@@ -3,13 +3,15 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
 CARGO ?= cargo
+# The git submodule of the scripts that the targets below run.
+RUST_SCRIPTS = deps/her_on-rust-scripts
 # The compose of docker-build and docker-run: the first of these that reaches its engine.
 COMPOSE ?= $(shell for compose in "docker compose" docker-compose "podman compose" podman-compose; do \
 	$$compose -f docker/docker-compose.yml ps >/dev/null 2>&1 && echo "$$compose" && break; done)
 TRIVY ?= trivy
 # What scan leaves out: modbusctl, the Go tool of the end-to-end tests, which the emulator neither
 # links nor ships.
-TRIVY_SKIP_DIRS ?= --skip-dirs deps/modbusctl
+TRIVY_SKIP_DIRS ?= --skip-dirs deps/otfabric/modbusctl
 # The site of run, check and docker-run, and the scenarios of scenarios.
 SITE ?= examples/pumping/site.toml
 SCENARIOS ?= examples/pumping/tests/*.toml
@@ -70,7 +72,7 @@ TEST_CRATES_EXCLUDED = --exclude plc-emu-tests-smoke --exclude plc-emu-tests-int
 	sweep
 
 help: ## Show available targets
-	@bash ./her_on-scripts-dev-rust-env-setup/scripts/make-help.sh $(MAKEFILE_LIST)
+	@bash ./$(RUST_SCRIPTS)/scripts/make-help.sh $(MAKEFILE_LIST)
 
 build: ## Build every crate, with the tests
 	$(CARGO) build --workspace --all-targets
@@ -98,7 +100,7 @@ test-integration: ## Run the integration tests: Modbus TCP, RTU and REST on one 
 test-e2e: modbusctl ## Run the end-to-end tests: modbusctl, a Modbus master, asks a site
 	$(CARGO) test -p plc-emu-tests-e2e --no-fail-fast -- --include-ignored
 
-modbusctl: ## Build modbusctl, the master of the end-to-end tests (deps/modbusctl)
+modbusctl: ## Build modbusctl, the master of the end-to-end tests (deps/otfabric/modbusctl)
 	bash ./scripts/build-modbusctl.sh
 
 trivy-install: ## Install Trivy
@@ -137,18 +139,18 @@ sec: security ## Alias for security
 ci: build test security ## Run the local CI bundle
 
 cargo-sort: ## Sort all Cargo.toml files inside the project
-	python3 ./her_on-scripts-dev-rust-env-setup/scripts/cargo-sort.py --use-cwd
+	python3 ./$(RUST_SCRIPTS)/scripts/cargo-sort.py --use-cwd
 
 cargo-generate-lockfile: ## (Re)generate all cargo .lock files inside the project
 	find . -name Cargo.lock -not -path '*/target/*' -delete
 	## for d in . crates/*/; do (cd "$d" && [ -f Cargo.toml ] && cargo generate-lockfile); done
-	python3 ./her_on-scripts-dev-rust-env-setup/scripts/cargo-generate-lockfile.py --use-cwd
+	python3 ./$(RUST_SCRIPTS)/scripts/cargo-generate-lockfile.py --use-cwd
 
 rust-apply-base-toml-files: ## Apply base Rust .toml files
-	python3 ./her_on-scripts-dev-rust-env-setup/scripts/rust-apply-base-toml-files.py --mode copy --force
+	python3 ./$(RUST_SCRIPTS)/scripts/rust-apply-base-toml-files.py --mode copy --force
 
 fix-scripts: ## Fix .sh and .py scripts new line endings and missing +x permissions
-	bash ./her_on-scripts-dev-rust-env-setup/scripts/perms.sh --use-cwd --skip her_on-scripts-dev-rust-env-setup
+	bash ./$(RUST_SCRIPTS)/scripts/perms.sh --use-cwd --skip $(RUST_SCRIPTS)
 
 run: ## Run a site and its REST API (SITE=..., the example pump station by default)
 	$(PLC_EMU) run $(SITE)
@@ -187,7 +189,7 @@ pre-commit-run: ## Run pre-commit against all files in the current repository no
 	pre-commit run --all-files
 
 git-submodules-update: ## Update git submodules to the latest commit on their respective branches
-	bash ./her_on-scripts-dev-rust-env-setup/scripts/git-sync-submodules.sh --no-recursive
+	bash ./$(RUST_SCRIPTS)/scripts/git-sync-submodules.sh --no-recursive
 
 git-pull: ## Pull the latest changes from the remote repository and all submodules recursively (matching their respective upstream commit hashes)
 	git pull --all --recurse-submodules

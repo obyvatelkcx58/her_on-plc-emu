@@ -962,11 +962,12 @@ Only `plc-emu-rt` and `plc-emu-serial` have unsafe code, the calls to the C libr
 the smoke, the integration and the end-to-end tests, which `make test-smoke`,
 `make test-integration` and `make test-e2e` run alone. The end-to-end tests ask the emulator with
 [modbusctl](https://github.com/otfabric/modbusctl), a Modbus master in Go that shares no code with
-it. It is the git submodule `deps/modbusctl`, at a release, and `make` builds it before it runs
-them (`scripts/build-modbusctl.sh`): with the Go of the host, or with the Go of the distribution,
-which it installs with apt-get or dnf where there is none, or else in a container, with podman or
-docker. `MODBUSCTL=/a/path/to/modbusctl` runs them with another one. `cargo test --workspace`
-leaves them out, and needs nothing but Rust. A test of the repository as a whole is in `tests`.
+it. It is the git submodule `deps/otfabric/modbusctl`, at a release, and `make` builds it before it
+runs them (`scripts/build-modbusctl.sh`): with the Go of the host, or with the Go of the
+distribution, which it installs with apt-get or dnf where there is none, or else in a container,
+with podman or docker. `MODBUSCTL=/a/path/to/modbusctl` runs them with another one.
+`cargo test --workspace` leaves them out, and needs nothing but Rust. A test of the repository as
+a whole is in `tests`.
 
 The dependencies: tokio, tokio-modbus, serial2, serial2-tokio, axum, clap, serde, serde_json, toml,
 thiserror, anyhow, tracing, tracing-subscriber, roxmltree, libc, utoipa and utoipa-axum.
