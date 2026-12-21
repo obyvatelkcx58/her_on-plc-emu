@@ -54,7 +54,8 @@ TEST_CRATES_EXCLUDED = --exclude plc-emu-tests-smoke --exclude plc-emu-tests-int
 	scenarios \
 	fmt-check \
 	lint \
-	clean
+	clean \
+	sweep
 
 help: ## Show available targets
 	@bash ./her_on-scripts-dev-rust-env-setup/scripts/make-help.sh $(MAKEFILE_LIST)
@@ -178,3 +179,6 @@ cargo-fmt: # Alias for make fmt
 
 clean: ## Remove what cargo built
 	$(CARGO) clean
+
+sweep: ## Sweep unused items in ./target dir
+	$(CARGO) sweep --all
