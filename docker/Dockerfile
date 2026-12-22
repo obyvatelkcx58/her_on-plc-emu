@@ -1,5 +1,5 @@
 # The emulator alone: its vendors and libraries are in the binary, a site is mounted at /app.
-FROM docker.io/library/rust:1.93.1-alpine AS build
+FROM docker.io/library/rust:1.100.1-alpine AS build
 WORKDIR /src
 COPY . .
 RUN cargo build --locked --release -p plc-emu
