@@ -16,7 +16,7 @@ It provides:
 - `crates/tests/plc-emu-tests`, `plc-emu-tests-smoke`, `plc-emu-tests-integration`, `plc-emu-tests-e2e` - the tests of the emulator as a whole and what they share; `tests/` - a test of the repository as a whole.
 - `deps/` - what the repository needs and Rust does not bring, as git submodules: `her_on-rust-scripts`, the scripts that the Makefile runs, and `otfabric/modbusctl`, the Modbus master of the end-to-end tests.
 - `vendors/` - the built-in vendors, one TOML file per family of controllers.
-- `st/` - the built-in libraries of function blocks (`lib:control`).
+- `resources/st/` - the built-in libraries of function blocks (`lib:control`).
 - `examples/` - sites to learn from, with their scenario tests: `cargo test` runs them.
 - `docker/` - the image of `plc-emu`, and the compose file that builds it and runs a site in it.
 
@@ -46,7 +46,7 @@ It provides:
 Before making changes, read:
 
 1. `README.md`, `CHANGELOG.md` and this file.
-2. The module docs (`//!`) of the files you change: the formats of sites, maps, vendors and scenarios are documented there, with examples.
+2. The module docs (`//!`) of the modules you change, in their `mod.rs`: the formats of sites, maps, vendors and scenarios are documented there, with examples.
 3. `examples/pumping`: a site that uses every part, with its tests.
 
 ## Documentation Maintenance
@@ -74,6 +74,18 @@ Before making changes, read:
 - A new key of a site, map, vendor or scenario keeps `deny_unknown_fields`, gets a default that keeps the files of old working, and is documented where its format is.
 - Unit tests next to the code, integration tests in `tests/`, the behaviour of a whole site as a scenario in `examples/*/tests`.
 - The emulator as a whole in `crates/tests/plc-emu-tests-smoke` (the program), `plc-emu-tests-integration` (a site through its three interfaces) and `plc-emu-tests-e2e` (a site asked by modbusctl): they run the site of `crates/tests/plc-emu-tests/site`.
+
+## Source Layout
+
+- A module is a folder. Its `mod.rs` holds the module docs (`//!`), the `mod` lines and the re-exports (`pub use models::*;`), and no code.
+- `<module>_internal.rs` holds the entry points of the module, and what belongs in no other file.
+- Types are in files of their kind, small ones together: `enums.rs`, `models.rs` for structs, `aliases.rs`. A type with much code of its own has its own file (`device/image.rs`).
+- The rest is in files by theme, of a few hundred lines at most: a part of the language in `parser/`, a side of a device in `device/`. An `impl` may go on in another file of the module.
+- A command of `plc-emu` is a struct with its arguments and a `run` method, in `cli/<command>.rs`, and a variant of `Command`.
+- Unit tests are in `tests.rs` of the module. Short ones, and those that reach into the private parts of one file, stay in that file.
+- A crate root is laid out the same, without `_internal`: `lib.rs` holds the crate docs, the `mod` lines and the re-exports.
+- Names are used through the module, never through a file: `crate::site::Site`, not `crate::site::models::Site`. What another file of the module needs is `pub(super)`, or `pub(crate)` in a crate root, and no wider.
+- Split where it helps the reader. A small module or crate root, a flat list of integration tests and a file that is one long function stay whole.
 
 ## Validation
 

@@ -1,5 +1,3 @@
-//! The time of a site: the host's, or one that a test moves.
-
 use std::{
     sync::{
         Arc,

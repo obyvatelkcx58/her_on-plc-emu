@@ -155,3 +155,29 @@ async fn the_program_works_on_what_each_way_sets() {
     assert_eq!(value(&running, "controller", "setpoint").await, 15.0);
     assert_eq!(value(&running, "controller", "starts").await, 2.0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rest_api_shows_its_description() {
+    let (running, _files) = running("pages").await;
+    let (status, described) = rest(&running, "GET", "/api/openapi.json", Json::Null).await;
+    assert_eq!(status, 200);
+    assert!(
+        described["paths"]["/api/devices"].is_object(),
+        "{described}"
+    );
+
+    // Swagger UI and ReDoc read it from where their pages are.
+    for (path, shows) in [("/doc", "swagger-ui"), ("/redoc", "<redoc")] {
+        let (status, page) = rest(&running, "GET", path, Json::Null).await;
+        assert_eq!(status, 200, "{path}");
+        let page = page.as_str().expect("a page");
+        assert!(
+            page.contains(shows) && page.contains("\"api/openapi.json\""),
+            "{path}: {page}"
+        );
+    }
+
+    // Where ReDoc was before leads to where it is.
+    let (status, _) = rest(&running, "GET", "/api/docs", Json::Null).await;
+    assert_eq!(status, 308);
+}

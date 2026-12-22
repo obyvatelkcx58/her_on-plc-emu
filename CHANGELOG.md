@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-12-22
+
+### Added
+
+- Swagger UI at `/doc` of the REST API: it shows the description of the API, and sends the requests one fills in to the site.
+
+### Changed
+
+- Refactor: big files, types, modules splitted into separate modules/files.
+- ReDoc is at `/redoc` of the REST API. `/api/docs`, where it was before, leads there. `/api/openapi.json` is where it was.
+
 ## [0.15.0] - 2026-12-21
 
 ### Added

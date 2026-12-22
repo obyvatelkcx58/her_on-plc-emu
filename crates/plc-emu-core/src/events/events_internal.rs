@@ -1,5 +1,3 @@
-//! What happened, for people: what a master wrote, what a program logged, faults injected.
-
 use std::{
     collections::VecDeque,
     sync::Mutex,

@@ -1,5 +1,3 @@
-//! A small random number generator: jitter needs no more, and a seed makes a run repeatable.
-
 /// xorshift64*: quick, and good enough to spread delays.
 #[derive(Debug, Clone)]
 pub struct Rng(u64);

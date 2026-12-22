@@ -893,8 +893,9 @@ not start has an `error` in place of its steps and counts as one that failed.
 
 ## REST API
 
-`GET /api/openapi.json` describes the API as OpenAPI 3.1, and `/api/docs` shows that description
-in a browser with ReDoc, which the page loads from a CDN. The description is generated from the
+`GET /api/openapi.json` describes the API as OpenAPI 3.1. A browser shows that description at
+`/doc` with Swagger UI, where a request can be filled in and sent to the site, and at `/redoc`
+with ReDoc; both pages load what shows it from a CDN. The description is generated from the
 handlers, with the same list of routes the server uses, so the two cannot differ. Paths,
 parameters and request bodies are exact; responses are described, with examples.
 
